@@ -78,6 +78,16 @@ fn not_implemented() -> Result<Map<String, Value>, CliError> {
     Err(CliError::internal("not implemented yet"))
 }
 
+/// Make `p` absolute against the CLI's working directory (the supervisor's differs).
+fn absolute(p: &std::path::Path) -> Result<std::path::PathBuf, CliError> {
+    if p.is_absolute() {
+        return Ok(p.to_path_buf());
+    }
+    std::env::current_dir()
+        .map(|d| d.join(p))
+        .map_err(|e| CliError::internal(format!("cannot determine the working directory: {e}")))
+}
+
 fn dispatch(cli: &Cli, ctx: &Ctx) -> Result<Map<String, Value>, CliError> {
     match &cli.command {
         Command::Launch {
@@ -117,7 +127,19 @@ fn dispatch(cli: &Cli, ctx: &Ctx) -> Result<Map<String, Value>, CliError> {
             m.insert("protocol".into(), json!(PROTOCOL_VERSION));
             Ok(m)
         }
-        // Phases 5-7 replace the remaining arms with `lifecycle::call_session` or local functions.
+        Command::Windows => lifecycle::call_session(ctx, "windows", json!({})),
+        Command::Screenshot { output, window } => {
+            let output = output.as_deref().map(absolute).transpose()?;
+            lifecycle::call_session(
+                ctx,
+                "screenshot",
+                json!({"output": output, "window": window.map(|w| w.0)}),
+            )
+        }
+        Command::Wait {
+            what: WaitCommand::Window { title },
+        } => lifecycle::call_session(ctx, "wait_window", json!({"title": title})),
+        // Phases 6-7 replace the remaining arms with `lifecycle::call_session` or local functions.
         _ => not_implemented(),
     }
 }
@@ -225,7 +247,7 @@ mod tests {
             timeout_ms: 1,
             display_lost: false,
         };
-        let e = dispatch(&p(&["windows"]), &ctx).unwrap_err();
+        let e = dispatch(&p(&["move", "1", "2"]), &ctx).unwrap_err();
         assert_eq!(
             (e.code, e.message.as_str()),
             (ErrorCode::Internal, "not implemented yet")

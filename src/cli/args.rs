@@ -216,7 +216,7 @@ pub enum WaitCommand {
     /// Wait for a window to appear
     Window {
         /// Regular expression matched against the window title
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         title: Option<String>,
     },
     /// Wait until the screen stops changing

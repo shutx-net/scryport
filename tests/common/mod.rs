@@ -4,8 +4,8 @@
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Once};
 use std::time::{Duration, Instant};
 
 static COUNTER: AtomicUsize = AtomicUsize::new(0);
@@ -42,6 +42,53 @@ pub fn exit_code_for(code: &str) -> i32 {
         "app_exited" | "app_not_running" => 5,
         other => panic!("unknown error code {other:?}"),
     }
+}
+
+/// Path of the `scryport-echo` fixture: `SCRYPORT_ECHO_BIN`, else next to the scryport binary
+/// (built on demand with `cargo build -p scryport-echo`).
+pub fn echo_bin() -> PathBuf {
+    static BUILD: Once = Once::new();
+    if let Some(p) = std::env::var_os("SCRYPORT_ECHO_BIN") {
+        return PathBuf::from(p);
+    }
+    let path = Path::new(env!("CARGO_BIN_EXE_scryport"))
+        .parent()
+        .unwrap()
+        .join("scryport-echo");
+    if !path.exists() {
+        BUILD.call_once(|| {
+            let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+            let status = Command::new(cargo)
+                .args(["build", "-p", "scryport-echo"])
+                .status();
+            assert!(
+                status.is_ok_and(|s| s.success()),
+                "cargo build -p scryport-echo failed"
+            );
+        });
+    }
+    assert!(
+        path.exists(),
+        "echo fixture not found at {}; build it with `cargo build -p scryport-echo` or set SCRYPORT_ECHO_BIN",
+        path.display()
+    );
+    path
+}
+
+/// Decoded screenshot: (width, height, RGBA bytes).
+pub type Pixels = (u32, u32, Vec<u8>);
+
+/// 0xRRGGBB of the pixel at (x, y).
+pub fn pixel(img: &Pixels, x: u32, y: u32) -> u32 {
+    assert!(
+        x < img.0 && y < img.1,
+        "pixel ({x},{y}) outside {}x{}",
+        img.0,
+        img.1
+    );
+    let i = ((y * img.0 + x) * 4) as usize;
+    assert_eq!(img.2[i + 3], 255, "alpha must be opaque");
+    (u32::from(img.2[i]) << 16) | (u32::from(img.2[i + 1]) << 8) | u32::from(img.2[i + 2])
 }
 
 pub struct Harness {
@@ -133,6 +180,56 @@ impl Harness {
         let r = self.cmd(&args);
         assert!(r.ok(), "launch failed: {}", r.json);
         r
+    }
+
+    /// `launch -- <echo> <echo_args>` with the default window wait; asserts success.
+    pub fn launch_echo(&self, echo_args: &[&str]) -> Run {
+        self.launch_echo_with(&[], echo_args)
+    }
+
+    /// Like `launch_echo` with extra `launch` options before `--`.
+    pub fn launch_echo_with(&self, launch_args: &[&str], echo_args: &[&str]) -> Run {
+        let echo = echo_bin();
+        let mut args = vec!["launch"];
+        args.extend_from_slice(launch_args);
+        args.extend_from_slice(&["--", path_str(&echo)]);
+        args.extend_from_slice(echo_args);
+        let r = self.cmd(&args);
+        assert!(r.ok(), "launch failed: {}", r.json);
+        r
+    }
+
+    /// The echo fixture's JSON events (stdout lines starting with `{`).
+    pub fn echo_events(&self) -> Vec<Value> {
+        let r = self.cmd(&["logs", "--stream", "stdout", "--tail", "100000"]);
+        assert!(r.ok(), "{}", r.json);
+        r.json["stdout"]["lines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|l| l.as_str())
+            .filter(|l| l.starts_with('{'))
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
+    }
+
+    /// Take a screenshot (extra args after `screenshot`) and decode the PNG.
+    pub fn screenshot_pixels(&self, extra_args: &[&str]) -> Pixels {
+        let mut args = vec!["screenshot"];
+        args.extend_from_slice(extra_args);
+        let r = self.cmd(&args);
+        assert!(r.ok(), "screenshot failed: {}", r.json);
+        let path = r.json["path"].as_str().unwrap();
+        let dec = png::Decoder::new(std::io::BufReader::new(std::fs::File::open(path).unwrap()));
+        let mut reader = dec.read_info().unwrap();
+        let mut buf = vec![0; reader.output_buffer_size().unwrap()];
+        let info = reader.next_frame(&mut buf).unwrap();
+        assert_eq!(info.color_type, png::ColorType::Rgba);
+        assert_eq!(info.bit_depth, png::BitDepth::Eight);
+        buf.truncate(info.buffer_size());
+        assert_eq!(r.json["width"], info.width);
+        assert_eq!(r.json["height"], info.height);
+        (info.width, info.height, buf)
     }
 
     /// (supervisor, xvfb, app) pids from `status`.

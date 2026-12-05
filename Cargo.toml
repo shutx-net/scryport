@@ -16,6 +16,7 @@ libc = "0.2"
 regex = "1"
 x11rb = { version = "0.14", features = ["xtest"] }
 signal-hook = "0.3"
+png = "0.18"
 
 [dev-dependencies]
 tempfile = "3"

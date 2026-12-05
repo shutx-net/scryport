@@ -4,6 +4,7 @@ use crate::cli::error::{CliError, ErrorCode};
 use crate::session::dir::SessionPaths;
 use crate::session::meta::{self, SessionMeta, SessionState};
 use crate::x11::conn::X;
+use crate::x11::windows::Table;
 use serde_json::{Value, json};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
@@ -20,7 +21,7 @@ pub enum Phase {
     DisplayLost,
 }
 
-/// Geometry of a top-level window (filled by the window tracker of phase 5).
+/// Short form of a top-level window (id and geometry), as used in launch/wait responses.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WindowInfo {
     pub id: u32,
@@ -48,6 +49,12 @@ pub struct Inner {
     pub meta: SessionMeta,
     pub x: Option<X>,
     pub main_window: Option<WindowInfo>,
+    /// Top-level windows maintained by the tracker thread.
+    pub table: Table,
+    /// The tracker lost its X connection (treated like Xvfb dying).
+    pub tracker_lost: bool,
+    /// Number of the next default screenshot file.
+    pub shot_counter: u32,
 }
 
 pub struct Shared {
@@ -72,6 +79,9 @@ impl Shared {
                 meta,
                 x: None,
                 main_window: None,
+                table: Table::default(),
+                tracker_lost: false,
+                shot_counter: 1,
             }),
             cv: Condvar::new(),
             stdout_truncated: OnceLock::new(),

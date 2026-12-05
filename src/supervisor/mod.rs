@@ -102,6 +102,10 @@ impl Sup {
             self.xvfb = None;
             return Event::DisplayLost;
         }
+        if self.shared.lock().tracker_lost {
+            // The X connection broke while Xvfb is still around: handled like Xvfb dying.
+            return Event::DisplayLost;
+        }
         if let Some(app) = &mut self.app
             && let Some((code, sig)) = app.poll_exit()
             && !matches!(self.shared.lock().phase, Phase::Exited { .. })
@@ -121,6 +125,7 @@ impl Sup {
         self.xvfb = Some(xvfb);
         let x = conn::connect(display, &cookie)?;
         self.shared.lock().x = Some(x);
+        crate::x11::windows::start(&self.shared)?;
         self.shared.update_meta(|m| {
             m.display = Some(format!(":{display}"));
             m.xvfb_pid = Some(xvfb_pid);
@@ -157,8 +162,8 @@ impl Sup {
         Ok(())
     }
 
-    /// Wait for the main window. The tracker that fills `main_window` arrives in a later phase;
-    /// until then this only ends by app exit, interruption or the deadline.
+    /// Wait for the main window the tracker publishes in `main_window` (or app exit,
+    /// interruption, the deadline).
     fn wait_window(&mut self, deadline: Instant, timeout_ms: u64) -> Result<(), StartFailure> {
         loop {
             if self.interrupted() {
@@ -249,6 +254,11 @@ impl Sup {
         if let Some(app) = &mut self.app {
             app.terminate(process::TERM_GRACE);
         }
+        if let Some(x) = &mut self.xvfb {
+            // Only set when the connection (not Xvfb) failed; make sure Xvfb does not linger.
+            process::stop_xvfb(x);
+        }
+        self.xvfb = None;
         // Let in-flight requests observe the state before the sockets go away with the process.
         std::thread::sleep(Duration::from_millis(100));
     }
