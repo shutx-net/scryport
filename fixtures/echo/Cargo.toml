@@ -1,0 +1,9 @@
+[package]
+name = "scryport-echo"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "scryport-echo"
+path = "src/main.rs"
