@@ -1,11 +1,14 @@
 pub mod args;
 pub mod error;
+pub mod launch;
+pub mod lifecycle;
 pub mod output;
 
+use crate::session::meta::SessionState;
 use crate::session::{self, protocol::PROTOCOL_VERSION, stale};
 use args::{Cli, Command, WaitCommand};
-use clap::Parser;
 use clap::error::ErrorKind;
+use clap::{Parser, ValueEnum};
 use error::CliError;
 use serde_json::{Map, Value, json};
 
@@ -14,6 +17,8 @@ use serde_json::{Map, Value, json};
 pub struct Ctx {
     pub session: String,
     pub timeout_ms: u64,
+    /// The targeted session was a stale one with state `display_lost` that the sweep just removed.
+    pub display_lost: bool,
 }
 
 /// Convert a clap error into the JSON result (help is a success, everything else is `usage`).
@@ -26,8 +31,15 @@ pub fn clap_error_result(e: &clap::Error) -> Result<Map<String, Value>, CliError
             Ok(m)
         }
         _ => {
-            let first = text.lines().next().unwrap_or("").trim();
-            let msg = first.strip_prefix("error: ").unwrap_or(first);
+            // Everything before the "Usage:" / "For more information" trailer, on one line.
+            let msg = text
+                .lines()
+                .map(str::trim)
+                .take_while(|l| !l.starts_with("Usage:") && !l.starts_with("For more information"))
+                .filter(|l| !l.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ");
+            let msg = msg.strip_prefix("error: ").unwrap_or(&msg);
             Err(CliError::usage(if msg.is_empty() {
                 "invalid usage"
             } else {
@@ -66,15 +78,46 @@ fn not_implemented() -> Result<Map<String, Value>, CliError> {
     Err(CliError::internal("not implemented yet"))
 }
 
-fn dispatch(cli: &Cli, _ctx: &Ctx) -> Result<Map<String, Value>, CliError> {
+fn dispatch(cli: &Cli, ctx: &Ctx) -> Result<Map<String, Value>, CliError> {
     match &cli.command {
+        Command::Launch {
+            replace,
+            width,
+            height,
+            env,
+            cwd,
+            no_wait,
+            idle_timeout,
+            command,
+        } => launch::run(
+            ctx,
+            &launch::Opts {
+                replace: *replace,
+                width: *width,
+                height: *height,
+                env,
+                cwd: cwd.as_deref(),
+                no_wait: *no_wait,
+                idle_timeout: *idle_timeout,
+                command,
+            },
+        ),
+        Command::Status => lifecycle::call_session(ctx, "status", json!({})),
+        Command::Logs { stream, tail } => {
+            let stream = stream
+                .and_then(|s| s.to_possible_value())
+                .map(|v| v.get_name().to_string());
+            lifecycle::call_session(ctx, "logs", json!({"stream": stream, "tail": tail}))
+        }
+        Command::Stop { all } => lifecycle::stop(ctx, *all),
+        Command::Sessions => lifecycle::sessions(),
         Command::Version => {
             let mut m = Map::new();
             m.insert("version".into(), json!(env!("CARGO_PKG_VERSION")));
             m.insert("protocol".into(), json!(PROTOCOL_VERSION));
             Ok(m)
         }
-        // Phases 4-7 replace these arms with local functions or `protocol::call` + `emit_raw`.
+        // Phases 5-7 replace the remaining arms with `lifecycle::call_session` or local functions.
         _ => not_implemented(),
     }
 }
@@ -97,10 +140,19 @@ fn run_parsed(cli: Cli) -> Result<Map<String, Value>, CliError> {
         timeout_ms: cli
             .timeout
             .unwrap_or_else(|| default_timeout_ms(&cli.command)),
+        display_lost: false,
     };
+    let mut display_lost = false;
     for s in stale::sweep() {
         output::verbose(format!("swept stale session '{}'", s.name));
+        if s.name == ctx.session && s.state == Some(SessionState::DisplayLost) {
+            display_lost = true;
+        }
     }
+    let ctx = Ctx {
+        display_lost,
+        ..ctx
+    };
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| dispatch(&cli, &ctx)));
     r.unwrap_or_else(|_| Err(CliError::internal("internal panic")))
 }
@@ -109,6 +161,14 @@ fn run_parsed(cli: Cli) -> Result<Map<String, Value>, CliError> {
 pub fn run() -> i32 {
     std::panic::set_hook(Box::new(|info| output::verbose(format!("panic: {info}"))));
     let result = match Cli::try_parse_from(std::env::args_os()) {
+        Ok(Cli {
+            command: Command::Supervisor { dir, ready_fd },
+            ..
+        }) => {
+            // The supervisor has no terminal: panics must reach supervisor.log.
+            std::panic::set_hook(Box::new(|info| eprintln!("supervisor panic: {info}")));
+            return crate::supervisor::run(dir, ready_fd);
+        }
         Ok(cli) => run_parsed(cli),
         Err(e) => {
             // `--verbose` may precede a parse error; honor it best-effort.
@@ -163,15 +223,33 @@ mod tests {
         let ctx = Ctx {
             session: "default".into(),
             timeout_ms: 1,
+            display_lost: false,
         };
-        let e = dispatch(&cli, &ctx).unwrap_err();
+        let e = dispatch(&p(&["windows"]), &ctx).unwrap_err();
         assert_eq!(
             (e.code, e.message.as_str()),
             (ErrorCode::Internal, "not implemented yet")
         );
+        let _ = cli;
         let v = dispatch(&p(&["version"]), &ctx).unwrap();
         assert_eq!(v["protocol"], 1);
         assert_eq!(v["version"], "0.1.0");
+    }
+
+    #[test]
+    fn usage_message_names_missing_arguments() {
+        let e = clap_error_result(&err_of(&["click", "5"])).unwrap_err();
+        assert_eq!(e.code, ErrorCode::Usage);
+        assert!(
+            e.message
+                .starts_with("the following required arguments were not provided:"),
+            "{}",
+            e.message
+        );
+        assert!(e.message.contains("<Y>"), "{}", e.message);
+        assert!(!e.message.contains('\n'));
+        assert!(!e.message.contains("Usage:"));
+        assert!(!e.message.contains("For more information"));
     }
 
     #[test]

@@ -202,6 +202,13 @@ pub enum Command {
     },
     /// Print the version
     Version,
+    /// Internal: run the detached session supervisor
+    #[command(name = "__supervisor", hide = true)]
+    Supervisor {
+        dir: PathBuf,
+        #[arg(long)]
+        ready_fd: i32,
+    },
 }
 
 #[derive(Subcommand, Debug)]

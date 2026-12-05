@@ -6,6 +6,10 @@
 mod cli;
 #[allow(dead_code)]
 mod session;
+#[allow(dead_code)]
+mod supervisor;
+#[allow(dead_code)]
+mod x11;
 
 fn main() {
     std::process::exit(cli::run())

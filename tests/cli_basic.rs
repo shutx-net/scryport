@@ -61,11 +61,11 @@ fn usage_errors() {
 }
 
 #[test]
-fn not_implemented_yet() {
+fn status_without_session_is_not_found() {
     let (o, _x) = run(&["status"]);
-    assert_eq!(o.status.code(), Some(1));
+    assert_eq!(o.status.code(), Some(3));
     assert!(o.stderr.is_empty());
     let v = one_json(&o);
-    assert_eq!(v["error"]["code"], "internal");
-    assert_eq!(v["error"]["message"], "not implemented yet");
+    assert_eq!(v["ok"], false);
+    assert_eq!(v["error"]["code"], "session_not_found");
 }

@@ -20,8 +20,21 @@ pub fn proc_start_ticks(pid: u32) -> Option<u64> {
     parse_start_ticks(&stat)
 }
 
+/// Process state letter (field 3) of a /proc/<pid>/stat line.
+pub fn parse_state(stat: &str) -> Option<char> {
+    stat[stat.rfind(')')? + 1..]
+        .split_whitespace()
+        .next()?
+        .chars()
+        .next()
+}
+
+/// True when the pid still names the same process (start time) and it is not a zombie.
 pub fn is_alive(pid: u32, ticks: u64) -> bool {
-    proc_start_ticks(pid) == Some(ticks)
+    let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+        return false;
+    };
+    parse_start_ticks(&stat) == Some(ticks) && parse_state(&stat) != Some('Z')
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -117,6 +130,30 @@ pub fn sweep() -> Vec<Swept> {
 mod tests {
     use super::*;
     use crate::session::meta::{sample, write_atomic};
+
+    #[test]
+    fn parse_state_after_tricky_comm() {
+        assert_eq!(parse_state("1 (a) b) Z 0 0"), Some('Z'));
+        assert_eq!(parse_state("1 (sleep) S 0 0"), Some('S'));
+        assert_eq!(parse_state("garbage"), None);
+    }
+
+    #[test]
+    fn zombies_are_not_alive() {
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let pid = child.id();
+        let ticks = proc_start_ticks(pid).unwrap();
+        // wait until it exited without reaping it (it stays a zombie)
+        for _ in 0..200 {
+            let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+            if parse_state(&stat) == Some('Z') {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(!is_alive(pid, ticks));
+        child.wait().unwrap();
+    }
 
     #[test]
     fn parse_stat_with_tricky_comm() {
