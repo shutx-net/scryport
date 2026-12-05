@@ -29,9 +29,35 @@
             doCheck = false;
             meta.mainProgram = "scryport";
           };
+          raylib-odin = pkgs.stdenv.mkDerivation {
+            pname = "scryport-raylib-odin";
+            version = "0.1.0";
+            src = ./fixtures/raylib-odin;
+            nativeBuildInputs = [
+              pkgs.odin
+              pkgs.makeWrapper
+            ];
+            buildInputs = [ pkgs.raylib ];
+            buildPhase = ''
+              runHook preBuild
+              export HOME=$TMPDIR
+              odin build . -out:scryport-raylib-odin
+              runHook postBuild
+            '';
+            installPhase = ''
+              runHook preInstall
+              install -Dm755 scryport-raylib-odin $out/bin/scryport-raylib-odin
+              wrapProgram $out/bin/scryport-raylib-odin \
+                --prefix LD_LIBRARY_PATH : ${lib.makeLibraryPath [ pkgs.libglvnd pkgs.mesa ]} \
+                --set-default LIBGL_DRIVERS_PATH ${pkgs.mesa}/lib/dri \
+                --set-default __EGL_VENDOR_LIBRARY_FILENAMES ${pkgs.mesa}/share/glvnd/egl_vendor.d/50_mesa.json
+              runHook postInstall
+            '';
+            meta.mainProgram = "scryport-raylib-odin";
+          };
         in
         {
-          inherit scryport;
+          inherit scryport raylib-odin;
           default = scryport;
         }
       );
