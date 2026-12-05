@@ -1,8 +1,8 @@
-# Desktop DevTools — 初期構想
+# scryport — 初期構想
 
 > Status: Draft / Exploratory
 > 
-> プロジェクト名・技術選定・プロトコル仕様は暫定。今後の調査および設計議論の起点とする。
+> 本書は構想の記録であり、今後の調査および設計議論の起点とする。Phase 1 で確定した仕様と技術選定は [phase1.md](./phase1.md) に定める。Phase 2 以降のプロトコル仕様は暫定。
 
 ## 1. 背景
 
@@ -32,7 +32,7 @@ Web アプリケーション開発では、Chromium、Playwright、Chrome DevToo
 
 ```mermaid
 flowchart TD
-    Agent[AI Coding Agent] -->|CLI / optional MCP| Core[Desktop DevTools Core]
+    Agent[AI Coding Agent] -->|CLI / optional MCP| Core[scryport Core]
     Core --> Session[Session / Process Manager]
     Core --> Display[Display Backend]
     Core --> Input[Input Controller]
@@ -81,32 +81,14 @@ CLI を主要インターフェースとし、AI エージェントからの利�
 
 ## 6. CLI の構想
 
-以下は使用イメージであり、コマンド名、引数、セッション管理方式は未確定とする。`dtool` は仮称。
+外部操作レイヤーの CLI（セッション管理、画面取得、入力、待機）は [phase1.md](./phase1.md) で確定した。
+
+内部検査機能のコマンドは Phase 2 で設計する。以下は使用イメージであり、コマンド名と引数は未確定とする。
 
 ```bash
-# 独立したディスプレイでアプリケーションを起動
-dtool launch ./app --width 1920 --height 1080
-
-# ウィンドウ一覧とスクリーンショット
-dtool windows --json
-dtool screenshot --output screen.png
-
-# 入力操作
-dtool click 400 300
-dtool drag 100 200 400 500
-dtool scroll --delta -120
-dtool key Ctrl+s
-dtool type "Hello World"
-
-# オプションの内部検査機能
-dtool inspect --json
-dtool metrics --json
-
-# セッション終了
-dtool stop
+scryport inspect
+scryport metrics
 ```
-
-CLI は、構造化された機械可読出力、終了コード、明示的なタイムアウト、診断ログを提供する方向で検討する。複数セッションを識別する方法や、別々の CLI 呼び出し間で状態を維持する仕組みは今後設計する。
 
 ## 7. Debug Protocol の構想
 
@@ -158,59 +140,50 @@ Odin で実装される 3D ソースコードグラフ可視化アプリケー�
 
 スクリーンショットによる視覚的評価だけでなく、構造化された情報を利用することで、状態検査の精度向上や画像解析の回数削減を期待する。
 
-## 9. 技術スタックの初期候補
+## 9. 技術スタックの候補
+
+Phase 1 の技術選定（Rust、Linux、X11 / Xvfb、XTEST、ソフトウェアレンダリング、Nix flakes）は [phase1.md](./phase1.md) で確定した。Phase 2 以降については次を候補とする。
 
 | 項目 | 候補 |
 | --- | --- |
-| コア / CLI | Go |
-| 初期対応 OS | Linux |
-| 初期ディスプレイバックエンド | X11 / Xvfb |
-| 入力制御 | X11 / XTEST |
-| 画面取得 | X11 / PNG |
-| ソフトウェアレンダリング | Mesa llvmpipe（対応する描画構成で利用） |
-| IPC | Unix Domain Socket |
+| Debug Adapter との IPC | Unix Domain Socket |
 | 内部検査プロトコル | JSON-RPC 2.0 |
 | 初期 Adapter | Odin（将来的に C ABI 等を検討） |
-| 開発環境 | Nix flakes |
-| AI 統合 | CLI、オプションとして MCP |
+| AI 統合 | CLI に加え、オプションとして MCP |
 
-MVP では Xvfb、xdotool、ImageMagick 等の既存ツールを組み合わせる方法も候補とし、必要性に応じて直接 X11 API を操作する実装へ移行する。X11 を初期候補とするが、Wayland ネイティブアプリケーションや GPU アクセラレーションが必要なアプリケーションへの適合性を調査し、選定を見直す余地を残す。
+Wayland ネイティブアプリケーションや GPU アクセラレーションが必要なアプリケーションへの適合性は、Phase 1 の事前検証の結果を踏まえて調査する。
 
 ## 10. セキュリティと実行時の考慮事項
 
 - Debug Adapter は原則として開発・テストビルドでのみ有効化し、本番ビルドへの露出を防止する。
 - IPC はローカルアクセスを前提とし、ソケットの権限やセッション間の分離を検討する。
 - 仮想ディスプレイによる GUI の分離と、プロセス・ファイルシステム・ネットワークのセキュリティ隔離は別の問題として扱う。
-- セッション終了時や異常終了時のプロセス、ソケット、一時ファイルの解放方法を設計する。
 - スクリーンショット、ログ、内部状態に機密情報が含まれる可能性を考慮する。
 
 ## 11. 暫定ロードマップ
 
 | Phase | 内容 | 到達目標 |
 | --- | --- | --- |
-| 1 — Desktop Harness | Linux 上の仮想ディスプレイ、プロセス管理、画面取得、入力操作 | 対象アプリケーションを変更せず、AI エージェントが一連の GUI 操作を実行できる |
+| 1 — Desktop Harness（[仕様](./phase1.md)） | Linux 上の仮想ディスプレイ、プロセス管理、画面取得、入力操作 | 対象アプリケーションを変更せず、AI エージェントが一連の GUI 操作を実行できる |
 | 2 — Debug Protocol | IPC、プロトコル設計、Odin Adapter | 外部操作に加えて、対象アプリケーションの内部状態を取得できる |
 | 3 — Visual Testing | 画像差分、操作シーケンス、回帰テスト、CI 連携 | 再現可能な GUI 検証を自動化できる |
 | 4 — Extension | Wayland、他 OS、言語別 Adapter、MCP | 必要性に応じて対応範囲を拡大する |
 
 ## 12. 今後の検討事項
 
-初期構想を具体化する際に、少なくとも以下を調査・議論する。
+Phase 1 で決定した事項を除き、少なくとも以下を調査・議論する。
 
 - 既存の GUI 自動化ツール、ヘッドレスコンポジタ、アクセシビリティ API、GPU デバッガー、AI 向けデスクトップ操作基盤との比較と差別化。
-- X11 / Xvfb とヘッドレス Wayland の比較、および初期バックエンドの確定。
-- GPU アクセラレーション、OpenGL、Vulkan、ソフトウェアレンダリングとの互換性。
-- CLI 呼び出し間でのセッション維持、常駐デーモンの要否、並列セッションと異常終了時の後始末。
-- ウィンドウの識別、入力座標の基準、DPI、フォーカス、キーボードレイアウト、描画完了待ちの扱い。
+- GPU アクセラレーション、Vulkan、ヘッドレス Wayland への対応。
 - Debug Protocol の責務、バージョン管理、capability negotiation、イベント・バイナリデータ転送の設計。
 - アプリケーション側の Adapter SDK の責務、描画スレッドとの同期、実装コスト、言語間の互換性。
 - アクセシビリティツリーと独自シーングラフの共通化の可否、フレームワーク固有の拡張方法。
 - 画像比較の許容誤差、アニメーション、時刻、乱数シード、フォントや描画環境の再現性。
 - AI エージェントへの画像・構造化データの受け渡し、操作回数やトークン消費の評価。
-- 配布方式、外部依存、ライセンス、MVP の範囲、プロジェクト名の確定。
+- 配布方式とライセンス。
 
 ## 13. 現時点でのスコープ
 
 本書は実装仕様書ではなく、構想の記録である。初期段階では、特定のレンダラーへの対応、全 OS 対応、独自コンポジタの開発、完全な GUI 構造の自動抽出、汎用 GPU デバッガーの実装などを確約しない。
 
-まずは既存の仕組みを活用した外部操作レイヤーの実現可能性と、任意の内部検査プロトコルがもたらす価値を検討し、その結果を踏まえて MVP の設計を確定する。
+まずは Phase 1 で外部操作レイヤーを実現し、その上で任意の内部検査プロトコルがもたらす価値を検討する。
