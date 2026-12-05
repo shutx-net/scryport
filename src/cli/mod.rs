@@ -88,6 +88,13 @@ fn absolute(p: &std::path::Path) -> Result<std::path::PathBuf, CliError> {
         .map_err(|e| CliError::internal(format!("cannot determine the working directory: {e}")))
 }
 
+/// The command-line spelling of a `ValueEnum` value.
+fn value_name<T: ValueEnum>(v: &T) -> String {
+    v.to_possible_value()
+        .map(|p| p.get_name().to_string())
+        .unwrap_or_default()
+}
+
 fn dispatch(cli: &Cli, ctx: &Ctx) -> Result<Map<String, Value>, CliError> {
     match &cli.command {
         Command::Launch {
@@ -139,7 +146,59 @@ fn dispatch(cli: &Cli, ctx: &Ctx) -> Result<Map<String, Value>, CliError> {
         Command::Wait {
             what: WaitCommand::Window { title },
         } => lifecycle::call_session(ctx, "wait_window", json!({"title": title})),
-        // Phases 6-7 replace the remaining arms with `lifecycle::call_session` or local functions.
+        Command::Move { x, y, window } => lifecycle::call_session(
+            ctx,
+            "move",
+            json!({"x": x, "y": y, "window": window.map(|w| w.0)}),
+        ),
+        Command::Click {
+            x,
+            y,
+            button,
+            count,
+            hold_ms,
+            window,
+        } => lifecycle::call_session(
+            ctx,
+            "click",
+            json!({"x": x, "y": y, "button": value_name(button), "count": count,
+                   "hold_ms": hold_ms, "window": window.map(|w| w.0)}),
+        ),
+        Command::Drag {
+            x1,
+            y1,
+            x2,
+            y2,
+            button,
+            duration_ms,
+            window,
+        } => lifecycle::call_session(
+            ctx,
+            "drag",
+            json!({"x1": x1, "y1": y1, "x2": x2, "y2": y2, "button": value_name(button),
+                   "duration_ms": duration_ms, "window": window.map(|w| w.0)}),
+        ),
+        Command::Scroll {
+            direction,
+            count,
+            at,
+            window,
+        } => lifecycle::call_session(
+            ctx,
+            "scroll",
+            json!({"direction": value_name(direction), "count": count,
+                   "at": at.map(|p| json!({"x": p.x, "y": p.y})),
+                   "window": window.map(|w| w.0)}),
+        ),
+        Command::Key { combo, hold_ms } => {
+            lifecycle::call_session(ctx, "key", json!({"combo": combo, "hold_ms": hold_ms}))
+        }
+        Command::Type { text } => {
+            // Nothing reaches the supervisor when the text has an unsupported character.
+            crate::x11::keymap::validate_text(text)?;
+            lifecycle::call_session(ctx, "type", json!({"text": text}))
+        }
+        // Phase 7 replaces the remaining arms (resize, wait stable/exit).
         _ => not_implemented(),
     }
 }
@@ -247,7 +306,7 @@ mod tests {
             timeout_ms: 1,
             display_lost: false,
         };
-        let e = dispatch(&p(&["move", "1", "2"]), &ctx).unwrap_err();
+        let e = dispatch(&p(&["resize", "1", "2"]), &ctx).unwrap_err();
         assert_eq!(
             (e.code, e.message.as_str()),
             (ErrorCode::Internal, "not implemented yet")

@@ -4,6 +4,7 @@ use crate::cli::error::{CliError, ErrorCode};
 use crate::session::dir::SessionPaths;
 use crate::session::meta::{self, SessionMeta, SessionState};
 use crate::x11::conn::X;
+use crate::x11::keymap::Keymap;
 use crate::x11::windows::Table;
 use serde_json::{Value, json};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -48,6 +49,8 @@ pub struct Inner {
     pub reply_written: bool,
     pub meta: SessionMeta,
     pub x: Option<X>,
+    /// Server keymap read after the X connection was made (spec §9.3).
+    pub keymap: Option<Arc<Keymap>>,
     pub main_window: Option<WindowInfo>,
     /// Top-level windows maintained by the tracker thread.
     pub table: Table,
@@ -61,6 +64,8 @@ pub struct Shared {
     pub paths: SessionPaths,
     pub inner: Mutex<Inner>,
     pub cv: Condvar,
+    /// Serializes input sequences so concurrent requests never interleave their events.
+    pub input: Mutex<()>,
     /// Set once the capture threads exist.
     pub stdout_truncated: OnceLock<Arc<AtomicBool>>,
     pub stderr_truncated: OnceLock<Arc<AtomicBool>>,
@@ -78,12 +83,14 @@ impl Shared {
                 reply_written: false,
                 meta,
                 x: None,
+                keymap: None,
                 main_window: None,
                 table: Table::default(),
                 tracker_lost: false,
                 shot_counter: 1,
             }),
             cv: Condvar::new(),
+            input: Mutex::new(()),
             stdout_truncated: OnceLock::new(),
             stderr_truncated: OnceLock::new(),
         })

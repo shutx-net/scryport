@@ -124,7 +124,12 @@ impl Sup {
         let xvfb_pid = xvfb.id();
         self.xvfb = Some(xvfb);
         let x = conn::connect(display, &cookie)?;
-        self.shared.lock().x = Some(x);
+        let keymap = crate::x11::keymap::Keymap::load(&x)?;
+        {
+            let mut g = self.shared.lock();
+            g.x = Some(x);
+            g.keymap = Some(std::sync::Arc::new(keymap));
+        }
         crate::x11::windows::start(&self.shared)?;
         self.shared.update_meta(|m| {
             m.display = Some(format!(":{display}"));
