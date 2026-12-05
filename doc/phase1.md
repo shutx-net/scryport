@@ -3,7 +3,6 @@
 > Status: Draft
 >
 > [init-plan.md](./init-plan.md) の Phase 1（外部操作レイヤー）を実装可能な粒度まで具体化する。
-> init-plan.md 中の仮称 `dtool` は、本書以降 `scryport` と読み替える。
 > 「暫定」と記した値は実装中の検証結果で見直してよい。
 
 ## 1. 到達目標
@@ -22,16 +21,17 @@ GPU もホストのディスプレイもない Linux 環境（Docker コンテ�
 
 | # | 項目 | 決定 |
 | --- | --- | --- |
-| D1 | 名称 | プロジェクト名・バイナリ名とも `scryport`。環境変数は `SCRYPORT_*`、Go module は `github.com/shutx-net/scryport` |
+| D1 | 名称 | プロジェクト名・バイナリ名とも `scryport`。環境変数は `SCRYPORT_*`、crate 名も `scryport` |
 | D2 | Phase 1 の範囲 | Desktop Harness のみ。Debug Adapter は Phase 2。ただし `launch` がソケットパスを環境変数で渡す口だけ用意する（§6.2） |
 | D3 | セッション維持 | セッションごとに常駐 supervisor プロセスを起動し、CLI は Unix Domain Socket 経由で指示する |
-| D4 | 入力・画面取得の実装 | Go から X11 プロトコルを直接操作する。xdotool や ImageMagick は使わない |
+| D4 | 入力・画面取得の実装 | Rust から X11 プロトコルを直接操作する。xdotool や ImageMagick は使わない |
 | D5 | ウィンドウマネージャ | 起動しない。位置・サイズ・フォーカスは supervisor が直接制御する（§8） |
 | D6 | 出力形式 | 全コマンドが stdout に JSON を 1 つ出力する。人間向け表示は Phase 1 では提供しない |
-| D7 | 検証用アプリ | Go 製の最小 X11 アプリ（結合テスト用）と、Odin + raylib のサンプル（OpenGL 経路の確認用）の 2 つ |
+| D7 | 検証用アプリ | Rust 製の最小 X11 アプリ（結合テスト用）と、Odin + raylib のサンプル（OpenGL 経路の確認用）の 2 つ |
 | D8 | 文字入力 | `type` は印字可能な ASCII のみ。それ以外は明示的なエラー |
 | D9 | 既定の画面 | 1280×800、色深度 24、96 DPI、US 配列（暫定） |
 | D10 | 座標系 | スクリーン左上を原点とするピクセル座標。スクリーンショットと 1:1 で対応させ、縮小はしない |
+| D11 | 実装言語 | Rust。X11 ライブラリの成熟度、将来の Wayland 対応、Adapter の C ABI 化を見据えて選定した |
 
 ## 3. スコープ
 
@@ -66,18 +66,20 @@ flowchart LR
 - supervisor は CLI と同じバイナリの内部サブコマンドとして動く。`launch` が端末から切り離して起動する。
 - supervisor は Xvfb と対象アプリの親プロセスであり、X11 接続を 1 本保持し続ける。
 - CLI と supervisor の間のプロトコルは内部仕様とし、互換性を保証しない。接続時にバージョンを照合し、不一致なら `version_mismatch` を返す。
+- supervisor は非同期ランタイムを使わず、スレッドで実装する（暫定）。同時接続は少数であり、プロセス制御の挙動をスレッド単位で把握しやすくするためである。
 
 ### 4.1 リポジトリ構成
 
 ```
-cmd/scryport/          エントリポイント
-internal/cli/          コマンド定義、出力、エラー
-internal/session/      セッションディレクトリ、発見、stale の掃除
-internal/supervisor/   ライフサイクル、プロセス管理、要求の処理
-internal/x11/          接続、入力、画面取得、ウィンドウ追跡、キーマップ
-fixtures/echo/         Go 製 X11 検証アプリ
+Cargo.toml             ルートパッケージ兼 workspace
+src/main.rs            エントリポイント
+src/cli/               コマンド定義、出力、エラー
+src/session/           セッションディレクトリ、発見、stale の掃除
+src/supervisor/        ライフサイクル、プロセス管理、要求の処理
+src/x11/               接続、入力、画面取得、ウィンドウ追跡、キーマップ
+tests/                 結合テスト
+fixtures/echo/         Rust 製 X11 検証アプリ（workspace メンバー）
 fixtures/raylib-odin/  Odin + raylib サンプル
-test/e2e/              結合テスト
 doc/
 flake.nix
 ```
@@ -87,8 +89,8 @@ flake.nix
 | 種別 | 内容 |
 | --- | --- |
 | 実行時 | `Xvfb`（および Xvfb が必要とする `xkbcomp` とキーボード定義）。対象アプリが OpenGL を使う場合は Mesa のソフトウェアレンダラ |
-| ビルド時 | Go、X11 プロトコルライブラリ（候補: `github.com/jezek/xgb`。XTEST 拡張を含むことを S3 で確認する） |
-| 開発環境 | Nix flakes で Go、Xvfb、Mesa、Odin、raylib を提供する |
+| ビルド時 | Rust（stable）、X11 プロトコルライブラリ `x11rb`（C ライブラリに依存しない純 Rust の接続を使う。XTEST での入力は S3 で確認する） |
+| 開発環境 | Nix flakes で Rust、Xvfb、Mesa、Odin、raylib を提供する |
 
 `Xvfb` が見つからない場合は `dependency_missing` を返し、ヒントに導入方法を示す。
 
@@ -134,7 +136,7 @@ stateDiagram-v2
 
 - 対象アプリは独立したプロセスグループで起動する。停止時はグループに SIGTERM を送り、3 秒（暫定）待って残っていれば SIGKILL を送る。
 - その後 Xvfb を停止し、セッションディレクトリを削除する。
-- supervisor が強制終了された場合に備え、子プロセスには親の終了で SIGKILL が届く設定（`PR_SET_PDEATHSIG`）を付ける。Go ではこの設定が起動元の OS スレッドに紐づくため、子の起動は専用の固定スレッドから行う。
+- supervisor が強制終了された場合に備え、子プロセスには親の終了で SIGKILL が届く設定（`PR_SET_PDEATHSIG`）を付ける。この設定は子を起動したスレッドの終了で発火するため、子の起動は supervisor の存続中ずっと生きているスレッドから行う。
 - CLI は実行のたびに、supervisor が存在しないセッションディレクトリ（stale）を検出して掃除する。PID の再利用による誤判定を避けるため、PID と起動時刻の両方で照合する。
 - 制限: プロセスグループから離脱する孫プロセスは回収できない。必要になれば cgroup の利用を検討する。
 
@@ -316,9 +318,9 @@ scryport stop
 
 ## 12. 検証用アプリ
 
-### 12.1 `fixtures/echo`（Go、X11 直接）
+### 12.1 `fixtures/echo`（Rust、X11 直接）
 
-結合テストの対象とする。追加のツールチェーンを必要とせず、描画が決定的であること。
+結合テストの対象とする。本体と同じツールチェーンでビルドでき、描画が決定的であること。
 
 - 受け取った入力イベントを、1 行 1 JSON で stdout に出力する。テストは `logs` でこれを検証する。
 - 最後のクリック位置に矩形を描き、キー入力で背景色を変える。テストは画素の色でこれを検証する。
@@ -358,12 +360,12 @@ OpenGL をソフトウェア描画する経路の確認に使う。初期ユー�
 | --- | --- | --- |
 | S1 | Xvfb とソフトウェア描画で Odin + raylib のアプリが起動し、ルートウィンドウの取得で描画結果が得られるか | X11 を初期バックエンドとする前提 |
 | S2 | ウィンドウマネージャなしで、GLFW と SDL のアプリにフォーカス、キー入力、リサイズが正しく届くか | D5 |
-| S3 | 候補の Go ライブラリで XTEST 入力と画面取得ができるか。保持時間は何 ms 必要か | D4、§9.1 |
+| S3 | `x11rb` で XTEST 入力と画面取得ができるか。保持時間は何 ms 必要か | D4、§9.1 |
 | S4 | 非 root のコンテナで Xvfb が起動するか | A1 |
 
 ### M1 — 骨格
 
-Go module、Nix flake、出力規約とエラー体系、セッションディレクトリ、supervisor の起動と接続、`launch` / `status` / `sessions` / `stop` / `logs` / `version`。
+Cargo workspace、Nix flake、出力規約とエラー体系、セッションディレクトリ、supervisor の起動と接続、`launch` / `status` / `sessions` / `stop` / `logs` / `version`。
 
 ### M2 — 画面取得とウィンドウ
 
