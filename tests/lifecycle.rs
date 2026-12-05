@@ -176,6 +176,9 @@ fn launch_wait_timeout_tears_down() {
     assert_eq!(h.cmd(&["status"]).error_code(), "session_not_found");
 }
 
+/// A fake host display that the app must not inherit.
+const HOST_DISPLAY: &str = "host.invalid:0";
+
 #[test]
 fn app_environment_is_pinned() {
     let h = Harness::new("env");
@@ -193,7 +196,9 @@ fn app_environment_is_pinned() {
             "env; echo ENV-DONE; sleep 60",
         ],
         &[
-            ("DISPLAY", ":0"),
+            // Never equal to a display Xvfb picks (":N"), even when it picks :0 in a
+            // clean container.
+            ("DISPLAY", HOST_DISPLAY),
             ("WAYLAND_DISPLAY", "wayland-0"),
             ("WAYLAND_SOCKET", "3"),
             ("GDK_BACKEND", "wayland"),
@@ -205,7 +210,7 @@ fn app_environment_is_pinned() {
     );
     assert!(r.ok(), "{}", r.json);
     let display = r.json["display"].as_str().unwrap().to_string();
-    assert_ne!(display, ":0");
+    assert_ne!(display, HOST_DISPLAY);
     assert!(wait_log(&h, "stdout", "ENV-DONE"));
     let out =
         lines(&h.cmd(&["logs", "--stream", "stdout", "--tail", "500"]).json["stdout"]["lines"]);
