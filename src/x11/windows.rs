@@ -278,7 +278,10 @@ fn handle_event(shared: &Shared, x: &X, ev: Event) {
     let known = |shared: &Shared, id: u32| shared.lock().table.contains(id);
     match ev {
         Event::CreateNotify(e) if e.parent == x.root => {
-            if let Some(w) = probe(&x.conn, e.window) {
+            if let Some(mut w) = probe(&x.conn, e.window) {
+                // A new window starts unmapped; its MapNotify (in event order) sets the mapped
+                // state. Trusting the probe would order windows by probe time, not map time.
+                w.mapped = false;
                 apply(shared, x, |t| t.upsert(w));
             }
         }
