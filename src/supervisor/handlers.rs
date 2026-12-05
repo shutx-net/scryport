@@ -12,7 +12,7 @@ use crate::x11::windows::{self, Wait};
 use serde_json::{Value, json};
 use std::sync::{Arc, MutexGuard, TryLockError};
 use std::time::{Duration, Instant};
-use x11rb::protocol::xproto::ConnectionExt as _;
+use x11rb::protocol::xproto::{ConfigureWindowAux, ConnectionExt as _};
 
 /// Upper bound for a `stop` request to wait for the main thread's teardown.
 const STOP_WAIT: Duration = Duration::from_secs(30);
@@ -26,13 +26,16 @@ pub fn handle(shared: &Shared, req: &Request) -> Value {
         "windows" => windows_cmd(shared),
         "screenshot" => screenshot(shared, &req.args),
         "wait_window" => wait_window(shared, &req.args, req.timeout_ms),
+        "wait_stable" => wait_stable(shared, &req.args, req.timeout_ms),
+        "wait_exit" => wait_exit(shared, req.timeout_ms),
+        "resize" => resize(shared, &req.args, req.timeout_ms),
         "move" => move_cmd(shared, &req.args, deadline),
         "click" => click(shared, &req.args, deadline),
         "drag" => drag(shared, &req.args, deadline),
         "scroll" => scroll(shared, &req.args, deadline),
         "key" => key_cmd(shared, &req.args, deadline),
         "type" => type_cmd(shared, &req.args, deadline),
-        _ => Err(CliError::internal("not implemented yet")),
+        other => Err(CliError::internal(format!("unknown command '{other}'"))),
     };
     super::server::finish(r)
 }
@@ -162,6 +165,35 @@ fn windows_cmd(shared: &Shared) -> Result<Value, CliError> {
     Ok(json!({"ok": true, "session": shared.lock().meta.name, "windows": list}))
 }
 
+/// The captured region: the whole screen, or the visible part of `window`.
+fn region_for(shared: &Shared, x: &X, window: Option<u32>) -> Result<Rect, CliError> {
+    let screen = Rect {
+        x: 0,
+        y: 0,
+        width: u32::from(x.width),
+        height: u32::from(x.height),
+    };
+    let Some(id) = window else {
+        return Ok(screen);
+    };
+    let w = windows::get(shared, id).ok_or_else(|| no_such_window(id))?;
+    let not_visible = || {
+        CliError::new(ErrorCode::WindowNotFound, "window is not visible")
+            .hint("list windows with: scryport windows")
+    };
+    if !w.mapped {
+        return Err(not_visible());
+    }
+    Rect {
+        x: w.x,
+        y: w.y,
+        width: w.width,
+        height: w.height,
+    }
+    .intersect(&screen)
+    .ok_or_else(not_visible)
+}
+
 fn screenshot(shared: &Shared, args: &Value) -> Result<Value, CliError> {
     shared.require_running()?;
     let x = x_conn(shared)?;
@@ -179,33 +211,7 @@ fn screenshot(shared: &Shared, args: &Value) -> Result<Value, CliError> {
             parent.display()
         )));
     }
-    let screen = Rect {
-        x: 0,
-        y: 0,
-        width: u32::from(x.width),
-        height: u32::from(x.height),
-    };
-    let rect = match window {
-        None => screen,
-        Some(id) => {
-            let w = windows::get(shared, id).ok_or_else(|| no_such_window(id))?;
-            let not_visible = || {
-                CliError::new(ErrorCode::WindowNotFound, "window is not visible")
-                    .hint("list windows with: scryport windows")
-            };
-            if !w.mapped {
-                return Err(not_visible());
-            }
-            Rect {
-                x: w.x,
-                y: w.y,
-                width: w.width,
-                height: w.height,
-            }
-            .intersect(&screen)
-            .ok_or_else(not_visible)?
-        }
-    };
+    let rect = region_for(shared, &x, window)?;
     let path = match output {
         Some(p) => p,
         None => {
@@ -271,6 +277,155 @@ fn wait_window(shared: &Shared, args: &Value, timeout_ms: u64) -> Result<Value, 
             exit_code,
             signal,
         )),
+        Wait::DisplayLost => Err(super::state::display_lost_error()),
+    }
+}
+
+/// Base interval between the captures of `wait stable`, plus a small varying offset. The
+/// sampling must be much faster than the changes it looks for: an application that toggles its
+/// picture every 50 ms is invisible to a sampler with a similar (fixed) period.
+const STABLE_STEP_MS: u64 = 15;
+
+fn stable_step(n: u64) -> Duration {
+    Duration::from_millis(STABLE_STEP_MS + (n * 7) % 9)
+}
+
+fn wait_stable(shared: &Shared, args: &Value, timeout_ms: u64) -> Result<Value, CliError> {
+    shared.require_running()?;
+    let x = x_conn(shared)?;
+    let window = parse_window_arg(args)?;
+    let quiet = Duration::from_millis(arg_u64(args, "quiet_ms", 300)?);
+    let start = Instant::now();
+    let deadline = start + Duration::from_millis(timeout_ms);
+    let mut last_hash = None;
+    let mut last_change = start;
+    let mut n = 0u64;
+    loop {
+        match shared.require_running() {
+            Ok(()) => {}
+            Err(e) if e.code == ErrorCode::AppNotRunning => {
+                let phase = shared.lock().phase;
+                if let Phase::Exited { exit_code, signal } = phase {
+                    return Err(shared.app_exit_error(
+                        "the application exited while waiting for the screen to settle",
+                        exit_code,
+                        signal,
+                    ));
+                }
+                return Err(e);
+            }
+            Err(e) => return Err(e),
+        }
+        let rect = region_for(shared, &x, window)?;
+        let h = capture::capture_hash(&x, rect)?;
+        let now = Instant::now();
+        if last_hash != Some(h) {
+            last_hash = Some(h);
+            last_change = now;
+        }
+        if now.duration_since(last_change) >= quiet {
+            return Ok(json!({
+                "ok": true,
+                "session": shared.lock().meta.name,
+                "elapsed_ms": now.duration_since(start).as_millis() as u64,
+            }));
+        }
+        if now >= deadline {
+            return Err(CliError::new(
+                ErrorCode::Timeout,
+                format!(
+                    "the screen did not stay unchanged for {} ms within {timeout_ms} ms",
+                    quiet.as_millis()
+                ),
+            )
+            .hint("the application may be animating continuously; use a fixed sleep instead")
+            .details(json!({"timeout_ms": timeout_ms, "quiet_ms": quiet.as_millis() as u64})));
+        }
+        std::thread::sleep(stable_step(n).min(deadline - now));
+        n += 1;
+    }
+}
+
+fn wait_exit(shared: &Shared, timeout_ms: u64) -> Result<Value, CliError> {
+    let g = shared.wait_for(shared.lock(), Duration::from_millis(timeout_ms), |i| {
+        !matches!(i.phase, Phase::Starting | Phase::Running)
+    });
+    match g.phase {
+        Phase::Exited { exit_code, signal } => Ok(json!({
+            "ok": true,
+            "session": g.meta.name,
+            "exit_code": exit_code,
+            "signal": signal,
+        })),
+        Phase::DisplayLost => Err(super::state::display_lost_error()),
+        Phase::Starting | Phase::Running => Err(CliError::new(
+            ErrorCode::Timeout,
+            format!("the application did not exit within {timeout_ms} ms"),
+        )
+        .hint("increase --timeout, or stop it with: scryport stop")
+        .details(json!({"timeout_ms": timeout_ms}))),
+    }
+}
+
+fn resize(shared: &Shared, args: &Value, timeout_ms: u64) -> Result<Value, CliError> {
+    shared.require_running()?;
+    let x = x_conn(shared)?;
+    let size = |name: &str| -> Result<u16, CliError> {
+        args.get(name)
+            .and_then(Value::as_u64)
+            .filter(|n| (1..=u64::from(u16::MAX)).contains(n))
+            .map(|n| n as u16)
+            .ok_or_else(|| CliError::usage(format!("{name} must be between 1 and 65535")))
+    };
+    let (width, height) = (size("width")?, size("height")?);
+    let id = match parse_window_arg(args)? {
+        Some(id) => id,
+        None => windows::main(shared).map(|w| w.id).ok_or_else(|| {
+            CliError::new(ErrorCode::WindowNotFound, "there is no main window")
+                .hint("list windows with: scryport windows")
+        })?,
+    };
+    if windows::get(shared, id).is_none() {
+        return Err(no_such_window(id));
+    }
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    let request = x
+        .conn
+        .configure_window(
+            id,
+            &ConfigureWindowAux::new()
+                .width(u32::from(width))
+                .height(u32::from(height)),
+        )
+        .map_err(|e| CliError::internal(format!("ConfigureWindow failed: {e}")))?;
+    request.check().map_err(|e| match e {
+        x11rb::errors::ReplyError::X11Error(_) => no_such_window(id),
+        e => CliError::internal(format!("ConfigureWindow failed: {e}")),
+    })?;
+    let found = windows::wait_for(shared, deadline, |wins, _| {
+        match wins.iter().find(|w| w.id == id) {
+            None => Some(None),
+            Some(w) if (w.width, w.height) == (u32::from(width), u32::from(height)) => {
+                Some(Some(w.info()))
+            }
+            Some(_) => None,
+        }
+    });
+    match found {
+        Wait::Found(Some(w)) => Ok(json!({
+            "ok": true,
+            "session": shared.lock().meta.name,
+            "window": w.to_json(),
+        })),
+        Wait::Found(None) => Err(no_such_window(id)),
+        Wait::Timeout => Err(CliError::new(
+            ErrorCode::Timeout,
+            format!("the window did not reach {width}x{height} within {timeout_ms} ms"),
+        )
+        .details(json!({"timeout_ms": timeout_ms}))),
+        Wait::AppExited { exit_code, signal } => {
+            Err(shared.app_exit_error("the application exited while resizing", exit_code, signal))
+        }
         Wait::DisplayLost => Err(super::state::display_lost_error()),
     }
 }

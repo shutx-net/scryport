@@ -78,8 +78,14 @@ fn convert(data: &[u8], little_endian: bool, m: Masks) -> Vec<u8> {
     out
 }
 
-/// Capture `rect` (already clipped to the screen) from the root window.
-pub fn capture(x: &X, rect: Rect) -> Result<Image, CliError> {
+/// Raw GetImage data with what is needed to interpret it.
+struct Raw {
+    data: Vec<u8>,
+    little_endian: bool,
+    masks: Masks,
+}
+
+fn fetch(x: &X, rect: Rect) -> Result<Raw, CliError> {
     let setup = x.conn.setup();
     let screen = &setup.roots[0];
     let format = setup
@@ -137,12 +143,47 @@ pub fn capture(x: &X, rect: Rect) -> Result<Image, CliError> {
             reply.data.len()
         )));
     }
-    let little = setup.image_byte_order == ImageOrder::LSB_FIRST;
+    Ok(Raw {
+        data: reply.data,
+        little_endian: setup.image_byte_order == ImageOrder::LSB_FIRST,
+        masks,
+    })
+}
+
+/// Capture `rect` (already clipped to the screen) from the root window.
+pub fn capture(x: &X, rect: Rect) -> Result<Image, CliError> {
+    let raw = fetch(x, rect)?;
     Ok(Image {
         width: rect.width,
         height: rect.height,
-        rgba: convert(&reply.data, little, masks),
+        rgba: convert(&raw.data, raw.little_endian, raw.masks),
     })
+}
+
+/// Hash of the colour content of `rect` (FNV-1a over the pixels' colour bits), without the
+/// conversion to RGBA: `wait stable` samples every few milliseconds.
+pub fn capture_hash(x: &X, rect: Rect) -> Result<u64, CliError> {
+    let raw = fetch(x, rect)?;
+    let m = raw.masks;
+    Ok(hash_pixels(
+        &raw.data,
+        raw.little_endian,
+        m.red | m.green | m.blue,
+    ))
+}
+
+fn hash_pixels(data: &[u8], little_endian: bool, colour_bits: u32) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in data.as_chunks::<4>().0 {
+        let p = if little_endian {
+            u32::from_le_bytes(b)
+        } else {
+            u32::from_be_bytes(b)
+        };
+        h ^= u64::from(p & colour_bits);
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
 }
 
 /// Write `img` as an 8-bit RGBA PNG.
@@ -157,16 +198,6 @@ pub fn write_png(path: &Path, img: &Image) -> Result<(), CliError> {
     let mut w = enc.write_header().map_err(|e| fail(&e))?;
     w.write_image_data(&img.rgba).map_err(|e| fail(&e))?;
     w.finish().map_err(|e| fail(&e))
-}
-
-/// FNV-1a over the pixel bytes (used by `wait stable`).
-pub fn hash(img: &Image) -> u64 {
-    let mut h: u64 = 0xcbf29ce484222325;
-    for &b in &img.rgba {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x100000001b3);
-    }
-    h
 }
 
 #[cfg(test)]
@@ -232,24 +263,26 @@ mod tests {
     }
 
     #[test]
-    fn hash_is_stable_and_sensitive() {
-        let a = Image {
-            width: 1,
-            height: 1,
-            rgba: vec![1, 2, 3, 255],
-        };
-        let mut b = a.clone();
-        assert_eq!(hash(&a), hash(&b));
-        b.rgba[0] = 9;
-        assert_ne!(hash(&a), hash(&b));
+    fn pixel_hash_is_stable_and_sensitive() {
+        let a = [0x3C, 0x2F, 0x1E, 0x00, 1, 2, 3, 0];
+        let mut b = a;
         assert_eq!(
-            hash(&Image {
-                width: 0,
-                height: 0,
-                rgba: vec![]
-            }),
-            0xcbf29ce484222325
+            hash_pixels(&a, true, 0xFFFFFF),
+            hash_pixels(&b, true, 0xFFFFFF)
         );
+        // the unused byte does not matter ...
+        b[3] = 0x77;
+        assert_eq!(
+            hash_pixels(&a, true, 0xFFFFFF),
+            hash_pixels(&b, true, 0xFFFFFF)
+        );
+        // ... a colour bit does
+        b[0] = 9;
+        assert_ne!(
+            hash_pixels(&a, true, 0xFFFFFF),
+            hash_pixels(&b, true, 0xFFFFFF)
+        );
+        assert_eq!(hash_pixels(&[], true, 0xFFFFFF), 0xcbf29ce484222325);
     }
 
     #[test]

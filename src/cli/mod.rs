@@ -74,10 +74,6 @@ fn default_timeout_ms(cmd: &Command) -> u64 {
     }
 }
 
-fn not_implemented() -> Result<Map<String, Value>, CliError> {
-    Err(CliError::internal("not implemented yet"))
-}
-
 /// Make `p` absolute against the CLI's working directory (the supervisor's differs).
 fn absolute(p: &std::path::Path) -> Result<std::path::PathBuf, CliError> {
     if p.is_absolute() {
@@ -146,6 +142,25 @@ fn dispatch(cli: &Cli, ctx: &Ctx) -> Result<Map<String, Value>, CliError> {
         Command::Wait {
             what: WaitCommand::Window { title },
         } => lifecycle::call_session(ctx, "wait_window", json!({"title": title})),
+        Command::Wait {
+            what: WaitCommand::Stable { quiet_ms, window },
+        } => lifecycle::call_session(
+            ctx,
+            "wait_stable",
+            json!({"quiet_ms": quiet_ms, "window": window.map(|w| w.0)}),
+        ),
+        Command::Wait {
+            what: WaitCommand::Exit,
+        } => lifecycle::call_session(ctx, "wait_exit", json!({})),
+        Command::Resize {
+            width,
+            height,
+            window,
+        } => lifecycle::call_session(
+            ctx,
+            "resize",
+            json!({"width": width, "height": height, "window": window.map(|w| w.0)}),
+        ),
         Command::Move { x, y, window } => lifecycle::call_session(
             ctx,
             "move",
@@ -198,8 +213,7 @@ fn dispatch(cli: &Cli, ctx: &Ctx) -> Result<Map<String, Value>, CliError> {
             crate::x11::keymap::validate_text(text)?;
             lifecycle::call_session(ctx, "type", json!({"text": text}))
         }
-        // Phase 7 replaces the remaining arms (resize, wait stable/exit).
-        _ => not_implemented(),
+        Command::Supervisor { .. } => Err(CliError::internal("unexpected __supervisor command")),
     }
 }
 
@@ -290,7 +304,7 @@ mod tests {
     }
 
     #[test]
-    fn timeouts_and_not_implemented() {
+    fn default_timeouts_and_version() {
         let p = |a: &[&str]| {
             Cli::try_parse_from(std::iter::once("scryport").chain(a.iter().copied())).unwrap()
         };
@@ -300,18 +314,11 @@ mod tests {
         );
         assert_eq!(default_timeout_ms(&p(&["wait", "exit"]).command), 10_000);
         assert_eq!(default_timeout_ms(&p(&["status"]).command), 5_000);
-        let cli = p(&["status"]);
         let ctx = Ctx {
             session: "default".into(),
             timeout_ms: 1,
             display_lost: false,
         };
-        let e = dispatch(&p(&["resize", "1", "2"]), &ctx).unwrap_err();
-        assert_eq!(
-            (e.code, e.message.as_str()),
-            (ErrorCode::Internal, "not implemented yet")
-        );
-        let _ = cli;
         let v = dispatch(&p(&["version"]), &ctx).unwrap();
         assert_eq!(v["protocol"], 1);
         assert_eq!(v["version"], "0.1.0");
