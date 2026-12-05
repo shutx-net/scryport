@@ -1,0 +1,536 @@
+use clap::{Parser, Subcommand, ValueEnum, value_parser};
+use std::path::PathBuf;
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "scryport",
+    about = "Headless X11 harness for GUI apps",
+    disable_version_flag = true
+)]
+pub struct Cli {
+    /// Session name (default: $SCRYPORT_SESSION or "default")
+    #[arg(long, global = true)]
+    pub session: Option<String>,
+    /// Command timeout in milliseconds (default: 10000 for launch/wait, 5000 otherwise)
+    #[arg(long, global = true)]
+    pub timeout: Option<u64>,
+    /// Print diagnostics to stderr
+    #[arg(long, global = true)]
+    pub verbose: bool,
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum Stream {
+    Stdout,
+    Stderr,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum Button {
+    Left,
+    Middle,
+    Right,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum Direction {
+    Up,
+    Down,
+    Left,
+    Right,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WindowId(pub u32);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Point {
+    pub x: i32,
+    pub y: i32,
+}
+
+pub fn parse_window_id(s: &str) -> Result<WindowId, String> {
+    let r = match s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        Some(h) => u32::from_str_radix(h, 16),
+        None => s.parse::<u32>(),
+    };
+    r.map(WindowId)
+        .map_err(|_| format!("invalid window id '{s}' (use 0x-prefixed hex or decimal)"))
+}
+
+pub fn parse_point(s: &str) -> Result<Point, String> {
+    let bad = || format!("invalid point '{s}' (expected X,Y)");
+    let (x, y) = s.split_once(',').ok_or_else(bad)?;
+    Ok(Point {
+        x: x.trim().parse().map_err(|_| bad())?,
+        y: y.trim().parse().map_err(|_| bad())?,
+    })
+}
+
+pub fn parse_env(s: &str) -> Result<String, String> {
+    match s.split_once('=') {
+        Some((k, _)) if !k.is_empty() => Ok(s.to_string()),
+        _ => Err(format!(
+            "invalid --env '{s}' (expected KEY=VALUE with a non-empty KEY)"
+        )),
+    }
+}
+
+#[derive(Subcommand, Debug)]
+pub enum Command {
+    /// Create a session and start the application
+    Launch {
+        /// Stop an existing session of the same name first
+        #[arg(long)]
+        replace: bool,
+        #[arg(long, default_value_t = 1280, value_parser = value_parser!(u32).range(1..))]
+        width: u32,
+        #[arg(long, default_value_t = 800, value_parser = value_parser!(u32).range(1..))]
+        height: u32,
+        /// Extra environment variable for the app (repeatable)
+        #[arg(long = "env", value_name = "KEY=VALUE", value_parser = parse_env)]
+        env: Vec<String>,
+        #[arg(long)]
+        cwd: Option<PathBuf>,
+        /// Return as soon as the app process has started
+        #[arg(long)]
+        no_wait: bool,
+        /// Seconds without CLI requests before the session stops itself (0 disables)
+        #[arg(long, default_value_t = 1800)]
+        idle_timeout: u64,
+        /// Application command, after `--`
+        #[arg(last = true, required = true, value_name = "COMMAND")]
+        command: Vec<String>,
+    },
+    /// Show session and application state
+    Status,
+    /// List sessions
+    Sessions,
+    /// Stop the session
+    Stop {
+        #[arg(long)]
+        all: bool,
+    },
+    /// Show the tail of the application's output
+    Logs {
+        #[arg(long, value_enum)]
+        stream: Option<Stream>,
+        #[arg(long, default_value_t = 50)]
+        tail: usize,
+    },
+    /// List top-level windows
+    Windows,
+    /// Resize a window
+    Resize {
+        #[arg(value_parser = value_parser!(u32).range(1..))]
+        width: u32,
+        #[arg(value_parser = value_parser!(u32).range(1..))]
+        height: u32,
+        #[arg(long, value_parser = parse_window_id)]
+        window: Option<WindowId>,
+    },
+    /// Save a PNG screenshot
+    Screenshot {
+        #[arg(long)]
+        output: Option<PathBuf>,
+        #[arg(long, value_parser = parse_window_id)]
+        window: Option<WindowId>,
+    },
+    /// Move the pointer
+    #[command(allow_negative_numbers = true)]
+    Move {
+        x: i32,
+        y: i32,
+        #[arg(long, value_parser = parse_window_id)]
+        window: Option<WindowId>,
+    },
+    /// Click
+    #[command(allow_negative_numbers = true)]
+    Click {
+        x: i32,
+        y: i32,
+        #[arg(long, value_enum, default_value_t = Button::Left)]
+        button: Button,
+        #[arg(long, default_value_t = 1, value_parser = value_parser!(u32).range(1..))]
+        count: u32,
+        #[arg(long, default_value_t = 50)]
+        hold_ms: u64,
+        #[arg(long, value_parser = parse_window_id)]
+        window: Option<WindowId>,
+    },
+    /// Drag
+    #[command(allow_negative_numbers = true)]
+    Drag {
+        x1: i32,
+        y1: i32,
+        x2: i32,
+        y2: i32,
+        #[arg(long, value_enum, default_value_t = Button::Left)]
+        button: Button,
+        #[arg(long, default_value_t = 300)]
+        duration_ms: u64,
+        #[arg(long, value_parser = parse_window_id)]
+        window: Option<WindowId>,
+    },
+    /// Scroll the wheel
+    #[command(allow_negative_numbers = true)]
+    Scroll {
+        #[arg(value_enum)]
+        direction: Direction,
+        #[arg(long, default_value_t = 1, value_parser = value_parser!(u32).range(1..))]
+        count: u32,
+        /// Pointer position as X,Y
+        #[arg(long, value_parser = parse_point, allow_hyphen_values = true)]
+        at: Option<Point>,
+        #[arg(long, value_parser = parse_window_id)]
+        window: Option<WindowId>,
+    },
+    /// Press a key combination such as ctrl+s
+    Key {
+        combo: String,
+        #[arg(long, default_value_t = 50)]
+        hold_ms: u64,
+    },
+    /// Type text
+    Type { text: String },
+    /// Wait for a condition
+    Wait {
+        #[command(subcommand)]
+        what: WaitCommand,
+    },
+    /// Print the version
+    Version,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum WaitCommand {
+    /// Wait for a window to appear
+    Window {
+        /// Regular expression matched against the window title
+        #[arg(long)]
+        title: Option<String>,
+    },
+    /// Wait until the screen stops changing
+    Stable {
+        #[arg(long, default_value_t = 300)]
+        quiet_ms: u64,
+        #[arg(long, value_parser = parse_window_id)]
+        window: Option<WindowId>,
+    },
+    /// Wait for the application to exit
+    Exit,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::error::ErrorKind;
+
+    fn parse(args: &[&str]) -> Result<Cli, clap::Error> {
+        Cli::try_parse_from(std::iter::once("scryport").chain(args.iter().copied()))
+    }
+
+    fn cmd(args: &[&str]) -> Command {
+        parse(args).unwrap().command
+    }
+
+    fn kind(args: &[&str]) -> ErrorKind {
+        parse(args).unwrap_err().kind()
+    }
+
+    #[test]
+    fn launch_full() {
+        let cli = parse(&[
+            "--session",
+            "s1",
+            "launch",
+            "--env",
+            "A=B",
+            "--env",
+            "C=",
+            "--no-wait",
+            "--replace",
+            "--width",
+            "640",
+            "--height",
+            "480",
+            "--cwd",
+            "/x",
+            "--idle-timeout",
+            "0",
+            "--",
+            "sh",
+            "-c",
+            "x",
+        ])
+        .unwrap();
+        assert_eq!(cli.session.as_deref(), Some("s1"));
+        match cli.command {
+            Command::Launch {
+                replace,
+                width,
+                height,
+                env,
+                cwd,
+                no_wait,
+                idle_timeout,
+                command,
+            } => {
+                assert!(replace && no_wait);
+                assert_eq!((width, height, idle_timeout), (640, 480, 0));
+                assert_eq!(env, ["A=B", "C="]);
+                assert_eq!(cwd, Some(PathBuf::from("/x")));
+                assert_eq!(command, ["sh", "-c", "x"]);
+            }
+            c => panic!("{c:?}"),
+        }
+    }
+
+    #[test]
+    fn launch_defaults_and_errors() {
+        match cmd(&["launch", "--", "./app"]) {
+            Command::Launch {
+                width,
+                height,
+                idle_timeout,
+                env,
+                ..
+            } => {
+                assert_eq!((width, height, idle_timeout), (1280, 800, 1800));
+                assert!(env.is_empty());
+            }
+            c => panic!("{c:?}"),
+        }
+        assert_eq!(kind(&["launch"]), ErrorKind::MissingRequiredArgument);
+        assert_eq!(
+            kind(&["launch", "--env", "=x", "--", "a"]),
+            ErrorKind::ValueValidation
+        );
+        assert_eq!(
+            kind(&["launch", "--env", "nokv", "--", "a"]),
+            ErrorKind::ValueValidation
+        );
+        assert_eq!(
+            kind(&["launch", "--width", "0", "--", "a"]),
+            ErrorKind::ValueValidation
+        );
+    }
+
+    #[test]
+    fn global_flags_anywhere() {
+        let cli = parse(&["status", "--session", "x", "--timeout", "99", "--verbose"]).unwrap();
+        assert_eq!(cli.session.as_deref(), Some("x"));
+        assert_eq!(cli.timeout, Some(99));
+        assert!(cli.verbose);
+    }
+
+    #[test]
+    fn simple_commands() {
+        assert!(matches!(cmd(&["status"]), Command::Status));
+        assert!(matches!(cmd(&["sessions"]), Command::Sessions));
+        assert!(matches!(cmd(&["windows"]), Command::Windows));
+        assert!(matches!(cmd(&["version"]), Command::Version));
+        assert!(matches!(cmd(&["stop"]), Command::Stop { all: false }));
+        assert!(matches!(
+            cmd(&["stop", "--all"]),
+            Command::Stop { all: true }
+        ));
+        assert!(matches!(
+            cmd(&["logs", "--stream", "stderr", "--tail", "7"]),
+            Command::Logs {
+                stream: Some(Stream::Stderr),
+                tail: 7
+            }
+        ));
+        assert!(matches!(
+            cmd(&["logs"]),
+            Command::Logs {
+                stream: None,
+                tail: 50
+            }
+        ));
+    }
+
+    #[test]
+    fn resize_and_screenshot() {
+        assert!(matches!(
+            cmd(&["resize", "640", "480", "--window", "0x400001"]),
+            Command::Resize {
+                width: 640,
+                height: 480,
+                window: Some(WindowId(0x400001))
+            }
+        ));
+        assert_eq!(kind(&["resize", "0", "5"]), ErrorKind::ValueValidation);
+        match cmd(&["screenshot", "--output", "a.png", "--window", "42"]) {
+            Command::Screenshot { output, window } => {
+                assert_eq!(output, Some(PathBuf::from("a.png")));
+                assert_eq!(window, Some(WindowId(42)));
+            }
+            c => panic!("{c:?}"),
+        }
+    }
+
+    #[test]
+    fn negative_coordinates() {
+        assert!(matches!(
+            cmd(&["move", "-5", "-10", "--window", "0x400001"]),
+            Command::Move {
+                x: -5,
+                y: -10,
+                window: Some(WindowId(0x400001))
+            }
+        ));
+        assert!(matches!(
+            cmd(&["click", "-1", "2"]),
+            Command::Click {
+                x: -1,
+                y: 2,
+                button: Button::Left,
+                count: 1,
+                hold_ms: 50,
+                window: None
+            }
+        ));
+        assert!(matches!(
+            cmd(&[
+                "drag",
+                "-1",
+                "-2",
+                "-3",
+                "-4",
+                "--button",
+                "right",
+                "--duration-ms",
+                "10"
+            ]),
+            Command::Drag {
+                x1: -1,
+                y1: -2,
+                x2: -3,
+                y2: -4,
+                button: Button::Right,
+                duration_ms: 10,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn click_options_and_errors() {
+        assert!(matches!(
+            cmd(&[
+                "click",
+                "1",
+                "2",
+                "--button",
+                "middle",
+                "--count",
+                "2",
+                "--hold-ms",
+                "5"
+            ]),
+            Command::Click {
+                button: Button::Middle,
+                count: 2,
+                hold_ms: 5,
+                ..
+            }
+        ));
+        assert_eq!(kind(&["click", "abc", "1"]), ErrorKind::ValueValidation);
+        assert_eq!(
+            kind(&["click", "1", "2", "--count", "0"]),
+            ErrorKind::ValueValidation
+        );
+        assert_eq!(kind(&["click", "1"]), ErrorKind::MissingRequiredArgument);
+        assert_eq!(
+            kind(&["click", "1", "2", "--window", "zz"]),
+            ErrorKind::ValueValidation
+        );
+        assert_eq!(kind(&["bogus"]), ErrorKind::InvalidSubcommand);
+    }
+
+    #[test]
+    fn scroll_at() {
+        assert!(matches!(
+            cmd(&["scroll", "down", "--count", "3", "--at", "10,20"]),
+            Command::Scroll {
+                direction: Direction::Down,
+                count: 3,
+                at: Some(Point { x: 10, y: 20 }),
+                ..
+            }
+        ));
+        assert!(matches!(
+            cmd(&["scroll", "left", "--at", "-1,-2"]),
+            Command::Scroll {
+                direction: Direction::Left,
+                at: Some(Point { x: -1, y: -2 }),
+                ..
+            }
+        ));
+        assert_eq!(
+            kind(&["scroll", "down", "--at", "10"]),
+            ErrorKind::ValueValidation
+        );
+        assert_eq!(kind(&["scroll", "sideways"]), ErrorKind::InvalidValue);
+    }
+
+    #[test]
+    fn key_type_wait() {
+        assert!(matches!(
+            cmd(&["key", "ctrl+s", "--hold-ms", "500"]),
+            Command::Key { hold_ms: 500, .. }
+        ));
+        assert!(matches!(cmd(&["type", "hello"]), Command::Type { .. }));
+        assert!(matches!(
+            cmd(&["wait", "window", "--title", "^Foo"]),
+            Command::Wait {
+                what: WaitCommand::Window { title: Some(_) }
+            }
+        ));
+        assert!(matches!(
+            cmd(&["wait", "stable", "--quiet-ms", "100", "--window", "0x1"]),
+            Command::Wait {
+                what: WaitCommand::Stable {
+                    quiet_ms: 100,
+                    window: Some(WindowId(1))
+                }
+            }
+        ));
+        assert!(matches!(
+            cmd(&["wait", "stable"]),
+            Command::Wait {
+                what: WaitCommand::Stable {
+                    quiet_ms: 300,
+                    window: None
+                }
+            }
+        ));
+        assert!(matches!(
+            cmd(&["wait", "exit"]),
+            Command::Wait {
+                what: WaitCommand::Exit
+            }
+        ));
+    }
+
+    #[test]
+    fn help_and_version_flag() {
+        assert_eq!(kind(&["--help"]), ErrorKind::DisplayHelp);
+        assert_eq!(kind(&["launch", "--help"]), ErrorKind::DisplayHelp);
+        assert_eq!(kind(&["--version"]), ErrorKind::UnknownArgument);
+    }
+
+    #[test]
+    fn window_id_and_point_parsers() {
+        assert_eq!(parse_window_id("0x400001"), Ok(WindowId(0x400001)));
+        assert_eq!(parse_window_id("1234"), Ok(WindowId(1234)));
+        assert!(parse_window_id("0xzz").is_err());
+        assert!(parse_window_id("-1").is_err());
+        assert_eq!(parse_point("1,2"), Ok(Point { x: 1, y: 2 }));
+        assert!(parse_point("1;2").is_err());
+    }
+}
