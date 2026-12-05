@@ -78,9 +78,11 @@ src/session/           セッションディレクトリ、発見、stale の掃
 src/supervisor/        ライフサイクル、プロセス管理、要求の処理
 src/x11/               接続、入力、画面取得、ウィンドウ追跡、キーマップ
 tests/                 結合テスト
+ci/                    コンテナでの結合テスト
 fixtures/echo/         Rust 製 X11 検証アプリ（workspace メンバー）
 fixtures/raylib-odin/  Odin + raylib サンプル
-doc/
+doc/                   仕様。agent-guide.md はエージェント向け利用手順書
+.github/workflows/     CI（Nix）
 flake.nix
 ```
 
@@ -128,7 +130,7 @@ stateDiagram-v2
 ```
 
 - アプリが終了してもセッションは `exited` 状態で残る。エージェントが `status` と `logs` で終了コードと出力を確認できるようにするためである。
-- `exited` 状態で入力、画面取得、待機を要求すると `app_not_running` を返す。エラーには終了コードと stderr の末尾を含める。
+- `exited` 状態で入力、画面取得、待機（`wait exit` を除く）を要求すると `app_not_running` を返す。`status`、`logs`、`windows`、`wait exit`、`stop` は使える。エラーには終了コードと stderr の末尾を含める。
 - CLI からの要求が 30 分（暫定）ないセッションは、supervisor が自ら停止する。`launch --idle-timeout <秒>` で変更でき、0 で無効になる。
 - Xvfb が異常終了した場合、supervisor はアプリを停止して `display_lost` を記録し、終了する。
 
@@ -179,7 +181,7 @@ stateDiagram-v2
 - stdout には JSON オブジェクトを 1 つだけ出力する。成功時も失敗時も同じである。
 - stderr には通常何も出力しない。`--verbose` を付けたときだけ診断ログを出す。
 - 時間の単位はすべてミリ秒とする（`--idle-timeout` のみ秒）。
-- すべてのコマンドが `--timeout <ms>` を受け付ける。既定は `launch` と `wait` が 10000、その他が 5000。期限を過ぎたら必ず `timeout` を返して終了する。
+- すべてのコマンドが `--timeout <ms>` を受け付ける。既定は `launch` と `wait` が 10000、その他が 5000。期限を過ぎたら必ず `timeout` を返して終了する。`launch` が期限を過ぎた場合はセッションを残さない。
 - 座標が画面外の場合は、入力を送らずに `out_of_bounds` を返す。
 
 成功時:
@@ -230,6 +232,8 @@ stateDiagram-v2
 | `wait exit` | アプリの終了を待ち、終了コードを返す |
 | `version` | バージョンを返す |
 
+`scroll --window` は `--at` と併せて指定する（単独は `usage`）。
+
 `launch` のフラグ: `--session`、`--replace`、`--width`、`--height`、`--env KEY=VALUE`、`--cwd`、`--no-wait`、`--idle-timeout`、`--timeout`。
 
 `launch` は既定で最初のウィンドウが出現するまで待つ。ウィンドウが出る前にアプリが終了した場合は `app_exited` を返し、セッションは残さない。`--no-wait` を付けると、アプリのプロセスを起動した時点で返る。
@@ -252,7 +256,7 @@ scryport stop
 ### 8.1 ウィンドウ
 
 - supervisor はルートウィンドウの構造変化イベントを購読し、トップレベルウィンドウの出現、消滅、移動、リサイズを追跡する。
-- **メインウィンドウ**は、最初に表示された通常のトップレベルウィンドウとする。メニューやツールチップ（override-redirect）は対象外。メインウィンドウが消えたら、次に古いものを選ぶ。
+- **メインウィンドウ**は、最初に表示された通常のトップレベルウィンドウとする。メニューやツールチップ（override-redirect）、InputOnly ウィンドウ、未表示のウィンドウ（GLFW や SDL が作る 1×1 の補助ウィンドウなど）は対象外。順序は MapNotify の到着順で決める。メインウィンドウが消えたら、次に古いものを選ぶ。
 - supervisor はウィンドウの位置とサイズを勝手に変更しない。変更は `resize` による明示的な要求でのみ行う。
 - `windows` は各ウィンドウの ID、タイトル、クラス、位置、サイズ、表示状態、フォーカスの有無、メインウィンドウかどうかを返す。ID は `"0x400001"` 形式の文字列とする。
 
@@ -283,6 +287,8 @@ scryport stop
 | --- | --- |
 | `click`、`key` | 50 ms。`--hold-ms` で変更可 |
 | `type` | 1 文字あたり 10 ms、文字間 10 ms |
+
+`type` は 1 文字に約 20 ms かかるため、既定の `--timeout 5000` では 250 文字程度が上限である。それ以上は `--timeout` を大きくするか、分割して実行する。時間内に終わらない場合は、押下中のキーをすべて解放してから `timeout` を返す。
 
 `key w --hold-ms 500` のように長く指定すれば、押し続ける操作（カメラ移動など）にも使える。
 
@@ -363,6 +369,8 @@ OpenGL をソフトウェア描画する経路の確認に使う。初期ユー�
 | S3 | `x11rb` で XTEST 入力と画面取得ができるか。保持時間は何 ms 必要か | D4、§9.1 |
 | S4 | 非 root のコンテナで Xvfb が起動するか | A1 |
 
+S1〜S3 は合格し、D4、D5、§9.1 の保持時間を確認した。S4 は CI のコンテナジョブで確認する。
+
 ### M1 — 骨格
 
 Cargo workspace、Nix flake、出力規約とエラー体系、セッションディレクトリ、supervisor の起動と接続、`launch` / `status` / `sessions` / `stop` / `logs` / `version`。
@@ -391,6 +399,6 @@ Cargo workspace、Nix flake、出力規約とエラー体系、セッション�
 | 既存ツールとの比較と差別化（init-plan §12） | M0 と並行 |
 | Vulkan（lavapipe）への対応 | S1 の結果を見て判断 |
 | 保持時間、アイドルタイムアウト、ログ上限などの暫定値 | M3〜M4 の検証後 |
-| 結合テストの CI を Nix で動かすか、通常のコンテナで動かすか | M2 |
+| 結合テストの CI を Nix で動かすか、通常のコンテナで動かすか | 決定済み: CI は Nix flake を使う GitHub Actions で実行し、非 root のコンテナジョブで A1 / S4 を確認する |
 | 入力コマンドに「安定するまで待つ」オプションを付けるか | M4 以降、エージェントでの試行結果を見て判断 |
 | ロケールの固定 | Phase 3（再現性）で扱う |
