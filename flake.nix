@@ -48,7 +48,12 @@
               runHook preInstall
               install -Dm755 scryport-raylib-odin $out/bin/scryport-raylib-odin
               wrapProgram $out/bin/scryport-raylib-odin \
-                --prefix LD_LIBRARY_PATH : ${lib.makeLibraryPath [ pkgs.libglvnd pkgs.mesa ]} \
+                --prefix LD_LIBRARY_PATH : ${
+                  lib.makeLibraryPath [
+                    pkgs.libglvnd
+                    pkgs.mesa
+                  ]
+                } \
                 --set-default LIBGL_DRIVERS_PATH ${pkgs.mesa}/lib/dri \
                 --set-default __EGL_VENDOR_LIBRARY_FILENAMES ${pkgs.mesa}/share/glvnd/egl_vendor.d/50_mesa.json
               runHook postInstall
@@ -83,6 +88,7 @@
               jq
               actionlint
               shellcheck
+              nixfmt
             ];
             LD_LIBRARY_PATH = lib.makeLibraryPath [
               pkgs.libglvnd
@@ -106,6 +112,40 @@
               }
               ''
                 find $src -name '*.rs' -print0 | xargs -0 rustfmt --check --edition 2024
+                touch $out
+              '';
+          nixfmt =
+            pkgs.runCommand "scryport-nixfmt"
+              {
+                nativeBuildInputs = [ pkgs.nixfmt ];
+                src = lib.cleanSource ./.;
+              }
+              ''
+                find $src -name '*.nix' -print0 | xargs -0 -r nixfmt --check
+                touch $out
+              '';
+          actionlint =
+            pkgs.runCommand "scryport-actionlint"
+              {
+                nativeBuildInputs = [
+                  pkgs.actionlint
+                  pkgs.shellcheck
+                ];
+                src = lib.cleanSource ./.;
+              }
+              ''
+                cd $src
+                actionlint .github/workflows/*.yml
+                touch $out
+              '';
+          shellcheck =
+            pkgs.runCommand "scryport-shellcheck"
+              {
+                nativeBuildInputs = [ pkgs.shellcheck ];
+                src = lib.cleanSource ./.;
+              }
+              ''
+                find $src -name '*.sh' -print0 | xargs -0 -r shellcheck
                 touch $out
               '';
         }

@@ -84,7 +84,7 @@ fixtures/echo/         Rust 製 X11 検証アプリ（workspace メンバー）
 fixtures/raylib-odin/  Odin + raylib サンプル
 doc/                   仕様。agent-guide.md はエージェント向け利用手順書
 .github/workflows/     CI（Nix）
-flake.nix
+flake.nix              開発環境、ビルド、検査
 ```
 
 ### 4.2 依存
@@ -109,6 +109,12 @@ lint のレベルはルートの `Cargo.toml` の `[workspace.lints]` に、パ�
 | X11 接続はセッションのディスプレイに cookie 付きで行う | §6.1, A10 | `disallowed-methods` の `x11rb::connect`、`RustConnection::connect`（代わりに `x11::conn::connect` を使う） |
 | 子プロセスの起動箇所 | §5.4 | `disallowed-methods` の `std::process::Command::spawn`（メインスレッドからの起動自体はレビューで確認する） |
 | `unsafe` ブロックには `SAFETY` コメントを付ける | — | `undocumented_unsafe_blocks` |
+| Rust の書式 | — | rustfmt（`checks.fmt`、`cargo fmt --check`） |
+| Nix の書式（flake の formatter は nixfmt） | — | `checks.nixfmt` |
+| GitHub Actions のワークフロー | — | `checks.actionlint`（`run:` は shellcheck でも検査） |
+| `ci/` のシェルスクリプト | — | `checks.shellcheck` |
+
+CI の `nix flake check -L` はこれらの flake の検査をすべて実行する。
 
 ## 5. セッション
 
