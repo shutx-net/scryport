@@ -200,6 +200,11 @@ pub enum Command {
         #[command(subcommand)]
         what: WaitCommand,
     },
+    /// Read the application's state and scene through its Debug Adapter
+    Inspect {
+        #[command(subcommand)]
+        what: InspectCommand,
+    },
     /// Print the version
     Version,
     /// Internal: run the detached session supervisor
@@ -230,6 +235,54 @@ pub enum WaitCommand {
     Exit,
     /// Wait until the Debug Adapter is connected
     Adapter,
+    /// Wait until the application has presented N more frames
+    Frames {
+        /// Frames to wait for, counted after the one that receives the request
+        #[arg(long, default_value_t = 3, value_parser = value_parser!(u32).range(1..=600))]
+        count: u32,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum InspectCommand {
+    /// Print the application-defined state
+    State {
+        /// RFC 6901 JSON Pointer: return only that part of the state
+        #[arg(long, value_name = "PTR", allow_hyphen_values = true)]
+        pointer: Option<String>,
+        /// Write the full result to this file and print only a summary
+        #[arg(long, value_name = "PATH")]
+        output: Option<PathBuf>,
+    },
+    /// List scene nodes (pre-order) with their window and screen bounds
+    Tree {
+        /// Start at this node ID (default: the whole scene)
+        #[arg(long, allow_hyphen_values = true)]
+        root: Option<String>,
+        /// Levels below the start to return (1 = its direct children)
+        #[arg(long, value_parser = value_parser!(u32).range(1..))]
+        depth: Option<u32>,
+        /// Return at most this many nodes
+        #[arg(long, default_value_t = 200, value_parser = value_parser!(u32).range(1..))]
+        limit: u32,
+        /// Only nodes of exactly this type
+        #[arg(long = "type", value_name = "TYPE", allow_hyphen_values = true)]
+        type_: Option<String>,
+        /// Only nodes whose label contains this text (case-sensitive)
+        #[arg(long, allow_hyphen_values = true)]
+        label: Option<String>,
+        /// Write the full result to this file and print only a summary
+        #[arg(long, value_name = "PATH")]
+        output: Option<PathBuf>,
+    },
+    /// Print one scene node
+    Node {
+        /// Node ID
+        #[arg(allow_hyphen_values = true)]
+        id: String,
+    },
+    /// Print frame rate and frame-time metrics
+    Metrics,
 }
 
 #[cfg(test)]
@@ -530,6 +583,141 @@ mod tests {
                 what: WaitCommand::Adapter
             }
         ));
+    }
+
+    #[test]
+    fn inspect_state_and_node_and_metrics() {
+        assert!(matches!(
+            cmd(&["inspect", "state"]),
+            Command::Inspect {
+                what: InspectCommand::State {
+                    pointer: None,
+                    output: None
+                }
+            }
+        ));
+        match cmd(&[
+            "inspect",
+            "state",
+            "--pointer",
+            "/a/b",
+            "--output",
+            "o.json",
+        ]) {
+            Command::Inspect {
+                what: InspectCommand::State { pointer, output },
+            } => {
+                assert_eq!(pointer.as_deref(), Some("/a/b"));
+                assert_eq!(output, Some(PathBuf::from("o.json")));
+            }
+            c => panic!("{c:?}"),
+        }
+        // The empty pointer is the whole document and is a valid value.
+        assert!(matches!(
+            cmd(&["inspect", "state", "--pointer", ""]),
+            Command::Inspect {
+                what: InspectCommand::State {
+                    pointer: Some(p),
+                    ..
+                }
+            } if p.is_empty()
+        ));
+        match cmd(&["inspect", "node", "node-1"]) {
+            Command::Inspect {
+                what: InspectCommand::Node { id },
+            } => assert_eq!(id, "node-1"),
+            c => panic!("{c:?}"),
+        }
+        assert!(matches!(
+            cmd(&["inspect", "metrics"]),
+            Command::Inspect {
+                what: InspectCommand::Metrics
+            }
+        ));
+        assert_eq!(
+            kind(&["inspect", "node"]),
+            ErrorKind::MissingRequiredArgument
+        );
+    }
+
+    #[test]
+    fn inspect_tree_defaults_and_ranges() {
+        match cmd(&["inspect", "tree"]) {
+            Command::Inspect {
+                what:
+                    InspectCommand::Tree {
+                        root,
+                        depth,
+                        limit,
+                        type_,
+                        label,
+                        output,
+                    },
+            } => {
+                assert_eq!((root, depth, limit), (None, None, 200));
+                assert_eq!((type_, label, output), (None, None, None));
+            }
+            c => panic!("{c:?}"),
+        }
+        match cmd(&[
+            "inspect", "tree", "--root", "r", "--depth", "2", "--limit", "5", "--type", "item",
+            "--label", "x y", "--output", "t.json",
+        ]) {
+            Command::Inspect {
+                what:
+                    InspectCommand::Tree {
+                        root,
+                        depth,
+                        limit,
+                        type_,
+                        label,
+                        output,
+                    },
+            } => {
+                assert_eq!(root.as_deref(), Some("r"));
+                assert_eq!((depth, limit), (Some(2), 5));
+                assert_eq!(type_.as_deref(), Some("item"));
+                assert_eq!(label.as_deref(), Some("x y"));
+                assert_eq!(output, Some(PathBuf::from("t.json")));
+            }
+            c => panic!("{c:?}"),
+        }
+        for bad in [
+            &["inspect", "tree", "--limit", "0"][..],
+            &["inspect", "tree", "--depth", "0"],
+            &["inspect", "tree", "--depth", "x"],
+        ] {
+            assert_eq!(kind(bad), ErrorKind::ValueValidation, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn wait_frames_count_range() {
+        assert!(matches!(
+            cmd(&["wait", "frames"]),
+            Command::Wait {
+                what: WaitCommand::Frames { count: 3 }
+            }
+        ));
+        assert!(matches!(
+            cmd(&["wait", "frames", "--count", "600"]),
+            Command::Wait {
+                what: WaitCommand::Frames { count: 600 }
+            }
+        ));
+        assert!(matches!(
+            cmd(&["wait", "frames", "--count", "1"]),
+            Command::Wait {
+                what: WaitCommand::Frames { count: 1 }
+            }
+        ));
+        for bad in ["0", "601", "x"] {
+            assert_eq!(
+                kind(&["wait", "frames", "--count", bad]),
+                ErrorKind::ValueValidation,
+                "{bad}"
+            );
+        }
     }
 
     #[test]

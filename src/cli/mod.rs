@@ -1,5 +1,6 @@
 pub mod args;
 pub mod error;
+pub mod inspect;
 pub mod launch;
 pub mod lifecycle;
 pub mod output;
@@ -155,6 +156,10 @@ fn dispatch(cli: &Cli, ctx: &Ctx) -> Result<Map<String, Value>, CliError> {
         Command::Wait {
             what: WaitCommand::Adapter,
         } => lifecycle::call_session(ctx, "wait_adapter", json!({})),
+        Command::Wait {
+            what: WaitCommand::Frames { count },
+        } => inspect::wait_frames(ctx, *count),
+        Command::Inspect { what } => inspect::run(ctx, what),
         Command::Resize {
             width,
             height,
@@ -318,7 +323,10 @@ mod tests {
             10_000
         );
         assert_eq!(default_timeout_ms(&p(&["wait", "exit"]).command), 10_000);
+        assert_eq!(default_timeout_ms(&p(&["wait", "frames"]).command), 10_000);
         assert_eq!(default_timeout_ms(&p(&["status"]).command), 5_000);
+        assert_eq!(default_timeout_ms(&p(&["inspect", "state"]).command), 5_000);
+        assert_eq!(default_timeout_ms(&p(&["inspect", "tree"]).command), 5_000);
         let ctx = Ctx {
             session: "default".into(),
             timeout_ms: 1,

@@ -20,6 +20,7 @@ const STOP_WAIT: Duration = Duration::from_secs(30);
 
 pub fn handle(shared: &Shared, req: &Request) -> Value {
     let deadline = Instant::now() + Duration::from_millis(req.timeout_ms);
+    let (timeout_ms, args) = (req.timeout_ms, &req.args);
     let r = match req.command.as_str() {
         "status" => status(shared),
         "logs" => logs_cmd(shared, &req.args),
@@ -30,6 +31,36 @@ pub fn handle(shared: &Shared, req: &Request) -> Value {
         "wait_stable" => wait_stable(shared, &req.args, req.timeout_ms),
         "wait_exit" => wait_exit(shared, req.timeout_ms),
         "wait_adapter" => wait_adapter(shared, req.timeout_ms),
+        "inspect_state" => adapter_call(
+            shared,
+            "Runtime.getState",
+            Value::Null,
+            timeout_ms,
+            deadline,
+            false,
+        ),
+        "inspect_tree" => tree_params(args)
+            .and_then(|p| adapter_call(shared, "Scene.getTree", p, timeout_ms, deadline, true)),
+        "inspect_node" => node_params(args)
+            .and_then(|p| adapter_call(shared, "Scene.getNode", p, timeout_ms, deadline, true)),
+        "inspect_metrics" => adapter_call(
+            shared,
+            "Renderer.getMetrics",
+            Value::Null,
+            timeout_ms,
+            deadline,
+            false,
+        ),
+        "wait_frames" => frames_params(args).and_then(|p| {
+            adapter_call(
+                shared,
+                "Renderer.waitFrames",
+                p,
+                timeout_ms,
+                deadline,
+                false,
+            )
+        }),
         "resize" => resize(shared, &req.args, req.timeout_ms),
         "move" => move_cmd(shared, &req.args, deadline),
         "click" => click(shared, &req.args, deadline),
@@ -424,6 +455,147 @@ fn wait_adapter(shared: &Shared, timeout_ms: u64) -> Result<Value, CliError> {
     }
 }
 
+// ---------------------------------------------------------------------------------------------
+// Debug Adapter requests (phase2 §7): inspect_* and wait_frames
+// ---------------------------------------------------------------------------------------------
+
+/// Optional string `key` of `args` (absent and null are both `None`).
+fn opt_string_arg<'a>(args: &'a Value, key: &str) -> Result<Option<&'a str>, CliError> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s)),
+        Some(_) => Err(CliError::usage(format!("invalid argument '{key}'"))),
+    }
+}
+
+/// Optional integer `key` of `args` within `min..=max`.
+fn opt_int_arg(args: &Value, key: &str, min: u64, max: u64) -> Result<Option<u64>, CliError> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => match v.as_u64() {
+            Some(n) if (min..=max).contains(&n) => Ok(Some(n)),
+            _ => Err(CliError::usage(format!(
+                "argument '{key}' must be an integer from {min} to {max}"
+            ))),
+        },
+    }
+}
+
+/// `Scene.getTree` params: only the filters that were given.
+fn tree_params(args: &Value) -> Result<Value, CliError> {
+    let mut p = serde_json::Map::new();
+    for key in ["root", "type", "label"] {
+        if let Some(s) = opt_string_arg(args, key)? {
+            p.insert(key.into(), json!(s));
+        }
+    }
+    for key in ["depth", "limit"] {
+        if let Some(n) = opt_int_arg(args, key, 1, u64::from(u32::MAX))? {
+            p.insert(key.into(), json!(n));
+        }
+    }
+    Ok(Value::Object(p))
+}
+
+fn node_params(args: &Value) -> Result<Value, CliError> {
+    let id = opt_string_arg(args, "id")?
+        .ok_or_else(|| CliError::usage("missing or invalid argument 'id'"))?;
+    Ok(json!({"id": id}))
+}
+
+fn frames_params(args: &Value) -> Result<Value, CliError> {
+    let count = opt_int_arg(args, "count", 1, 600)?
+        .ok_or_else(|| CliError::usage("missing or invalid argument 'count'"))?;
+    Ok(json!({"count": count}))
+}
+
+/// `value + delta` for a JSON number; `None` when `value` is not one.
+fn shifted(value: Option<&Value>, delta: i32) -> Option<Value> {
+    let v = value?;
+    match v.as_i64() {
+        Some(n) => Some(json!(n + i64::from(delta))),
+        None => v.as_f64().map(|f| json!(f + f64::from(delta))),
+    }
+}
+
+/// `bounds` moved to screen coordinates; `null` without a main window or for a malformed rectangle.
+fn screen_rect(bounds: &Value, origin: Option<(i32, i32)>) -> Value {
+    let (Some((ox, oy)), Some(rect)) = (origin, bounds.as_object()) else {
+        return Value::Null;
+    };
+    let (Some(x), Some(y)) = (shifted(rect.get("x"), ox), shifted(rect.get("y"), oy)) else {
+        return Value::Null;
+    };
+    let mut out = rect.clone();
+    out.insert("x".into(), x);
+    out.insert("y".into(), y);
+    Value::Object(out)
+}
+
+/// Give every node of a `Scene.getTree` / `Scene.getNode` result that has `bounds` a
+/// `screen_bounds` (phase2 §7.1): the same rectangle shifted by the main window's position.
+fn add_screen_bounds(result: &mut serde_json::Map<String, Value>, origin: Option<(i32, i32)>) {
+    if let Some(list) = result.get_mut("nodes").and_then(Value::as_array_mut) {
+        list.iter_mut()
+            .for_each(|n| add_node_screen_bounds(n, origin));
+    }
+    if let Some(node) = result.get_mut("node") {
+        add_node_screen_bounds(node, origin);
+    }
+}
+
+fn add_node_screen_bounds(node: &mut Value, origin: Option<(i32, i32)>) {
+    let Some(node) = node.as_object_mut() else {
+        return;
+    };
+    let screen = node
+        .get("bounds")
+        .filter(|b| !b.is_null())
+        .map(|b| screen_rect(b, origin));
+    if let Some(s) = screen {
+        node.insert("screen_bounds".into(), s);
+    }
+}
+
+/// Send `method` to the Debug Adapter and answer with its result object after `ok`.
+///
+/// Checks run in the order of phase2 §7.3: the session (the caller), the application state,
+/// the adapter state and the method list (inside `request`). The request then runs until
+/// `deadline`; on expiry it is abandoned and a late response is dropped.
+fn adapter_call(
+    shared: &Shared,
+    method: &str,
+    params: Value,
+    timeout_ms: u64,
+    deadline: Instant,
+    screen_bounds: bool,
+) -> Result<Value, CliError> {
+    shared.require_running()?;
+    let handle = shared
+        .adapter
+        .get()
+        .ok_or_else(|| CliError::internal("the adapter is not running"))?;
+    let result = handle
+        .request(method, params, deadline)
+        .map_err(|f| adapter::failure_to_cli(f, shared, timeout_ms))?;
+    let Value::Object(mut result) = result else {
+        return Err(CliError::new(
+            ErrorCode::AdapterError,
+            format!("the Debug Adapter returned a result for {method} that is not an object"),
+        )
+        .details(json!({"reason": "invalid_result", "method": method})));
+    };
+    if screen_bounds {
+        let origin = windows::main(shared).map(|w| (w.x, w.y));
+        add_screen_bounds(&mut result, origin);
+    }
+    // `ok` comes first; an `ok` of the adapter's own must not override it.
+    let mut out = serde_json::Map::new();
+    out.insert("ok".into(), Value::Bool(true));
+    out.extend(result.into_iter().filter(|(k, _)| k != "ok"));
+    Ok(Value::Object(out))
+}
+
 fn resize(shared: &Shared, args: &Value, timeout_ms: u64) -> Result<Value, CliError> {
     shared.require_running()?;
     let x = x_conn(shared)?;
@@ -810,4 +982,105 @@ fn type_cmd(shared: &Shared, args: &Value, deadline: Instant) -> Result<Value, C
     }
     g.release_all();
     Ok(json!({"ok": true, "session": shared.lock().meta.name, "typed": plan.len()}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn object(v: Value) -> serde_json::Map<String, Value> {
+        v.as_object().unwrap().clone()
+    }
+
+    #[test]
+    fn tree_params_keep_only_given_filters() {
+        assert_eq!(tree_params(&json!({})).unwrap(), json!({}));
+        assert_eq!(
+            tree_params(
+                &json!({"root": "r", "depth": 2, "limit": 200, "type": "t", "label": null})
+            )
+            .unwrap(),
+            json!({"root": "r", "depth": 2, "limit": 200, "type": "t"})
+        );
+        for bad in [
+            json!({"depth": 0}),
+            json!({"limit": -1}),
+            json!({"limit": "5"}),
+            json!({"root": 1}),
+        ] {
+            assert_eq!(
+                tree_params(&bad).unwrap_err().code,
+                ErrorCode::Usage,
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn node_and_frames_params() {
+        assert_eq!(
+            node_params(&json!({"id": "n"})).unwrap(),
+            json!({"id": "n"})
+        );
+        assert!(node_params(&json!({})).is_err());
+        assert!(node_params(&json!({"id": 3})).is_err());
+        assert_eq!(
+            frames_params(&json!({"count": 600})).unwrap(),
+            json!({"count": 600})
+        );
+        for bad in [json!({}), json!({"count": 0}), json!({"count": 601})] {
+            assert_eq!(
+                frames_params(&bad).unwrap_err().code,
+                ErrorCode::Usage,
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn screen_bounds_shift_by_the_window_origin() {
+        let mut r = object(json!({"frame": 1, "truncated": false, "nodes": [
+            {"id": "a", "bounds": {"x": 4, "y": -2, "width": 9, "height": 9}},
+            {"id": "b"},
+            {"id": "c", "bounds": null},
+            {"id": "d", "bounds": {"x": 0.5, "y": 1, "width": 2, "height": 3}},
+            {"id": "e", "bounds": {"x": "1", "y": 1}},
+        ]}));
+        add_screen_bounds(&mut r, Some((100, 60)));
+        let nodes = r["nodes"].as_array().unwrap();
+        assert_eq!(
+            nodes[0]["screen_bounds"],
+            json!({"x": 104, "y": 58, "width": 9, "height": 9})
+        );
+        assert_eq!(
+            nodes[0]["bounds"],
+            json!({"x": 4, "y": -2, "width": 9, "height": 9})
+        );
+        assert!(nodes[1].get("screen_bounds").is_none());
+        assert!(nodes[2].get("screen_bounds").is_none());
+        assert_eq!(
+            nodes[3]["screen_bounds"],
+            json!({"x": 100.5, "y": 61, "width": 2, "height": 3})
+        );
+        assert_eq!(nodes[4]["screen_bounds"], Value::Null);
+    }
+
+    #[test]
+    fn screen_bounds_of_a_single_node_and_without_a_window() {
+        let mut r = object(
+            json!({"frame": 1, "node": {"id": "a", "bounds": {"x": 1, "y": 2, "width": 3, "height": 4}}}),
+        );
+        add_screen_bounds(&mut r, None);
+        assert_eq!(r["node"]["screen_bounds"], Value::Null);
+        add_screen_bounds(&mut r, Some((10, 20)));
+        assert_eq!(
+            r["node"]["screen_bounds"],
+            json!({"x": 11, "y": 22, "width": 3, "height": 4})
+        );
+        // Results without nodes are untouched.
+        let mut state = object(json!({"frame": 1, "state": {"bounds": {"x": 1, "y": 1}}}));
+        let before = state.clone();
+        add_screen_bounds(&mut state, Some((10, 20)));
+        assert_eq!(state, before);
+    }
 }

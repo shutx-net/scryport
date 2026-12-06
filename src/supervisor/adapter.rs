@@ -123,13 +123,6 @@ pub fn status_json(s: &AdapterStatus) -> Value {
 }
 
 /// Why a request could not be answered with a result.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "constructed by the request path, whose first user is phase 2 M2 (inspect)"
-    )
-)]
 #[derive(Debug, Clone, PartialEq)]
 pub enum AdapterFailure {
     /// The adapter is not `connected`.
@@ -195,10 +188,6 @@ impl AdapterHandle {
     /// Send `method` to the adapter and wait for the result until `deadline`. Refuses when the
     /// adapter is not connected or does not list the method. After a timeout the request is
     /// abandoned: a late response is dropped by the adapter thread.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "first used by the inspect commands (phase 2 M2)")
-    )]
     pub fn request(&self, method: &str, params: Value, deadline: Instant) -> Reply {
         check_request_allowed(&self.inner.shared.lock().adapter, method)?;
         let (reply, rx) = mpsc::channel();
@@ -223,10 +212,6 @@ fn not_connected(g: &MutexGuard<'_, super::state::Inner>) -> AdapterFailure {
 }
 
 /// The gate in front of every request: adapter state first, then the method list.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "used by the request path (phase 2 M2)")
-)]
 fn check_request_allowed(s: &AdapterStatus, method: &str) -> Result<(), AdapterFailure> {
     match (s.state, s.reason) {
         (AdapterState::Connected, _) => {
@@ -275,10 +260,6 @@ pub fn version_mismatch_error(adapter_protocol: i64) -> CliError {
 }
 
 /// Map a request failure to the CLI error of phase2 §7.3.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "first used by the inspect commands (phase 2 M2)")
-)]
 pub fn failure_to_cli(f: AdapterFailure, shared: &Shared, timeout_ms: u64) -> CliError {
     match f {
         AdapterFailure::NotConnected { state, reason } => not_connected_error(state, reason),
@@ -781,8 +762,11 @@ impl Conn {
                 None
             }
             Some(Pending::Request(reply)) => {
-                // The caller may have given up already.
-                let _ = reply.send(outcome);
+                // The caller may have given up already (its deadline passed).
+                if reply.send(outcome).is_err() {
+                    ctx.log
+                        .event(&format!("dropped a response to abandoned id {id}"));
+                }
                 None
             }
             Some(Pending::Handshake) => match handshake(outcome) {
