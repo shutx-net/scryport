@@ -1,0 +1,1518 @@
+//! Minimal Debug Protocol 1 adapter for the echo fixture (doc/debug-protocol.md). It is the
+//! reference implementation the supervisor tests run against: it implements the six methods,
+//! speaks to a Unix socket named by `SCRYPORT_DEBUG_SOCKET`, and can misbehave on request.
+//!
+//! The adapter has no threads. The application calls [`Adapter::poll`] once per frame. The
+//! frame counter is the number of `poll` calls (incremented at the start of `poll`).
+//! `Renderer.waitFrames` counts polls after the one that read the request: a request read in
+//! the poll whose frame is `k` is answered in the poll whose frame is `k + count`, never earlier.
+//!
+//! # Fault flags
+//!
+//! `--adapter-fault KIND@N` makes the adapter misbehave on the N-th request line received on
+//! the connection (N >= 1; request 1 is the handshake; blank lines are not counted; every
+//! other non-blank line is counted, valid or not). The flag may be repeated with different N.
+//! If two faults name the same N the first one given wins.
+//!
+//! * `bad-json`: write `{not json` and a newline instead of the response.
+//! * `oversize`: instead of the response, stream unterminated `x` bytes across polls until a
+//!   send fails (never a newline), so the test does not depend on the supervisor's cap. The
+//!   adapter answers nothing else afterwards.
+//! * `bad-response`: write `{"jsonrpc":"2.0","id":<id>}`, with neither `result` nor `error`.
+//! * `unknown-id`: answer with a valid result whose id is `<id> + 1000000`.
+//! * `disconnect`: close the socket instead of answering and become inert.
+//! * `stall`: from this request on `poll` returns at once without reading or writing (the
+//!   frame counter still advances; responses queued earlier in the same poll are flushed).
+//!   `stall@1` is "does not answer the handshake".
+//! * `notify`: send `{"jsonrpc":"2.0","method":"Log.message","params":{}}` and then the normal
+//!   response.
+//!
+//! For `waitFrames` the faults `bad-json`, `bad-response`, `unknown-id` and `notify` apply
+//! when the delayed response is written. `disconnect`, `stall` and `oversize` take effect when
+//! the request is read.
+//!
+//! Other flags: `--adapter-protocol N` reports protocol N in the handshake, `--adapter-hide
+//! METHOD` leaves a method out of `methods` (calling it answers -32601; `Application.getInfo`
+//! cannot be hidden) and `--adapter-nodes N` is handled by the application's scene.
+use serde_json::{Map, Value, json};
+use std::collections::{HashMap, VecDeque};
+use std::ffi::OsString;
+use std::io::{self, Read};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::net::UnixStream;
+use std::path::Path;
+use std::time::Instant;
+
+pub const PROTOCOL: u32 = 1;
+pub const ENV_SOCKET: &str = "SCRYPORT_DEBUG_SOCKET";
+pub const METHODS: [&str; 6] = [
+    "Application.getInfo",
+    "Runtime.getState",
+    "Scene.getTree",
+    "Scene.getNode",
+    "Renderer.getMetrics",
+    "Renderer.waitFrames",
+];
+const ADAPTER_NAME: &str = "scryport-echo-adapter";
+const APP_NAME: &str = "scryport-echo";
+const VERSION: &str = "0.1.0";
+/// Longest accepted request line, as in the protocol's message cap.
+const MAX_LINE: usize = 16 * 1024 * 1024;
+/// Largest backlog of unsent responses before the adapter gives up on the connection.
+const MAX_WRITE_BACKLOG: usize = 64 * 1024 * 1024;
+/// Bytes read per poll at most, so a flooding peer cannot hold the frame.
+const MAX_READ_PER_POLL: usize = 1024 * 1024;
+const METRIC_WINDOW: usize = 60;
+const MAX_WAIT_FRAMES: u64 = 600;
+const UNKNOWN_ID_OFFSET: i64 = 1_000_000;
+
+const ERR_PARSE: i64 = -32700;
+const ERR_INVALID_REQUEST: i64 = -32600;
+const ERR_METHOD_NOT_FOUND: i64 = -32601;
+const ERR_INVALID_PARAMS: i64 = -32602;
+const ERR_APP_FAILED: i64 = -32000;
+const ERR_NODE_NOT_FOUND: i64 = -32001;
+/// The message of the `-32000` error that replaces a response over `MAX_LINE`.
+const RESULT_TOO_LARGE: &str = "result exceeds the 16 MiB message limit";
+
+type Rpc = Result<Value, (i64, String)>;
+
+fn rpc_err<T>(code: i64, msg: impl Into<String>) -> Result<T, (i64, String)> {
+    Err((code, msg.into()))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FaultKind {
+    BadJson,
+    Oversize,
+    BadResponse,
+    UnknownId,
+    Disconnect,
+    Stall,
+    Notify,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Fault {
+    pub kind: FaultKind,
+    pub at: u64,
+}
+
+/// Parse `KIND@N` (the value of `--adapter-fault`).
+pub fn parse_fault(s: &str) -> Result<Fault, String> {
+    let bad = || format!("invalid --adapter-fault '{s}' (expected KIND@N, N >= 1)");
+    let (kind, n) = s.split_once('@').ok_or_else(bad)?;
+    let kind = match kind {
+        "bad-json" => FaultKind::BadJson,
+        "oversize" => FaultKind::Oversize,
+        "bad-response" => FaultKind::BadResponse,
+        "unknown-id" => FaultKind::UnknownId,
+        "disconnect" => FaultKind::Disconnect,
+        "stall" => FaultKind::Stall,
+        "notify" => FaultKind::Notify,
+        _ => {
+            return Err(format!(
+                "unknown fault kind '{kind}' in --adapter-fault '{s}'"
+            ));
+        }
+    };
+    let at: u64 = n.parse().map_err(|_| bad())?;
+    if at == 0 {
+        return Err(bad());
+    }
+    Ok(Fault { kind, at })
+}
+
+/// Validate the value of `--adapter-hide`.
+pub fn parse_hidden(s: &str) -> Result<String, String> {
+    if s == "Application.getInfo" {
+        return Err("--adapter-hide cannot hide Application.getInfo".into());
+    }
+    if !METHODS.contains(&s) {
+        return Err(format!("unknown method '{s}' in --adapter-hide"));
+    }
+    Ok(s.to_string())
+}
+
+#[derive(Debug, Clone)]
+pub struct Config {
+    pub protocol: u32,
+    pub hidden: Vec<String>,
+    pub faults: Vec<Fault>,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config {
+            protocol: PROTOCOL,
+            hidden: Vec::new(),
+            faults: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Bounds {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+}
+
+/// One scene node as the application exposes it.
+#[derive(Debug, Clone)]
+pub struct Node {
+    pub id: String,
+    pub kind: String,
+    pub parent: Option<String>,
+    pub label: Option<String>,
+    pub visible: bool,
+    pub bounds: Option<Bounds>,
+    pub props: Option<Value>,
+}
+
+impl Node {
+    fn to_json(&self) -> Value {
+        let mut m = Map::new();
+        m.insert("id".into(), json!(self.id));
+        m.insert("type".into(), json!(self.kind));
+        m.insert("parent".into(), json!(self.parent));
+        if let Some(l) = &self.label {
+            m.insert("label".into(), json!(l));
+        }
+        m.insert("visible".into(), json!(self.visible));
+        if let Some(b) = &self.bounds {
+            m.insert(
+                "bounds".into(),
+                json!({"x": b.x, "y": b.y, "width": b.width, "height": b.height}),
+            );
+        }
+        if let Some(p) = &self.props {
+            m.insert("props".into(), p.clone());
+        }
+        Value::Object(m)
+    }
+}
+
+/// What the adapter reads from the application, once per request.
+pub trait AppView {
+    fn state(&self) -> Value;
+    /// All scene nodes in pre-order (a parent before its descendants).
+    fn nodes(&self) -> Vec<Node>;
+}
+
+#[derive(Debug, Default)]
+struct TreeParams {
+    root: Option<String>,
+    depth: Option<u64>,
+    limit: Option<u64>,
+    kind: Option<String>,
+    label: Option<String>,
+}
+
+fn opt_str(p: &Map<String, Value>, key: &str) -> Result<Option<String>, (i64, String)> {
+    match p.get(key) {
+        None => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.clone())),
+        Some(_) => rpc_err(ERR_INVALID_PARAMS, format!("'{key}' must be a string")),
+    }
+}
+
+fn opt_positive(p: &Map<String, Value>, key: &str) -> Result<Option<u64>, (i64, String)> {
+    match p.get(key) {
+        None => Ok(None),
+        Some(v) => match v.as_u64() {
+            Some(n) if n >= 1 => Ok(Some(n)),
+            _ => rpc_err(
+                ERR_INVALID_PARAMS,
+                format!("'{key}' must be a positive integer"),
+            ),
+        },
+    }
+}
+
+fn params_object(params: &Value) -> Result<Map<String, Value>, (i64, String)> {
+    match params {
+        Value::Null => Ok(Map::new()),
+        Value::Object(m) => Ok(m.clone()),
+        _ => rpc_err(ERR_INVALID_PARAMS, "params must be an object"),
+    }
+}
+
+fn tree_params(params: &Value) -> Result<TreeParams, (i64, String)> {
+    let p = params_object(params)?;
+    Ok(TreeParams {
+        root: opt_str(&p, "root")?,
+        depth: opt_positive(&p, "depth")?,
+        limit: opt_positive(&p, "limit")?,
+        kind: opt_str(&p, "type")?,
+        label: opt_str(&p, "label")?,
+    })
+}
+
+/// `Scene.getTree`: returns the node objects and the `truncated` flag.
+fn build_tree(nodes: &[Node], p: &TreeParams) -> Result<(Vec<Value>, bool), (i64, String)> {
+    let index: HashMap<&str, usize> = nodes
+        .iter()
+        .enumerate()
+        .map(|(i, n)| (n.id.as_str(), i))
+        .collect();
+    let mut children: Vec<Vec<usize>> = vec![Vec::new(); nodes.len()];
+    let mut tops = Vec::new();
+    for (i, n) in nodes.iter().enumerate() {
+        match n.parent.as_deref().and_then(|pid| index.get(pid)) {
+            Some(&pi) => children[pi].push(i),
+            None => tops.push(i),
+        }
+    }
+    // Pre-order walk. `dist` is the distance from the origin: the root node is at 0, or with
+    // no root the top-level nodes are at 1 (the origin is a virtual top node).
+    let mut stack: Vec<(usize, u64)> = match &p.root {
+        Some(r) => match index.get(r.as_str()) {
+            Some(&i) => vec![(i, 0)],
+            None => return rpc_err(ERR_NODE_NOT_FOUND, format!("no node '{r}'")),
+        },
+        None => tops.iter().rev().map(|&i| (i, 1)).collect(),
+    };
+    let mut out = Vec::new();
+    let mut truncated = false;
+    while let Some((i, dist)) = stack.pop() {
+        let n = &nodes[i];
+        let matches = p.kind.as_ref().is_none_or(|t| *t == n.kind)
+            && p.label
+                .as_ref()
+                .is_none_or(|l| n.label.as_ref().is_some_and(|nl| nl.contains(l.as_str())));
+        let at_limit = p.depth.is_some_and(|d| dist >= d);
+        if matches {
+            if p.limit.is_some_and(|l| out.len() as u64 >= l) {
+                truncated = true;
+                break;
+            }
+            let mut v = n.to_json();
+            if at_limit
+                && !children[i].is_empty()
+                && let Some(m) = v.as_object_mut()
+            {
+                m.insert("child_count".into(), json!(children[i].len()));
+            }
+            out.push(v);
+        }
+        if !at_limit {
+            stack.extend(children[i].iter().rev().map(|&c| (c, dist + 1)));
+        }
+    }
+    Ok((out, truncated))
+}
+
+struct Pending {
+    due: u64,
+    id: Value,
+    fault: Option<FaultKind>,
+}
+
+enum SendError {
+    WouldBlock,
+    Closed,
+}
+
+/// `send(2)` with `MSG_NOSIGNAL`, retrying on EINTR.
+fn send_some(fd: RawFd, data: &[u8]) -> Result<usize, SendError> {
+    loop {
+        // SAFETY: `data` is a valid readable slice of `data.len()` bytes and `fd` is the open
+        // descriptor of the caller's UnixStream.
+        let n = unsafe { libc::send(fd, data.as_ptr().cast(), data.len(), libc::MSG_NOSIGNAL) };
+        if n > 0 {
+            return Ok(n as usize);
+        }
+        if n == 0 {
+            return Err(SendError::WouldBlock);
+        }
+        let e = io::Error::last_os_error();
+        match e.kind() {
+            io::ErrorKind::Interrupted => {}
+            io::ErrorKind::WouldBlock => return Err(SendError::WouldBlock),
+            _ => return Err(SendError::Closed),
+        }
+    }
+}
+
+/// One non-blocking, close-on-exec `connect(2)` attempt; `None` if it does not succeed at once.
+fn connect_nonblocking(path: &Path) -> Option<UnixStream> {
+    let bytes = path.as_os_str().as_bytes();
+    // SAFETY: an all-zero sockaddr_un is a valid value (plain integers and a byte array).
+    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    if bytes.is_empty() || bytes.len() >= addr.sun_path.len() || bytes.contains(&0) {
+        return None;
+    }
+    addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    for (dst, src) in addr.sun_path.iter_mut().zip(bytes) {
+        *dst = *src as libc::c_char;
+    }
+    // SAFETY: plain socket(2) call with constant arguments.
+    let fd = unsafe {
+        libc::socket(
+            libc::AF_UNIX,
+            libc::SOCK_STREAM | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK,
+            0,
+        )
+    };
+    if fd < 0 {
+        return None;
+    }
+    // SAFETY: `fd` was just returned by socket(2) and nothing else owns it.
+    let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+    // SAFETY: `addr` is a fully initialised sockaddr_un and the length is its size.
+    let rc = unsafe {
+        libc::connect(
+            owned.as_raw_fd(),
+            (&raw const addr).cast::<libc::sockaddr>(),
+            std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t,
+        )
+    };
+    (rc == 0).then(|| UnixStream::from(owned))
+}
+
+pub struct Adapter {
+    sock: Option<UnixStream>,
+    cfg: Config,
+    frame: u64,
+    requests: u64,
+    rbuf: Vec<u8>,
+    wbuf: Vec<u8>,
+    wpos: usize,
+    pending: Vec<Pending>,
+    intervals: VecDeque<f64>,
+    last_poll: Option<Instant>,
+    stalled: bool,
+    oversizing: bool,
+}
+
+impl Adapter {
+    /// Connect to `SCRYPORT_DEBUG_SOCKET` once. `None` when it is unset or empty (no socket is
+    /// created) or the connection cannot be made (no retry).
+    pub fn connect_from_env(cfg: Config) -> Option<Adapter> {
+        Adapter::connect_opt(std::env::var_os(ENV_SOCKET), cfg)
+    }
+
+    fn connect_opt(path: Option<OsString>, cfg: Config) -> Option<Adapter> {
+        let path = path.filter(|p| !p.is_empty())?;
+        Adapter::connect_path(Path::new(&path), cfg)
+    }
+
+    fn connect_path(path: &Path, cfg: Config) -> Option<Adapter> {
+        let sock = connect_nonblocking(path)?;
+        Some(Adapter {
+            sock: Some(sock),
+            cfg,
+            frame: 0,
+            requests: 0,
+            rbuf: Vec::new(),
+            wbuf: Vec::new(),
+            wpos: 0,
+            pending: Vec::new(),
+            intervals: VecDeque::new(),
+            last_poll: None,
+            stalled: false,
+            oversizing: false,
+        })
+    }
+
+    /// Call once per frame. Reads requests, answers them (and the `waitFrames` requests that are
+    /// due) and writes what the socket accepts. Never blocks.
+    pub fn poll(&mut self, view: &dyn AppView) {
+        self.poll_at(view, Instant::now());
+    }
+
+    fn poll_at(&mut self, view: &dyn AppView, now: Instant) {
+        if self.sock.is_none() {
+            return;
+        }
+        self.frame += 1;
+        if let Some(prev) = self.last_poll.replace(now) {
+            if self.intervals.len() == METRIC_WINDOW {
+                self.intervals.pop_front();
+            }
+            self.intervals
+                .push_back(now.duration_since(prev).as_secs_f64() * 1000.0);
+        }
+        if self.stalled {
+            return;
+        }
+        self.read_available();
+        self.process_lines(view);
+        self.answer_due();
+        self.flush();
+        if self.oversizing {
+            self.stream_oversize();
+        }
+    }
+
+    fn close(&mut self) {
+        self.sock = None;
+        self.rbuf.clear();
+        self.wbuf.clear();
+        self.wpos = 0;
+        self.pending.clear();
+    }
+
+    fn read_available(&mut self) {
+        let mut buf = [0u8; 64 * 1024];
+        let mut total = 0;
+        while total < MAX_READ_PER_POLL {
+            let Some(s) = self.sock.as_mut() else { return };
+            match s.read(&mut buf) {
+                Ok(0) => return self.close(),
+                Ok(n) => {
+                    total += n;
+                    self.rbuf.extend_from_slice(&buf[..n]);
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(_) => return self.close(),
+            }
+        }
+    }
+
+    fn process_lines(&mut self, view: &dyn AppView) {
+        let mut lines = Vec::new();
+        let mut start = 0;
+        while let Some(off) = self.rbuf[start..].iter().position(|&b| b == b'\n') {
+            lines.push(self.rbuf[start..start + off].to_vec());
+            start += off + 1;
+        }
+        self.rbuf.drain(..start);
+        if self.rbuf.len() > MAX_LINE {
+            return self.close();
+        }
+        for line in lines {
+            if self.sock.is_none() || self.stalled || self.oversizing {
+                break;
+            }
+            if !line.is_empty() {
+                self.handle_line(&line, view);
+            }
+        }
+    }
+
+    fn handle_line(&mut self, line: &[u8], view: &dyn AppView) {
+        self.requests += 1;
+        let fault = self
+            .cfg
+            .faults
+            .iter()
+            .find(|f| f.at == self.requests)
+            .map(|f| f.kind);
+        match fault {
+            Some(FaultKind::Disconnect) => return self.close(),
+            Some(FaultKind::Stall) => {
+                self.stalled = true;
+                return;
+            }
+            Some(FaultKind::Oversize) => {
+                self.oversizing = true;
+                return;
+            }
+            _ => {}
+        }
+        let Ok(msg) = serde_json::from_slice::<Value>(line) else {
+            return self.respond(Value::Null, rpc_err(ERR_PARSE, "parse error"), fault);
+        };
+        let id = msg.get("id").cloned();
+        let method = msg.get("method").and_then(Value::as_str);
+        let valid =
+            msg.is_object() && msg.get("jsonrpc") == Some(&json!("2.0")) && method.is_some();
+        let (Some(method), true) = (method, valid) else {
+            let id = id.unwrap_or(Value::Null);
+            return self.respond(id, rpc_err(ERR_INVALID_REQUEST, "invalid request"), fault);
+        };
+        let Some(id) = id else {
+            return; // a notification gets no response
+        };
+        let params = msg.get("params").unwrap_or(&Value::Null);
+        if method == "Renderer.waitFrames" && self.implements(method) {
+            match self.wait_count(params) {
+                Ok(count) => self.pending.push(Pending {
+                    due: self.frame + count,
+                    id,
+                    fault,
+                }),
+                Err(e) => self.respond(id, Err(e), fault),
+            }
+            return;
+        }
+        let result = self.dispatch(method, params, view);
+        self.respond(id, result, fault);
+    }
+
+    fn implements(&self, method: &str) -> bool {
+        METHODS.contains(&method) && !self.cfg.hidden.iter().any(|h| h == method)
+    }
+
+    fn wait_count(&self, params: &Value) -> Result<u64, (i64, String)> {
+        let p = params_object(params)?;
+        match p.get("count").and_then(Value::as_u64) {
+            Some(n) if (1..=MAX_WAIT_FRAMES).contains(&n) => Ok(n),
+            _ => rpc_err(
+                ERR_INVALID_PARAMS,
+                format!("'count' must be an integer from 1 to {MAX_WAIT_FRAMES}"),
+            ),
+        }
+    }
+
+    fn dispatch(&self, method: &str, params: &Value, view: &dyn AppView) -> Rpc {
+        if !self.implements(method) {
+            return rpc_err(ERR_METHOD_NOT_FOUND, format!("method not found: {method}"));
+        }
+        match method {
+            "Application.getInfo" => Ok(json!({
+                "protocol": self.cfg.protocol,
+                "adapter": {"name": ADAPTER_NAME, "version": VERSION},
+                "app": {"name": APP_NAME, "version": VERSION},
+                "methods": METHODS
+                    .iter()
+                    .filter(|m| self.implements(m))
+                    .collect::<Vec<_>>(),
+            })),
+            "Runtime.getState" => Ok(json!({"frame": self.frame, "state": view.state()})),
+            "Scene.getTree" => {
+                let p = tree_params(params)?;
+                let (nodes, truncated) = build_tree(&view.nodes(), &p)?;
+                Ok(json!({"frame": self.frame, "nodes": nodes, "truncated": truncated}))
+            }
+            "Scene.getNode" => {
+                let p = params_object(params)?;
+                let Some(id) = p.get("id").and_then(Value::as_str) else {
+                    return rpc_err(ERR_INVALID_PARAMS, "'id' must be a string");
+                };
+                match view.nodes().iter().find(|n| n.id == id) {
+                    Some(n) => Ok(json!({"frame": self.frame, "node": n.to_json()})),
+                    None => rpc_err(ERR_NODE_NOT_FOUND, format!("no node '{id}'")),
+                }
+            }
+            "Renderer.getMetrics" => Ok(self.metrics()),
+            _ => rpc_err(ERR_METHOD_NOT_FOUND, format!("method not found: {method}")),
+        }
+    }
+
+    fn metrics(&self) -> Value {
+        let n = self.intervals.len();
+        let (last, avg, max) = if n == 0 {
+            (0.0, 0.0, 0.0)
+        } else {
+            let sum: f64 = self.intervals.iter().sum();
+            let max = self.intervals.iter().copied().fold(0.0, f64::max);
+            (self.intervals[n - 1], sum / n as f64, max)
+        };
+        let fps = if avg > 0.0 { 1000.0 / avg } else { 0.0 };
+        let r = |x: f64| (x * 100.0).round() / 100.0;
+        json!({
+            "frame": self.frame,
+            "fps": r(fps),
+            "frame_time_ms": {"last": r(last), "avg": r(avg), "max": r(max)},
+            "extra": {"requests": self.requests},
+        })
+    }
+
+    fn answer_due(&mut self) {
+        let frame = self.frame;
+        let (due, wait): (Vec<_>, Vec<_>) = std::mem::take(&mut self.pending)
+            .into_iter()
+            .partition(|p| p.due <= frame);
+        self.pending = wait;
+        for p in due {
+            self.respond(p.id, Ok(json!({"frame": frame})), p.fault);
+        }
+    }
+
+    /// Queue the response to request `id`, or the misbehaviour `fault` selects instead.
+    fn respond(&mut self, id: Value, body: Rpc, fault: Option<FaultKind>) {
+        let id = match fault {
+            Some(FaultKind::BadJson) => return self.queue_raw(b"{not json\n"),
+            Some(FaultKind::BadResponse) => {
+                return self.queue(&json!({"jsonrpc": "2.0", "id": id}));
+            }
+            Some(FaultKind::Notify) => {
+                self.queue(&json!({"jsonrpc": "2.0", "method": "Log.message", "params": {}}));
+                id
+            }
+            Some(FaultKind::UnknownId) => match id.as_i64() {
+                Some(n) => json!(n + UNKNOWN_ID_OFFSET),
+                None => id,
+            },
+            _ => id,
+        };
+        let msg = match body {
+            Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
+            Err((code, message)) => {
+                json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
+            }
+        };
+        let mut bytes = line_of(&msg);
+        if bytes.len() > MAX_LINE {
+            // The supervisor ends the connection on a longer line, and the adapter never
+            // reconnects: answer with an error instead.
+            let err = json!({"jsonrpc": "2.0", "id": id,
+                "error": {"code": ERR_APP_FAILED, "message": RESULT_TOO_LARGE}});
+            bytes = line_of(&err);
+            if bytes.len() > MAX_LINE {
+                return; // even the error does not fit (a request id of nearly 16 MiB)
+            }
+        }
+        self.queue_raw(&bytes);
+    }
+
+    fn queue(&mut self, v: &Value) {
+        self.queue_raw(&line_of(v));
+    }
+
+    fn queue_raw(&mut self, bytes: &[u8]) {
+        self.wbuf.extend_from_slice(bytes);
+        if self.wbuf.len() - self.wpos > MAX_WRITE_BACKLOG {
+            self.close();
+        }
+    }
+
+    /// Send as much of the write buffer as the socket takes; the rest waits for the next poll.
+    fn flush(&mut self) {
+        while self.wpos < self.wbuf.len() {
+            let Some(fd) = self.sock.as_ref().map(AsRawFd::as_raw_fd) else {
+                return;
+            };
+            match send_some(fd, &self.wbuf[self.wpos..]) {
+                Ok(n) => self.wpos += n,
+                Err(SendError::WouldBlock) => return,
+                Err(SendError::Closed) => return self.close(),
+            }
+        }
+        self.wbuf.clear();
+        self.wpos = 0;
+    }
+
+    /// The `oversize` fault: unterminated bytes, as many as the socket takes, every poll.
+    fn stream_oversize(&mut self) {
+        static CHUNK: [u8; 64 * 1024] = [b'x'; 64 * 1024];
+        if self.wpos < self.wbuf.len() {
+            return; // earlier output goes first
+        }
+        for _ in 0..64 {
+            let Some(fd) = self.sock.as_ref().map(AsRawFd::as_raw_fd) else {
+                return;
+            };
+            match send_some(fd, &CHUNK) {
+                Ok(_) => {}
+                Err(SendError::WouldBlock) => return,
+                Err(SendError::Closed) => return self.close(),
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn is_inert(&self) -> bool {
+        self.sock.is_none()
+    }
+
+    #[cfg(test)]
+    fn unsent(&self) -> usize {
+        self.wbuf.len() - self.wpos
+    }
+}
+
+/// A message as one line: its JSON and the line feed.
+fn line_of(v: &Value) -> Vec<u8> {
+    let mut bytes = serde_json::to_vec(v).unwrap_or_default();
+    bytes.push(b'\n');
+    bytes
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::net::UnixListener;
+    use std::time::Duration;
+
+    struct FakeView {
+        nodes: Vec<Node>,
+        /// Bytes of padding in the state, to make a response of a chosen size.
+        pad: usize,
+    }
+
+    impl AppView for FakeView {
+        fn state(&self) -> Value {
+            if self.pad == 0 {
+                json!({"a": 1})
+            } else {
+                json!({"a": 1, "pad": "x".repeat(self.pad)})
+            }
+        }
+        fn nodes(&self) -> Vec<Node> {
+            self.nodes.clone()
+        }
+    }
+
+    fn node(id: &str, kind: &str, parent: Option<&str>, label: Option<&str>) -> Node {
+        Node {
+            id: id.into(),
+            kind: kind.into(),
+            parent: parent.map(Into::into),
+            label: label.map(Into::into),
+            visible: true,
+            bounds: Some(Bounds {
+                x: 1,
+                y: 2,
+                width: 3,
+                height: 4,
+            }),
+            props: None,
+        }
+    }
+
+    /// window > (a > (a1, a2), b > b1)
+    fn sample() -> Vec<Node> {
+        vec![
+            node("window", "window", None, Some("Win")),
+            node("a", "item", Some("window"), Some("alpha")),
+            node("a1", "leaf", Some("a"), Some("alpha one")),
+            node("a2", "leaf", Some("a"), Some("beta")),
+            node("b", "item", Some("window"), Some("bravo")),
+            node("b1", "leaf", Some("b"), Some("alpha b1")),
+        ]
+    }
+
+    fn tree(p: Value) -> Result<(Vec<Value>, bool), (i64, String)> {
+        build_tree(&sample(), &tree_params(&p)?)
+    }
+
+    fn ids(nodes: &[Value]) -> Vec<&str> {
+        nodes.iter().map(|n| n["id"].as_str().unwrap()).collect()
+    }
+
+    #[test]
+    fn tree_without_filters_is_preorder_with_parents() {
+        let (nodes, truncated) = tree(json!({})).unwrap();
+        assert_eq!(ids(&nodes), ["window", "a", "a1", "a2", "b", "b1"]);
+        assert!(!truncated);
+        assert!(nodes[0]["parent"].is_null());
+        assert_eq!(nodes[2]["parent"], "a");
+        assert!(nodes.iter().all(|n| n.get("child_count").is_none()));
+        assert_eq!(
+            nodes[0]["bounds"],
+            json!({"x": 1, "y": 2, "width": 3, "height": 4})
+        );
+    }
+
+    #[test]
+    fn tree_depth_without_root_counts_top_level_as_one() {
+        let (nodes, _) = tree(json!({"depth": 1})).unwrap();
+        assert_eq!(ids(&nodes), ["window"]);
+        assert_eq!(nodes[0]["child_count"], 2);
+        let (nodes, _) = tree(json!({"depth": 2})).unwrap();
+        assert_eq!(ids(&nodes), ["window", "a", "b"]);
+        assert!(nodes[0].get("child_count").is_none());
+        assert_eq!(nodes[1]["child_count"], 2);
+        assert_eq!(nodes[2]["child_count"], 1);
+        let (nodes, _) = tree(json!({"depth": 3})).unwrap();
+        assert_eq!(nodes.len(), 6);
+        assert!(nodes.iter().all(|n| n.get("child_count").is_none()));
+    }
+
+    #[test]
+    fn tree_root_is_included_at_depth_zero() {
+        let (nodes, _) = tree(json!({"root": "a"})).unwrap();
+        assert_eq!(ids(&nodes), ["a", "a1", "a2"]);
+        assert_eq!(nodes[0]["parent"], "window", "original parent is kept");
+        let (nodes, _) = tree(json!({"root": "window", "depth": 1})).unwrap();
+        assert_eq!(ids(&nodes), ["window", "a", "b"]);
+        assert_eq!(nodes[1]["child_count"], 2);
+        assert!(nodes[0].get("child_count").is_none());
+        // a leaf root with depth: nothing was cut, so no child_count
+        let (nodes, _) = tree(json!({"root": "a1", "depth": 1})).unwrap();
+        assert_eq!(ids(&nodes), ["a1"]);
+        assert!(nodes[0].get("child_count").is_none());
+    }
+
+    #[test]
+    fn tree_filters_do_not_prune_and_keep_original_parents() {
+        let (nodes, _) = tree(json!({"type": "leaf"})).unwrap();
+        assert_eq!(ids(&nodes), ["a1", "a2", "b1"]);
+        assert_eq!(nodes[2]["parent"], "b", "ancestor b is not in the result");
+        let (nodes, _) = tree(json!({"label": "alpha"})).unwrap();
+        assert_eq!(ids(&nodes), ["a", "a1", "b1"]);
+        let (nodes, _) = tree(json!({"label": "Alpha"})).unwrap();
+        assert!(nodes.is_empty(), "label match is case-sensitive");
+        let (nodes, _) = tree(json!({"label": "alpha", "type": "leaf"})).unwrap();
+        assert_eq!(ids(&nodes), ["a1", "b1"]);
+        let (nodes, _) = tree(json!({"root": "a", "type": "item"})).unwrap();
+        assert_eq!(ids(&nodes), ["a"]);
+        // depth cuts below a filtered-out node too
+        let (nodes, _) = tree(json!({"depth": 2, "type": "item"})).unwrap();
+        assert_eq!(ids(&nodes), ["a", "b"]);
+        assert_eq!(nodes[0]["child_count"], 2);
+    }
+
+    #[test]
+    fn tree_limit_truncates_after_filtering() {
+        let (nodes, t) = tree(json!({"limit": 2})).unwrap();
+        assert_eq!(ids(&nodes), ["window", "a"]);
+        assert!(t);
+        let (nodes, t) = tree(json!({"limit": 6})).unwrap();
+        assert_eq!(nodes.len(), 6);
+        assert!(!t, "no further node existed");
+        let (_, t) = tree(json!({"limit": 5})).unwrap();
+        assert!(t);
+        let (nodes, t) = tree(json!({"type": "leaf", "limit": 3})).unwrap();
+        assert_eq!(nodes.len(), 3);
+        assert!(!t);
+        let (nodes, t) = tree(json!({"type": "leaf", "limit": 2})).unwrap();
+        assert_eq!(ids(&nodes), ["a1", "a2"]);
+        assert!(t);
+    }
+
+    #[test]
+    fn tree_param_errors() {
+        assert_eq!(
+            tree(json!({"root": "nope"})).unwrap_err().0,
+            ERR_NODE_NOT_FOUND
+        );
+        for bad in [
+            json!({"depth": 0}),
+            json!({"limit": 0}),
+            json!({"limit": "x"}),
+            json!({"depth": 1.5}),
+            json!({"root": 3}),
+            json!({"type": []}),
+            json!({"label": null}),
+            json!([]),
+        ] {
+            assert_eq!(
+                tree(bad.clone()).unwrap_err().0,
+                ERR_INVALID_PARAMS,
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn fault_and_hide_flags_parse() {
+        assert_eq!(
+            parse_fault("stall@1"),
+            Ok(Fault {
+                kind: FaultKind::Stall,
+                at: 1
+            })
+        );
+        assert_eq!(parse_fault("bad-json@12").unwrap().at, 12);
+        for bad in [
+            "stall", "stall@0", "stall@x", "stall@-1", "nope@1", "@1", "",
+        ] {
+            assert!(parse_fault(bad).is_err(), "{bad}");
+        }
+        assert!(parse_hidden("Scene.getTree").is_ok());
+        assert!(parse_hidden("Application.getInfo").is_err());
+        assert!(parse_hidden("Scene.nope").is_err());
+    }
+
+    /// An adapter connected to a listener that plays the supervisor.
+    struct Rig {
+        _dir: tempfile::TempDir,
+        peer: Option<UnixStream>,
+        buf: Vec<u8>,
+        eof: bool,
+        adapter: Adapter,
+        view: FakeView,
+        next_id: i64,
+    }
+
+    impl Rig {
+        fn new(cfg: Config) -> Rig {
+            let dir = tempfile::Builder::new()
+                .prefix("ea")
+                .tempdir_in("/tmp")
+                .unwrap();
+            let path = dir.path().join("d.sock");
+            let listener = UnixListener::bind(&path).unwrap();
+            let adapter = Adapter::connect_path(&path, cfg).expect("connect");
+            let (peer, _) = listener.accept().unwrap();
+            peer.set_nonblocking(true).unwrap();
+            Rig {
+                _dir: dir,
+                peer: Some(peer),
+                buf: Vec::new(),
+                eof: false,
+                adapter,
+                view: FakeView {
+                    nodes: sample(),
+                    pad: 0,
+                },
+                next_id: 0,
+            }
+        }
+
+        fn write(&mut self, bytes: &[u8]) {
+            use std::io::Write;
+            let peer = self.peer.as_mut().unwrap();
+            let mut left = bytes;
+            while !left.is_empty() {
+                match peer.write(left) {
+                    Ok(n) => left = &left[n..],
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    Err(e) => panic!("peer write: {e}"),
+                }
+            }
+        }
+
+        /// Send a request and return its id.
+        fn req(&mut self, method: &str, params: Value) -> i64 {
+            self.next_id += 1;
+            let id = self.next_id;
+            let mut line =
+                json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}).to_string();
+            line.push('\n');
+            self.write(line.as_bytes());
+            id
+        }
+
+        fn poll(&mut self) {
+            self.adapter.poll(&self.view);
+        }
+
+        /// Read what the adapter has sent so far into `buf`.
+        fn fill(&mut self) {
+            let Some(peer) = self.peer.as_mut() else {
+                return;
+            };
+            let mut chunk = [0u8; 65536];
+            loop {
+                match peer.read(&mut chunk) {
+                    Ok(0) => {
+                        self.eof = true;
+                        return;
+                    }
+                    Ok(n) => self.buf.extend_from_slice(&chunk[..n]),
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => return,
+                    Err(e) => panic!("peer read: {e}"),
+                }
+            }
+        }
+
+        /// Complete lines received so far (consumed).
+        fn lines(&mut self) -> Vec<String> {
+            self.fill();
+            let mut out = Vec::new();
+            while let Some(p) = self.buf.iter().position(|&b| b == b'\n') {
+                let line: Vec<u8> = self.buf.drain(..=p).collect();
+                out.push(String::from_utf8(line[..line.len() - 1].to_vec()).unwrap());
+            }
+            out
+        }
+
+        fn msgs(&mut self) -> Vec<Value> {
+            self.lines()
+                .iter()
+                .map(|l| serde_json::from_str(l).unwrap_or_else(|e| panic!("{l:?}: {e}")))
+                .collect()
+        }
+
+        /// Request, poll once and return the single response.
+        fn call(&mut self, method: &str, params: Value) -> Value {
+            let id = self.req(method, params);
+            self.poll();
+            let mut m = self.msgs();
+            assert_eq!(m.len(), 1, "{m:?}");
+            let m = m.remove(0);
+            assert_eq!(m["id"], id);
+            m
+        }
+
+        fn handshake(&mut self) -> Value {
+            self.call(
+                "Application.getInfo",
+                json!({"protocol": 1, "session": "t"}),
+            )
+        }
+    }
+
+    #[test]
+    fn handshake_shape() {
+        let mut rig = Rig::new(Config::default());
+        let m = rig.handshake();
+        assert_eq!(m["jsonrpc"], "2.0");
+        assert_eq!(
+            m["result"],
+            json!({
+                "protocol": 1,
+                "adapter": {"name": "scryport-echo-adapter", "version": "0.1.0"},
+                "app": {"name": "scryport-echo", "version": "0.1.0"},
+                "methods": METHODS,
+            })
+        );
+        assert!(m.get("error").is_none());
+    }
+
+    #[test]
+    fn protocol_override_and_hidden_methods() {
+        let cfg = Config {
+            protocol: 7,
+            hidden: vec!["Scene.getNode".into(), "Renderer.waitFrames".into()],
+            faults: vec![],
+        };
+        let mut rig = Rig::new(cfg);
+        let m = rig.handshake();
+        assert_eq!(m["result"]["protocol"], 7);
+        let methods: Vec<&str> = m["result"]["methods"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert_eq!(
+            methods,
+            [
+                "Application.getInfo",
+                "Runtime.getState",
+                "Scene.getTree",
+                "Renderer.getMetrics"
+            ]
+        );
+        let m = rig.call("Scene.getNode", json!({"id": "a"}));
+        assert_eq!(m["error"]["code"], ERR_METHOD_NOT_FOUND);
+        let m = rig.call("Renderer.waitFrames", json!({"count": 1}));
+        assert_eq!(m["error"]["code"], ERR_METHOD_NOT_FOUND);
+        let m = rig.call("Runtime.getState", json!(null));
+        assert_eq!(m["result"]["state"], json!({"a": 1}));
+    }
+
+    #[test]
+    fn methods_over_the_socket() {
+        let mut rig = Rig::new(Config::default());
+        rig.handshake();
+        let m = rig.call("Runtime.getState", json!({}));
+        assert_eq!(m["result"], json!({"frame": 2, "state": {"a": 1}}));
+        let m = rig.call("Scene.getTree", json!({"type": "item"}));
+        assert_eq!(m["result"]["frame"], 3);
+        assert_eq!(m["result"]["nodes"].as_array().unwrap().len(), 2);
+        assert_eq!(m["result"]["truncated"], false);
+        let m = rig.call("Scene.getNode", json!({"id": "a1"}));
+        assert_eq!(m["result"]["node"]["id"], "a1");
+        assert_eq!(m["result"]["node"]["parent"], "a");
+        assert_eq!(m["result"]["frame"], 4);
+        let m = rig.call("Scene.getNode", json!({"id": "nope"}));
+        assert_eq!(m["error"]["code"], ERR_NODE_NOT_FOUND);
+        let m = rig.call("Scene.getNode", json!({}));
+        assert_eq!(m["error"]["code"], ERR_INVALID_PARAMS);
+        let m = rig.call("Scene.getTree", json!({"root": "nope"}));
+        assert_eq!(m["error"]["code"], ERR_NODE_NOT_FOUND);
+        let m = rig.call("Scene.getTree", json!({"depth": 0}));
+        assert_eq!(m["error"]["code"], ERR_INVALID_PARAMS);
+        let m = rig.call("Scene.nope", json!({}));
+        assert_eq!(m["error"]["code"], ERR_METHOD_NOT_FOUND);
+    }
+
+    #[test]
+    fn malformed_lines_get_standard_errors() {
+        let mut rig = Rig::new(Config::default());
+        rig.write(b"garbage\n[]\n{\"jsonrpc\":\"2.0\",\"id\":9}\n\n");
+        rig.write(b"{\"jsonrpc\":\"2.0\",\"method\":\"Runtime.getState\"}\n");
+        rig.poll();
+        let m = rig.msgs();
+        assert_eq!(m.len(), 3, "the notification gets no response: {m:?}");
+        assert_eq!(m[0]["error"]["code"], ERR_PARSE);
+        assert!(m[0]["id"].is_null());
+        assert_eq!(m[1]["error"]["code"], ERR_INVALID_REQUEST);
+        assert_eq!(m[2]["error"]["code"], ERR_INVALID_REQUEST);
+        assert_eq!(m[2]["id"], 9);
+        // a request split over two writes and polls is reassembled
+        rig.write(b"{\"jsonrpc\":\"2.0\",\"id\":5,");
+        rig.poll();
+        assert!(rig.msgs().is_empty());
+        rig.write(b"\"method\":\"Runtime.getState\"}\n");
+        rig.poll();
+        assert_eq!(rig.msgs()[0]["id"], 5);
+    }
+
+    #[test]
+    fn metrics_shape_and_window() {
+        let mut rig = Rig::new(Config::default());
+        let m = rig.call("Renderer.getMetrics", json!({}));
+        assert_eq!(m["result"]["frame"], 1);
+        assert_eq!(m["result"]["fps"], 0.0, "no interval yet");
+        assert_eq!(
+            m["result"]["frame_time_ms"],
+            json!({"last": 0.0, "avg": 0.0, "max": 0.0})
+        );
+        assert!(m["result"]["extra"].is_object());
+
+        let base = Instant::now();
+        let ms = Duration::from_millis;
+        let mut rig = Rig::new(Config::default());
+        for t in [0, 16, 36] {
+            rig.adapter.poll_at(&rig.view, base + ms(t));
+        }
+        let r = rig.adapter.metrics();
+        assert_eq!(r["frame"], 3);
+        assert_eq!(
+            r["frame_time_ms"],
+            json!({"last": 20.0, "avg": 18.0, "max": 20.0})
+        );
+        assert_eq!(r["fps"], 55.56);
+
+        // only the last 60 intervals count
+        let mut rig = Rig::new(Config::default());
+        for i in 0..=70u64 {
+            let t = if i < 10 { 100 * i } else { 1000 + 10 * i };
+            rig.adapter.poll_at(&rig.view, base + ms(t));
+        }
+        assert_eq!(rig.adapter.intervals.len(), METRIC_WINDOW);
+        let r = rig.adapter.metrics();
+        assert_eq!(
+            r["frame_time_ms"]["max"], 10.0,
+            "the early 100 ms frames fell out"
+        );
+    }
+
+    #[test]
+    fn wait_frames_counts_polls_after_the_reading_poll() {
+        let mut rig = Rig::new(Config::default());
+        rig.handshake(); // frame 1
+        let id = rig.req("Renderer.waitFrames", json!({"count": 3}));
+        rig.poll(); // frame 2 reads the request (k = 2)
+        assert_eq!(rig.adapter.frame, 2);
+        assert!(rig.msgs().is_empty());
+        rig.poll(); // 3
+        assert!(rig.msgs().is_empty());
+        rig.poll(); // 4
+        assert!(rig.msgs().is_empty());
+        rig.poll(); // 5 = k + count
+        let m = rig.msgs();
+        assert_eq!(m.len(), 1);
+        assert_eq!(m[0]["id"], id);
+        assert_eq!(m[0]["result"], json!({"frame": 5}));
+        rig.poll();
+        assert!(rig.msgs().is_empty(), "answered once");
+    }
+
+    #[test]
+    fn wait_frames_may_answer_after_later_requests() {
+        let mut rig = Rig::new(Config::default());
+        rig.handshake();
+        let w = rig.req("Renderer.waitFrames", json!({"count": 1}));
+        let s = rig.req("Runtime.getState", json!({}));
+        rig.poll();
+        let m = rig.msgs();
+        assert_eq!(m.len(), 1);
+        assert_eq!(m[0]["id"], s);
+        rig.poll();
+        let m = rig.msgs();
+        assert_eq!(m[0]["id"], w);
+        assert_eq!(m[0]["result"]["frame"], 3);
+    }
+
+    #[test]
+    fn wait_frames_bounds() {
+        let mut rig = Rig::new(Config::default());
+        rig.handshake();
+        for bad in [
+            json!({"count": 0}),
+            json!({"count": 601}),
+            json!({"count": -1}),
+            json!({"count": 1.5}),
+            json!({"count": "2"}),
+            json!({}),
+            json!(null),
+        ] {
+            let m = rig.call("Renderer.waitFrames", bad.clone());
+            assert_eq!(m["error"]["code"], ERR_INVALID_PARAMS, "{bad}");
+        }
+        for ok in [1, 600] {
+            rig.req("Renderer.waitFrames", json!({"count": ok}));
+        }
+        rig.poll();
+        assert!(rig.msgs().is_empty());
+        assert_eq!(rig.adapter.pending.len(), 2);
+    }
+
+    #[test]
+    fn fault_bad_json() {
+        let cfg = Config {
+            faults: vec![parse_fault("bad-json@2").unwrap()],
+            ..Config::default()
+        };
+        let mut rig = Rig::new(cfg);
+        rig.handshake();
+        rig.req("Runtime.getState", json!({}));
+        rig.poll();
+        assert_eq!(rig.lines(), ["{not json"]);
+        let m = rig.call("Runtime.getState", json!({}));
+        assert!(m["result"].is_object(), "later requests are normal again");
+    }
+
+    #[test]
+    fn fault_bad_response_and_unknown_id() {
+        let cfg = Config {
+            faults: vec![
+                parse_fault("bad-response@1").unwrap(),
+                parse_fault("unknown-id@2").unwrap(),
+            ],
+            ..Config::default()
+        };
+        let mut rig = Rig::new(cfg);
+        let id = rig.req("Application.getInfo", json!({"protocol": 1}));
+        rig.poll();
+        let m = rig.msgs();
+        assert_eq!(m, [json!({"jsonrpc": "2.0", "id": id})]);
+        let id = rig.req("Runtime.getState", json!({}));
+        rig.poll();
+        let m = rig.msgs();
+        assert_eq!(m.len(), 1);
+        assert_eq!(m[0]["id"], id + 1_000_000);
+        assert!(m[0]["result"].is_object());
+    }
+
+    #[test]
+    fn fault_notify_then_normal_response() {
+        let cfg = Config {
+            faults: vec![parse_fault("notify@1").unwrap()],
+            ..Config::default()
+        };
+        let mut rig = Rig::new(cfg);
+        let id = rig.req("Application.getInfo", json!({"protocol": 1}));
+        rig.poll();
+        let m = rig.msgs();
+        assert_eq!(m.len(), 2);
+        assert_eq!(
+            m[0],
+            json!({"jsonrpc": "2.0", "method": "Log.message", "params": {}})
+        );
+        assert_eq!(m[1]["id"], id);
+        assert!(m[1]["result"].is_object());
+    }
+
+    #[test]
+    fn fault_on_a_wait_frames_response_applies_when_it_is_written() {
+        let cfg = Config {
+            faults: vec![parse_fault("unknown-id@2").unwrap()],
+            ..Config::default()
+        };
+        let mut rig = Rig::new(cfg);
+        rig.handshake();
+        let id = rig.req("Renderer.waitFrames", json!({"count": 1}));
+        rig.poll();
+        assert!(rig.msgs().is_empty());
+        rig.poll();
+        let m = rig.msgs();
+        assert_eq!(m[0]["id"], id + 1_000_000);
+    }
+
+    #[test]
+    fn fault_disconnect_closes_and_goes_inert() {
+        let cfg = Config {
+            faults: vec![parse_fault("disconnect@2").unwrap()],
+            ..Config::default()
+        };
+        let mut rig = Rig::new(cfg);
+        rig.handshake();
+        rig.req("Runtime.getState", json!({}));
+        rig.poll();
+        assert!(rig.adapter.is_inert());
+        assert!(rig.lines().is_empty());
+        assert!(rig.eof, "the peer saw end of file");
+        rig.poll(); // harmless
+    }
+
+    #[test]
+    fn fault_stall_stops_reading_and_writing() {
+        let cfg = Config {
+            faults: vec![parse_fault("stall@2").unwrap()],
+            ..Config::default()
+        };
+        let mut rig = Rig::new(cfg);
+        rig.handshake();
+        rig.req("Runtime.getState", json!({}));
+        rig.req("Runtime.getState", json!({}));
+        for _ in 0..3 {
+            rig.poll();
+        }
+        assert!(rig.lines().is_empty());
+        assert_eq!(rig.adapter.requests, 2, "later requests are never read");
+        assert!(!rig.adapter.is_inert());
+        assert!(!rig.eof);
+    }
+
+    #[test]
+    fn stall_at_one_never_answers_the_handshake() {
+        let cfg = Config {
+            faults: vec![parse_fault("stall@1").unwrap()],
+            ..Config::default()
+        };
+        let mut rig = Rig::new(cfg);
+        rig.req("Application.getInfo", json!({"protocol": 1}));
+        for _ in 0..3 {
+            rig.poll();
+        }
+        assert!(rig.lines().is_empty());
+    }
+
+    /// Poll and read until a whole line has arrived (a response of megabytes takes several polls).
+    fn read_one_line(rig: &mut Rig) -> Vec<u8> {
+        for _ in 0..10_000 {
+            rig.poll();
+            rig.fill();
+            if let Some(p) = rig.buf.iter().position(|&b| b == b'\n') {
+                let mut line: Vec<u8> = rig.buf.drain(..=p).collect();
+                line.pop();
+                return line;
+            }
+        }
+        panic!("no response line");
+    }
+
+    #[test]
+    fn a_response_over_the_cap_becomes_an_error_and_keeps_the_connection() {
+        let mut rig = Rig::new(Config::default());
+        rig.handshake();
+        // Measure a small state response, then pad it to exactly MAX_LINE bytes with the line feed.
+        rig.view.pad = 1000;
+        let id = rig.req("Runtime.getState", json!({}));
+        let small = read_one_line(&mut rig);
+        assert_eq!(serde_json::from_slice::<Value>(&small).unwrap()["id"], id);
+        rig.view.pad = 1000 + (MAX_LINE - (small.len() + 1));
+        rig.req("Runtime.getState", json!({}));
+        let exact = read_one_line(&mut rig);
+        assert_eq!(
+            exact.len() + 1,
+            MAX_LINE,
+            "a line of the cap length is sent"
+        );
+        assert!(serde_json::from_slice::<Value>(&exact).unwrap()["result"].is_object());
+
+        // One byte more: the same id gets an error, and the connection stays usable.
+        rig.view.pad += 1;
+        let id = rig.req("Runtime.getState", json!({}));
+        let line = read_one_line(&mut rig);
+        let m: Value = serde_json::from_slice(&line).unwrap();
+        assert_eq!(m["id"], id);
+        assert_eq!(m["error"]["code"], ERR_APP_FAILED);
+        assert_eq!(m["error"]["message"], RESULT_TOO_LARGE);
+        assert!(m.get("result").is_none());
+        assert!(!rig.adapter.is_inert());
+        assert_eq!(rig.adapter.unsent(), 0);
+        rig.view.pad = 0;
+        let m = rig.call("Runtime.getState", json!({}));
+        assert_eq!(m["result"]["state"]["a"], 1);
+    }
+
+    #[test]
+    fn a_request_id_that_makes_even_the_error_too_long_gets_no_response() {
+        let mut rig = Rig::new(Config::default());
+        rig.handshake();
+        rig.adapter
+            .respond(json!("y".repeat(MAX_LINE)), Ok(json!({"state": 1})), None);
+        assert_eq!(rig.adapter.unsent(), 0);
+        assert!(!rig.adapter.is_inert());
+    }
+
+    #[test]
+    fn fault_oversize_streams_without_a_newline_until_the_send_fails() {
+        let cfg = Config {
+            faults: vec![parse_fault("oversize@2").unwrap()],
+            ..Config::default()
+        };
+        let mut rig = Rig::new(cfg);
+        rig.handshake();
+        rig.req("Runtime.getState", json!({}));
+        rig.poll();
+        let mut total = 0;
+        for _ in 0..3 {
+            rig.poll();
+            rig.fill();
+            total += rig.buf.len();
+            assert!(rig.buf.iter().all(|&b| b == b'x'));
+            rig.buf.clear();
+        }
+        assert!(total > 0, "bytes were streamed");
+        assert!(!rig.adapter.is_inert());
+        rig.peer = None; // the supervisor gives up
+        for _ in 0..50 {
+            rig.poll();
+        }
+        assert!(rig.adapter.is_inert(), "a failed send ends the stream");
+    }
+
+    #[test]
+    fn partial_writes_survive_eagain() {
+        let mut rig = Rig::new(Config::default());
+        rig.handshake();
+        rig.view.nodes = (0..6000)
+            .map(|i| node(&format!("n{i}"), "item", None, Some(&format!("label {i}"))))
+            .collect();
+        let id = rig.req("Scene.getTree", json!({}));
+        rig.poll();
+        assert!(rig.adapter.unsent() > 0, "the socket buffer filled up");
+        for _ in 0..1000 {
+            if rig.buf.last() == Some(&b'\n') {
+                break;
+            }
+            rig.fill();
+            rig.poll();
+        }
+        let lines = rig.lines();
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].len() > 400_000, "{}", lines[0].len());
+        let m: Value = serde_json::from_str(&lines[0]).unwrap();
+        assert_eq!(m["id"], id);
+        assert_eq!(m["result"]["nodes"].as_array().unwrap().len(), 6000);
+        assert_eq!(rig.adapter.unsent(), 0);
+    }
+
+    #[test]
+    fn inert_after_the_peer_closes() {
+        let mut rig = Rig::new(Config::default());
+        rig.handshake();
+        rig.peer = None;
+        rig.poll();
+        assert!(rig.adapter.is_inert());
+        rig.poll();
+        rig.poll();
+    }
+
+    #[test]
+    fn connect_is_a_single_quiet_attempt() {
+        let dir = tempfile::Builder::new()
+            .prefix("ea")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let missing = dir.path().join("none.sock");
+        assert!(Adapter::connect_path(&missing, Config::default()).is_none());
+        assert!(Adapter::connect_opt(None, Config::default()).is_none());
+        assert!(Adapter::connect_opt(Some(OsString::new()), Config::default()).is_none());
+        let long = dir.path().join("x".repeat(200));
+        assert!(Adapter::connect_path(&long, Config::default()).is_none());
+        // a plain file is not a socket
+        let file = dir.path().join("f");
+        std::fs::write(&file, b"").unwrap();
+        assert!(Adapter::connect_path(&file, Config::default()).is_none());
+        // the real thing, through the env-style entry point
+        let path = dir.path().join("d.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let a = Adapter::connect_opt(Some(path.into_os_string()), Config::default());
+        assert!(a.is_some());
+        drop(listener);
+    }
+
+    #[test]
+    fn socket_is_close_on_exec_and_nonblocking() {
+        let rig = Rig::new(Config::default());
+        let fd = rig.adapter.sock.as_ref().unwrap().as_raw_fd();
+        // SAFETY: fcntl queries on a descriptor owned by `rig`.
+        let (fd_flags, fl_flags) = unsafe {
+            (
+                libc::fcntl(fd, libc::F_GETFD),
+                libc::fcntl(fd, libc::F_GETFL),
+            )
+        };
+        assert_ne!(fd_flags & libc::FD_CLOEXEC, 0);
+        assert_ne!(fl_flags & libc::O_NONBLOCK, 0);
+    }
+}

@@ -21,6 +21,10 @@ pub enum ErrorCode {
     Timeout,
     AppExited,
     AppNotRunning,
+    AdapterNotConnected,
+    MethodNotSupported,
+    NodeNotFound,
+    AdapterError,
 }
 
 impl ErrorCode {
@@ -31,7 +35,7 @@ impl ErrorCode {
             reason = "exhaustive list used by the §7.2 exit-code table test"
         )
     )]
-    pub const ALL: [ErrorCode; 16] = [
+    pub const ALL: [ErrorCode; 20] = [
         ErrorCode::DependencyMissing,
         ErrorCode::DisplayStartFailed,
         ErrorCode::DisplayLost,
@@ -48,6 +52,10 @@ impl ErrorCode {
         ErrorCode::Timeout,
         ErrorCode::AppExited,
         ErrorCode::AppNotRunning,
+        ErrorCode::AdapterNotConnected,
+        ErrorCode::MethodNotSupported,
+        ErrorCode::NodeNotFound,
+        ErrorCode::AdapterError,
     ];
 
     /// Process exit code (1 runtime, 2 usage, 3 session state, 4 timeout, 5 app not running).
@@ -55,9 +63,9 @@ impl ErrorCode {
         use ErrorCode::*;
         match self {
             DependencyMissing | DisplayStartFailed | DisplayLost | AppStartFailed
-            | WindowNotFound | VersionMismatch | Internal => 1,
-            Usage | OutOfBounds | UnknownKey | UnsupportedCharacter => 2,
-            SessionNotFound | SessionExists => 3,
+            | WindowNotFound | VersionMismatch | Internal | NodeNotFound | AdapterError => 1,
+            Usage | OutOfBounds | UnknownKey | UnsupportedCharacter | MethodNotSupported => 2,
+            SessionNotFound | SessionExists | AdapterNotConnected => 3,
             Timeout => 4,
             AppExited | AppNotRunning => 5,
         }
@@ -81,6 +89,10 @@ impl ErrorCode {
             ErrorCode::Timeout => "timeout",
             ErrorCode::AppExited => "app_exited",
             ErrorCode::AppNotRunning => "app_not_running",
+            ErrorCode::AdapterNotConnected => "adapter_not_connected",
+            ErrorCode::MethodNotSupported => "method_not_supported",
+            ErrorCode::NodeNotFound => "node_not_found",
+            ErrorCode::AdapterError => "adapter_error",
         }
     }
 }
@@ -179,6 +191,10 @@ mod tests {
             (Timeout, 4),
             (AppExited, 5),
             (AppNotRunning, 5),
+            (AdapterNotConnected, 3),
+            (MethodNotSupported, 2),
+            (NodeNotFound, 1),
+            (AdapterError, 1),
         ];
         assert_eq!(table.len(), ErrorCode::ALL.len());
         for (c, e) in table {

@@ -11,6 +11,7 @@ scryport runs a Linux X11 application, unchanged, on its own private Xvfb displa
 - The exit code is 0 on success and non-zero on failure. Branch on `error.code`, not on the exit code alone.
 - There is no window manager. Windows appear at the position and size the application chose (usually top-left).
 - All times are in milliseconds, except `launch --idle-timeout` (seconds).
+- Applications that embed a Debug Adapter can also tell you their own state and where their objects are on screen (`inspect`, section 3.1). This is optional: everything else works without it.
 
 ## 2. Setup
 
@@ -54,9 +55,44 @@ Typical output of the first three commands:
 Notes:
 
 - `launch` waits until the application's first window is visible, so you can take a screenshot right after it returns. `window` is the main window (`null` with `--no-wait`).
-- Read the screenshot PNG with your image viewing tool to see the screen. The screenshot is the whole virtual screen (800x600 here), not just the window.
-- After each input, wait for the application to react: `wait stable` returns when the screen has stopped changing; if the application animates continuously use a fixed `sleep` instead (section 7).
+- Read the screenshot PNG with your image viewing tool to see the screen. The screenshot is the whole virtual screen (800x600 here), not just the window. When the application has a Debug Adapter (section 3.1), you can usually skip this and read its state as JSON instead.
+- After each input, wait for the application to react: `wait stable` returns when the screen has stopped changing; if the application animates continuously, use `wait frames` when it has a Debug Adapter and a fixed `sleep` otherwise (section 7).
 - Always finish with `scryport stop`. It kills the application, Xvfb and the supervisor, and removes the session directory.
+
+### 3.1 Debug Adapter: ask the application instead of looking at pixels
+
+A **Debug Adapter** is a small component an application embeds to answer questions about itself. When it is present you can read the application's state and the list of objects it draws (with their positions on screen) as JSON, find an object by its label, click its centre and check the result, all without analysing a screenshot. The adapter is optional. Applications without one only support the commands of sections 3 to 7 that do not mention the adapter.
+
+How to tell whether the application has an adapter:
+
+- `scryport status` has an `adapter` object. `adapter.state` is `connected` when the adapter is there and answering, `waiting` when none has connected (yet), and `closed` when it was connected and is gone (`adapter.reason` says why). An application without an adapter stays `waiting` forever.
+- `scryport wait adapter` blocks until the state is `connected`. It returns `timeout` when no adapter shows up, which means the application does not embed one (or has not reached its first frame). In that case use the screenshot workflow of section 3, and confirm the result of an action from a screenshot; how a change shows on screen (a colour, a highlight) is specific to the application. Checking `status` right after `launch` is cheaper than waiting for the timeout: an `adapter.state` of `waiting` there does not prove there is no adapter, but `connected` proves there is one.
+
+The data comes from the application. scryport relays it and adds only `screen_bounds`; it does not check that the application tells the truth. Treat it as the application's own report, and fall back to a screenshot when something looks wrong.
+
+Worked example with the raylib fixture of this repository: a 3D scene with five labelled cubes (`alpha`, `beta`, `gamma`, `delta`, `epsilon`). Clicking a cube selects it. The task is to select the cube labelled `gamma` and to confirm it. Build the fixture once with `nix build .#raylib-odin`; the program is `result/bin/scryport-raylib-odin`. Add `--animate` after the program name to make the camera turn continuously, which defeats `wait stable`.
+
+```bash
+scryport launch -- result/bin/scryport-raylib-odin --animate
+scryport wait adapter
+scryport inspect tree --label gamma
+# {"ok":true,"frame":181,"nodes":[{"id":"cube-2","type":"graph_node","parent":null,"label":"gamma","visible":true,"bounds":{"x":401,"y":318,"width":93,"height":93},"props":{"position":[0.6,-0.75,-3.0],"selected":false},"screen_bounds":{"x":641,"y":418,"width":93,"height":93}}],"truncated":false}
+scryport click 687 464        # centre of screen_bounds: x + width/2, y + height/2 (integer division)
+scryport wait frames
+scryport inspect node cube-2
+# {"ok":true,"frame":186,"node":{"id":"cube-2",...,"props":{"position":[0.6,-0.75,-3.0],"selected":true},"screen_bounds":{...}}}
+scryport stop
+```
+
+The steps:
+
+1. `launch`, then `wait adapter` (needed because the adapter connects when the application reaches its first frame, which can be after the window appears).
+2. `inspect tree --label TEXT` finds the node by label. Use the returned `screen_bounds`, never `bounds`, for the click (see section 5). If `nodes` is empty, no node matched: loosen `--label` or list everything with `inspect tree`.
+3. `click` the centre of `screen_bounds`. The position was correct at the reported `frame`. If the scene moves (as with `--animate`, slowly), click right away and re-read the tree if the click misses.
+4. `wait frames` returns when the application has presented a few more frames, so its state and screen reflect the click. You need no `sleep` and `wait stable` would never return here.
+5. `inspect node ID` (or `inspect state`) shows the result, here `props.selected` is now `true`. For the full application state use `scryport inspect state`; for a single value use `--pointer`, for example `scryport inspect state --pointer /selected` (the fixture reports `"cube-2"`).
+
+The numbers above are examples; yours differ. `bounds` is relative to the application window and `screen_bounds` is the same rectangle on the screen. Without a window manager the window is usually at (0, 0), so the two are often equal.
 
 ## 4. Command reference
 
@@ -84,6 +120,14 @@ Session and application state. `state` is `starting`, `running` or `exited`; `ap
 ```json
 {"ok":true,"session":"default","state":"running","display":":2","width":800,"height":600,"supervisor_pid":377004,"xvfb_pid":377005,"app":{"pid":377012,"command":["./app"],"exit_code":null,"signal":null},"window":{"id":"0x400000","x":0,"y":0,"width":640,"height":480},"session_dir":"/tmp/sp9x/scryport/default","logs":{"stdout":"/tmp/sp9x/scryport/default/app.stdout.log","stderr":"/tmp/sp9x/scryport/default/app.stderr.log","stdout_truncated":false,"stderr_truncated":false},"idle_timeout_s":1800,"started_at_ms":1796503867135}
 ```
+
+The `status` object also has an `adapter` field that describes the Debug Adapter (section 3.1):
+
+```json
+"adapter":{"state":"connected","reason":null,"protocol":1,"name":"scryport-odin","version":"0.1.0","app":{"name":"scryport-raylib-odin","version":"0.1.0"},"methods":["Application.getInfo","Runtime.getState","Scene.getTree","Scene.getNode","Renderer.getMetrics","Renderer.waitFrames"],"connected_at_ms":1796503867135}
+```
+
+`state` is `waiting` (no adapter connected yet, or none embedded: every other field is `null`), `connected`, or `closed`. `reason` is `null` unless `closed`, then `disconnected`, `protocol_error` or `version_mismatch`. A `closed` adapter keeps the `protocol`, `name`, `version`, `app` and `methods` it reported at the handshake. `methods` lists what the adapter implements: an `inspect` command whose method is missing returns `method_not_supported`.
 
 ### sessions
 
@@ -168,15 +212,60 @@ Sample responses:
 scryport wait window [--title REGEX]
 scryport wait stable [--quiet-ms 300] [--window ID]
 scryport wait exit
+scryport wait adapter
+scryport wait frames [--count 3]
 ```
 
 ```json
 {"ok":true,"session":"default","window":{"id":"0x400000","x":0,"y":0,"width":640,"height":480}}
 {"ok":true,"session":"default","elapsed_ms":334}
 {"ok":true,"session":"default","exit_code":3,"signal":null}
+{"ok":true,"session":"default","adapter":{"state":"connected","reason":null,"protocol":1,"name":"scryport-odin","version":"0.1.0","app":{"name":"scryport-raylib-odin","version":"0.1.0"},"methods":["..."],"connected_at_ms":1796503867135}}
+{"ok":true,"frame":186}
 ```
 
+- `wait adapter` waits until the Debug Adapter is `connected` and returns its `adapter` object (the same as in `status`). It fails immediately when the adapter is `closed`, with `adapter_not_connected` (or `version_mismatch` when the adapter speaks a protocol version this scryport does not support), and returns `timeout` when the state is still `waiting` at the deadline (the application has no adapter, or has not started it yet).
+- `wait frames` waits until the application has presented `--count` more frames (default 3, range 1 to 600) and returns the `frame` number it reached. The frame in which the adapter receives the request is not counted, so the wait is always at least `--count` frames long. It needs a connected adapter. Use it after input: afterwards the application's state, and the next screenshot, reflect that input (section 7).
+
 See section 7. `wait exit` is the only wait that also works after the application has exited.
+
+### inspect
+
+```
+scryport inspect state [--pointer PTR] [--output PATH]
+scryport inspect tree [--root ID] [--depth N] [--limit 200] [--type TYPE] [--label TEXT] [--output PATH]
+scryport inspect node ID
+scryport inspect metrics
+```
+
+These commands ask the application's Debug Adapter (section 3.1) and need it to be `connected`. They print the adapter's answer after `"ok":true`, with no `session` key. Every result has `frame`, the adapter's frame counter when it answered. The default `--timeout` is 5000.
+
+`inspect state` returns `{"ok":true,"frame":N,"state":{...}}`. The content of `state` is defined by the application. `--pointer PTR` is an RFC 6901 JSON Pointer (empty, or starting with `/`, with `~1` for `/` and `~0` for `~`), and then only that part is returned as `state`, for example `--pointer /camera/yaw`. A pointer that does not exist in the state is a `usage` error (`details.pointer`, `details.frame`); print the whole state to see its shape.
+
+`inspect tree` lists scene nodes in pre-order (a node comes before its children):
+
+| Flag | Meaning |
+| --- | --- |
+| `--root ID` | Start at this node. The node itself is returned too. Default: the whole scene |
+| `--depth N` | Levels below the start to return, at least 1. With `--root`, 1 is the root plus its direct children. Without `--root`, 1 is the top-level nodes. Default: unlimited. A node whose children were cut off by `--depth` has `child_count` |
+| `--limit N` | At most N nodes, at least 1. Default 200. `truncated` is `true` when more nodes matched. Raise it, or narrow with the filters, rather than reading everything |
+| `--type TYPE` | Only nodes whose `type` equals TYPE exactly |
+| `--label TEXT` | Only nodes whose `label` contains TEXT (case-sensitive substring) |
+| `--output PATH` | Write the whole result to the file and print only a summary (below) |
+
+```json
+{"ok":true,"frame":181,"nodes":[{"id":"cube-2","type":"graph_node","parent":null,"label":"gamma","visible":true,"bounds":{"x":401,"y":318,"width":93,"height":93},"props":{"position":[0.6,-0.75,-3.0],"selected":false},"screen_bounds":{"x":641,"y":418,"width":93,"height":93}}],"truncated":false}
+```
+
+Node fields: `id` (a string unique in the scene, stable while the object exists), `type`, `parent` (the id of the real parent, or `null`; a filter never adds the parent to the result), and optionally `label`, `visible` (drawn in this frame), `bounds`, `screen_bounds`, `child_count` and `props` (application-defined). A node without `bounds` has no position on screen (it is off screen or has no position): you cannot click it. The filters do not prune: a node that does not match is left out but its descendants are still examined.
+
+`inspect node ID` returns `{"ok":true,"frame":N,"node":{...}}` with the same node fields. An unknown id is `node_not_found`.
+
+`inspect metrics` returns `{"ok":true,"frame":N,"fps":59.8,"frame_time_ms":{"last":16.7,"avg":16.7,"max":21.3},"extra":{}}`, computed by the adapter from the intervals between its last 60 frames (about one second at 60 FPS). `extra` holds metrics the application defines.
+
+`screen_bounds` is the node's `bounds` moved by the position of the main window, so it is in screen coordinates and can be passed to `click` as is. It is `null` when there is no main window. It is the only thing scryport adds to the adapter's answer (section 5).
+
+`--output PATH` (on `state` and `tree`) writes the complete result, exactly as it would have been printed, as one JSON line to the file, and prints only `{"ok":true,"path":"/abs/path","frame":N}`; `tree` adds `node_count` and `truncated`. The directory of PATH must exist, and the file is overwritten. Use it for big results so they do not fill your context, then read parts of the file with your usual tools. `--pointer` is applied before `--output`.
 
 ### version
 
@@ -187,6 +276,7 @@ See section 7. `wait exit` is the only wait that also works after the applicatio
 - Coordinates are pixels with the origin at the top-left of the screen. A full-screen screenshot (no `--window`) maps 1:1 to these coordinates: pixel (x, y) in the PNG is where `click x y` lands. Screenshots are never scaled.
 - With `--window ID`, `move`, `click`, `drag` and `scroll --at` interpret coordinates relative to that window's top-left corner. `screenshot --window ID` crops to the window and reports its screen position in `origin`; to click something you see at pixel (px, py) of that crop, either use `click px py --window ID` or `click origin.x+px origin.y+py`.
 - Windows are not necessarily at (0, 0) and not necessarily the size of the screen: the 800x600 screen above holds a 640x480 window. Read geometry from `windows` or the `launch` response.
+- `inspect` results carry two rectangles per node. `bounds` is what the application reports, relative to the top-left corner of its window. `screen_bounds` is the same rectangle in screen coordinates (the window position added), so it matches full-screen screenshot pixels and is what `click X Y` takes: click `x + width/2`, `y + height/2`. Do not add the window offset yourself, and do not use `--window` with `screen_bounds`. A `bounds` value is only meaningful to `click --window ID`.
 - A target outside the screen returns `out_of_bounds` with `details` `{x, y, screen:{width,height}}`.
 
 ## 6. Keys and text
@@ -203,7 +293,15 @@ See section 7. `wait exit` is the only wait that also works after the applicatio
 ## 7. Waiting
 
 - `wait window [--title REGEX]` waits until a visible top-level window (whose title matches the regular expression, if given) exists. Use it with `launch --no-wait`, or for windows opened later (dialogs). Returns `timeout` if none appears.
-- `wait stable [--quiet-ms 300] [--window ID]` waits until the screen (or one window) has not changed for `--quiet-ms`. Use it after input before taking a screenshot. It never succeeds on an application that animates continuously (a game loop, a spinner): it returns `timeout` after `--timeout`. In that case do not retry; use a fixed delay with the shell's `sleep` (for example `sleep 1`) and take the screenshot.
+- `wait stable [--quiet-ms 300] [--window ID]` waits until the screen (or one window) has not changed for `--quiet-ms`. Use it after input before taking a screenshot when the application is static. It never succeeds on an application that animates continuously (a game loop, a spinner): it returns `timeout` after `--timeout`. In that case do not retry it.
+- `wait adapter` waits until the application's Debug Adapter is connected (section 3.1). Run it once after `launch` before any `inspect`.
+- `wait frames [--count 3]` waits until the application has presented `--count` more frames. It works on applications that animate continuously, because it counts frames, not changes. The adapter counts the frames after the one in which it received the request, so the application's state and the next screenshot reflect a click that has already returned once `wait frames` returns (the default of 3 was enough in every measurement, where the input took at most 2 frames to show; raise `--count` for an application that needs more frames to react, or when it sometimes drops frames).
+
+Choose how to wait after an input:
+
+1. The application has a Debug Adapter (`status` shows `adapter.state` `connected`): use `wait frames`, for static and animating applications alike.
+2. No adapter and the application is static: use `wait stable`.
+3. No adapter and the application animates continuously (so `wait stable` returns `timeout`): use the shell's `sleep` (for example `sleep 1`) and then take the screenshot. This is the only case for `sleep`.
 - `wait exit` waits for the application to exit and returns `exit_code` (`null` when killed by a signal, then `signal` is the signal number).
 
 ## 8. Errors
@@ -218,15 +316,19 @@ On failure stdout is `{"ok":false,"error":{"code","message","hint"?,"details"?}}
 | `unsupported_character` | 2 | `type` got a non-ASCII or control character. Use `key` for Return/Tab. |
 | `session_not_found` | 3 | No session with this name. Run `launch`, or check `--session` / `SCRYPORT_SESSION`. |
 | `session_exists` | 3 | `launch` on an existing session. Use `stop`, `--replace`, or another `--session`. |
-| `timeout` | 4 | Deadline passed. For `launch` use a larger `--timeout` or `--no-wait` plus `wait window`; for `wait stable` use `sleep`; for `type` see section 4. |
-| `app_exited` | 5 | The application exited while you were waiting (during `launch` or a wait). `details` has `exit_code`, `signal`, `stderr_tail`. For `launch` the session is gone; fix the app and relaunch. |
-| `app_not_running` | 5 | The application has already exited; input, screenshot and wait commands cannot work. `details` has `exit_code`, `signal`, `stderr_tail`. Use `logs`/`status`, then `stop` and relaunch. |
+| `timeout` | 4 | Deadline passed. For `launch` use a larger `--timeout` or `--no-wait` plus `wait window`; for `wait stable` use `wait frames` or `sleep` (section 7); for `inspect` and `wait frames` the application did not answer: it may be hung or not call the adapter's `poll`, so check `logs`; for `type` see section 4. |
+| `app_exited` | 5 | The application exited while you were waiting (during `launch`, a wait, or an `inspect` request). `details` has `exit_code`, `signal`, `stderr_tail`. For `launch` the session is gone; fix the app and relaunch. |
+| `app_not_running` | 5 | The application has already exited; input, screenshot, inspect and wait commands cannot work. `details` has `exit_code`, `signal`, `stderr_tail`. Use `logs`/`status`, then `stop` and relaunch. |
+| `adapter_not_connected` | 3 | `inspect` or `wait frames` without a connected Debug Adapter, or `wait adapter` on an adapter that closed. `details` has `state` and `reason`. Check `status`. If `waiting`, run `wait adapter` (the application may not embed an adapter; use screenshots instead). If `closed`, the adapter disconnected and does not reconnect: relaunch. |
+| `method_not_supported` | 2 | The adapter does not implement that method (for example the application offers no scene). `details.method`; `status` lists `adapter.methods`. Use another command. |
+| `node_not_found` | 1 | `inspect node` or `inspect tree --root` got an id that does not exist (now). Ids can disappear between frames; list the tree again. |
+| `adapter_error` | 1 | The adapter returned an error (`details` has its JSON-RPC `code` and `message`) or broke the protocol (`details.reason` is `protocol_error`, and the adapter is then `closed`). Retry once; see `adapter.log` in the session directory (section 9). It is a bug in the application's adapter, not in your command. |
 | `dependency_missing` | 1 | Xvfb (or a helper) not found. Install it or use `nix develop`. |
 | `display_start_failed` | 1 | Xvfb did not start. `details.xvfb_log_tail` has its log. |
 | `display_lost` | 1 | Xvfb died and the session was torn down. Relaunch. |
 | `app_start_failed` | 1 | The command could not be started (not found, not executable). |
 | `window_not_found` | 1 | Unknown or invisible `--window` id, or no main window. List ids with `windows`. |
-| `version_mismatch` | 1 | CLI and supervisor binaries differ. `stop` the session with the matching binary and relaunch. |
+| `version_mismatch` | 1 | CLI and supervisor binaries differ, or the Debug Adapter speaks a protocol version this scryport does not support (`details` has both versions). `stop` and relaunch with a matching binary or a rebuilt application. |
 | `internal` | 1 | Unexpected failure. Retry once; include `message` in a bug report. |
 
 Examples:
@@ -239,7 +341,7 @@ Examples:
 ## 9. Sessions
 
 - A session is named. The default is `default`; choose another with `--session NAME` or the `SCRYPORT_SESSION` environment variable (the flag wins). Sessions with different names run in parallel, each with its own display, and do not interfere. Pass the same `--session` to every command (or export `SCRYPORT_SESSION`).
-- Files live in `$XDG_RUNTIME_DIR/scryport/<name>/` (or `/tmp/scryport-<uid>/<name>/`): `app.stdout.log`, `app.stderr.log`, `shots/`, and so on. `launch` returns the directory as `session_dir`.
+- Files live in `$XDG_RUNTIME_DIR/scryport/<name>/` (or `/tmp/scryport-<uid>/<name>/`): `app.stdout.log`, `app.stderr.log`, `adapter.log` (every message exchanged with the Debug Adapter, for debugging an adapter), `shots/`, and so on. `launch` returns the directory as `session_dir`.
 - When the application exits the session stays in the `exited` state so you can read `status` (exit code, signal) and `logs`. Input, `screenshot`, `resize`, `wait window` and `wait stable` then fail with `app_not_running`; `status`, `logs`, `windows`, `wait exit` and `stop` still work. Call `stop` to clean up.
 - Always run `stop` when you are done: it terminates the application's process group (SIGTERM, then SIGKILL after 3 s), stops Xvfb and deletes the session directory, including screenshots saved without `--output`. `stop --all` stops every session.
 - A session that receives no command for 30 minutes stops itself (`launch --idle-timeout SECONDS`; 0 disables).
@@ -253,5 +355,9 @@ Examples:
 - `type` is ASCII only; no Unicode or IME input.
 - One application per session. Run several sessions for several applications.
 - Child processes that leave the application's process group (daemonizing grandchildren) are not terminated by `stop`.
-- Continuously animating applications cannot be waited on with `wait stable`.
+- Continuously animating applications cannot be waited on with `wait stable`; use `wait frames` (with an adapter) or `sleep`.
+- The Debug Adapter is read-only: `inspect` cannot change the application, and there is no click-by-node-id. Click `screen_bounds` instead.
+- At most one adapter per session. It connects once at startup and never reconnects.
+- Adapter data is defined by the application. State fields and node props are whatever the application chose to report, scryport does not verify them, and `bounds` is only as correct as the application computes it. An adapter can be wrong or stale by a frame.
+- `inspect` shows the application's internal state to anyone who can run it; applications must not put secrets in it.
 - No video recording, clipboard access or multi-monitor support.

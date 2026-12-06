@@ -65,6 +65,7 @@ pub struct SessionPaths {
     pub supervisor_log: PathBuf,
     pub shots: PathBuf,
     pub debug_sock: PathBuf,
+    pub adapter_log: PathBuf,
 }
 
 impl SessionPaths {
@@ -80,6 +81,7 @@ impl SessionPaths {
             supervisor_log: dir.join("supervisor.log"),
             shots: dir.join("shots"),
             debug_sock: dir.join("debug.sock"),
+            adapter_log: dir.join("adapter.log"),
             dir,
         }
     }
@@ -141,6 +143,7 @@ mod tests {
         assert_eq!(p.supervisor_log, Path::new("/r/n/supervisor.log"));
         assert_eq!(p.shots, Path::new("/r/n/shots"));
         assert_eq!(p.debug_sock, Path::new("/r/n/debug.sock"));
+        assert_eq!(p.adapter_log, Path::new("/r/n/adapter.log"));
     }
 
     fn paths_with_sock_len(len: usize) -> SessionPaths {

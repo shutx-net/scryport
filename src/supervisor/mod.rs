@@ -3,6 +3,7 @@
 //! It owns Xvfb, an authenticated X11 connection and the application, serves the control
 //! socket and tears everything down on stop, idle timeout or signals. All children are spawned
 //! from the main thread (see `process`).
+pub mod adapter;
 pub mod handlers;
 pub mod logs;
 pub mod process;
@@ -10,7 +11,7 @@ pub mod server;
 pub mod state;
 
 use crate::cli::error::{CliError, ErrorCode};
-use crate::session::dir::SessionPaths;
+use crate::session::dir::{MAX_SOCKET_PATH, SessionPaths};
 use crate::session::meta::{self, SessionMeta, SessionState};
 use crate::session::protocol::PROTOCOL_VERSION;
 use crate::session::stale::proc_start_ticks;
@@ -30,7 +31,11 @@ use std::time::{Duration, Instant};
 
 pub const XVFB_HINT: &str = "install Xvfb (Nix: run inside 'nix develop' of the scryport repo, or add pkgs.xorg-server; Debian/Ubuntu: apt install xvfb)";
 
-const MAIN_TICK: Duration = Duration::from_millis(50);
+/// How long the main loop sleeps between two looks at the application.
+pub(crate) const MAIN_TICK: Duration = Duration::from_millis(50);
+/// How long the main loop waits for the output capture threads after the application exited,
+/// before it sets `Phase::Exited` (the stderr tail of `app_exited` depends on that order).
+pub(crate) const CAPTURE_JOIN_BOUND: Duration = Duration::from_millis(300);
 const WAIT_TICK: Duration = Duration::from_millis(20);
 /// How long to wait for the stop reply to be written before the supervisor exits.
 const ACK_WAIT: Duration = Duration::from_secs(1);
@@ -142,6 +147,22 @@ impl Sup {
             m.xvfb_pid = Some(xvfb_pid);
             m.xvfb_start_ticks = proc_start_ticks(xvfb_pid);
         });
+
+        // The adapter socket exists before the application starts, so an adapter can connect
+        // right away (phase2 §4). A failure to bind fails the launch.
+        let debug_listener = adapter::bind(&self.paths).map_err(|e| {
+            let err = CliError::internal(format!("cannot bind debug socket: {e}"));
+            // `debug.sock` is 2 bytes longer than `ctl.sock`, so a name that passed the
+            // control socket's path check can still be too long here.
+            if self.paths.debug_sock.as_os_str().len() > MAX_SOCKET_PATH {
+                err.hint("set XDG_RUNTIME_DIR to a shorter directory or use a shorter session name")
+            } else {
+                err
+            }
+        })?;
+        let handle = adapter::start(debug_listener, self.shared.clone())
+            .map_err(|e| CliError::internal(format!("cannot start the adapter thread: {e}")))?;
+        let _ = self.shared.adapter.set(handle);
 
         let mut app = process::spawn_app(cfg, display, &self.paths)?;
         let app_pid = app.pid();
@@ -283,7 +304,7 @@ impl Sup {
                     return;
                 }
                 Event::AppExited(code, sig) => {
-                    self.join_captures(Duration::from_millis(300));
+                    self.join_captures(CAPTURE_JOIN_BOUND);
                     diag(format!(
                         "application exited (code {code:?}, signal {sig:?})"
                     ));
@@ -291,6 +312,9 @@ impl Sup {
                         exit_code: code,
                         signal: sig,
                     });
+                    if let Some(a) = self.shared.adapter.get() {
+                        a.close_connection();
+                    }
                 }
                 Event::None => {}
             }

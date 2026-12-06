@@ -1,5 +1,8 @@
 //! Deterministic X11 test fixture (spec §12.1): prints every input event as one JSON line on
 //! stdout and renders a palette background plus a marker at the last click.
+mod adapter;
+
+use adapter::{AppView, Bounds, Node};
 use serde_json::{Map, Value, json};
 use std::io::Write;
 use std::process::exit;
@@ -14,6 +17,8 @@ const PALETTE: [u32; 4] = [0x1E1E1E, 0x2E7D32, 0x1565C0, 0xC62828];
 const ANIM: [u32; 2] = [0x101010, 0xF0F0F0];
 const MARKER: u32 = 0xFFEB3B;
 const ANIM_PERIOD: Duration = Duration::from_millis(50);
+/// Frame period of the adapter loop (`--adapter`); without it the loop sleeps 2 ms.
+const FRAME_PERIOD: Duration = Duration::from_millis(16);
 
 struct Opts {
     title: String,
@@ -30,6 +35,11 @@ struct Opts {
     second_window: bool,
     popup: bool,
     ignore_sigterm: bool,
+    adapter: bool,
+    adapter_cfg: adapter::Config,
+    adapter_nodes: u32,
+    /// An `--adapter-*` flag was given (they all require `--adapter`).
+    adapter_flag: bool,
 }
 
 /// Report `msg` on stderr and exit with `code`; the only exit path of the fixture.
@@ -63,6 +73,10 @@ fn parse_args() -> Opts {
         second_window: false,
         popup: false,
         ignore_sigterm: false,
+        adapter: false,
+        adapter_cfg: adapter::Config::default(),
+        adapter_nodes: 0,
+        adapter_flag: false,
     };
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
@@ -94,8 +108,32 @@ fn parse_args() -> Opts {
             "--second-window" => o.second_window = true,
             "--popup" => o.popup = true,
             "--ignore-sigterm" => o.ignore_sigterm = true,
+            "--adapter" => o.adapter = true,
+            "--adapter-protocol" => {
+                o.adapter_flag = true;
+                o.adapter_cfg.protocol = num("--adapter-protocol", value("--adapter-protocol"));
+            }
+            "--adapter-hide" => {
+                o.adapter_flag = true;
+                let m = adapter::parse_hidden(&value("--adapter-hide"))
+                    .unwrap_or_else(|e| usage_exit(e));
+                o.adapter_cfg.hidden.push(m);
+            }
+            "--adapter-fault" => {
+                o.adapter_flag = true;
+                let f = adapter::parse_fault(&value("--adapter-fault"))
+                    .unwrap_or_else(|e| usage_exit(e));
+                o.adapter_cfg.faults.push(f);
+            }
+            "--adapter-nodes" => {
+                o.adapter_flag = true;
+                o.adapter_nodes = num("--adapter-nodes", value("--adapter-nodes"));
+            }
             other => usage_exit(format!("unknown flag '{other}'")),
         }
+    }
+    if o.adapter_flag && !o.adapter {
+        usage_exit("--adapter-* flags require --adapter".into());
     }
     o
 }
@@ -129,9 +167,45 @@ struct App {
     color_index: usize,
     anim_on: bool,
     animate: bool,
+    /// `--adapter`: also report node clicks on stdout.
+    adapter_mode: bool,
+    adapter_nodes: u32,
+    title: String,
+    /// Input events (key, button, motion) handled so far.
+    event_count: u64,
+    last_clicked_node: Option<String>,
     keysyms: Vec<u32>,
     per_keycode: usize,
     min_keycode: u8,
+}
+
+/// Bounds of the marker that follows the last click: 9x9, centred on the click.
+fn marker_bounds((x, y): (i16, i16)) -> Bounds {
+    Bounds {
+        x: i32::from(x) - 4,
+        y: i32::from(y) - 4,
+        width: 9,
+        height: 9,
+    }
+}
+
+/// Bounds of `item-<i>` of `n`: a grid of non-overlapping cells over the `w` x `h` window,
+/// with a 4 px margin inside each cell (none when the cell is tiny).
+fn item_bounds(i: u32, n: u32, w: i32, h: i32) -> Bounds {
+    let cols = (f64::from(n).sqrt().ceil() as u32).max(1);
+    let rows = n.div_ceil(cols).max(1);
+    let (cw, ch) = (w / cols as i32, h / rows as i32);
+    let pad = if cw > 16 && ch > 16 { 4 } else { 0 };
+    Bounds {
+        x: (i % cols) as i32 * cw + pad,
+        y: (i / cols) as i32 * ch + pad,
+        width: (cw - 2 * pad).max(1),
+        height: (ch - 2 * pad).max(1),
+    }
+}
+
+fn contains(b: &Bounds, x: i16, y: i16) -> bool {
+    (b.x..b.x + b.width).contains(&i32::from(x)) && (b.y..b.y + b.height).contains(&i32::from(y))
 }
 
 fn event_mask() -> EventMask {
@@ -156,6 +230,59 @@ impl App {
 
     fn fail(msg: impl std::fmt::Display) -> ! {
         exit_with(1, msg)
+    }
+
+    /// The scene exposed through the adapter: the main window, the click marker (after the
+    /// first click) and `--adapter-nodes` items, in that order.
+    fn scene(&self) -> Vec<Node> {
+        let w = &self.wins[0];
+        let (width, height) = (i32::from(w.width), i32::from(w.height));
+        let mut nodes = vec![Node {
+            id: "window".into(),
+            kind: "window".into(),
+            parent: None,
+            label: Some(self.title.clone()),
+            visible: true,
+            bounds: Some(Bounds {
+                x: 0,
+                y: 0,
+                width,
+                height,
+            }),
+            props: None,
+        }];
+        if let Some(c) = w.click {
+            nodes.push(Node {
+                id: "marker".into(),
+                kind: "marker".into(),
+                parent: Some("window".into()),
+                label: Some("marker".into()),
+                visible: true,
+                bounds: Some(marker_bounds(c)),
+                props: None,
+            });
+        }
+        for i in 0..self.adapter_nodes {
+            nodes.push(Node {
+                id: format!("item-{i}"),
+                kind: "item".into(),
+                parent: Some("window".into()),
+                label: Some(format!("item {i}")),
+                visible: true,
+                bounds: Some(item_bounds(i, self.adapter_nodes, width, height)),
+                props: Some(json!({"index": i})),
+            });
+        }
+        nodes
+    }
+
+    /// The node under a press at window coordinates: the marker (drawn on top) before the items.
+    fn hit_node(&self, x: i16, y: i16) -> Option<String> {
+        self.scene()
+            .into_iter()
+            .skip(1)
+            .find(|n| n.bounds.is_some_and(|b| contains(&b, x, y)))
+            .map(|n| n.id)
     }
 
     #[expect(
@@ -326,7 +453,14 @@ impl App {
                 let press = matches!(ev, Event::ButtonPress(_));
                 if let Some(i) = self.index_of(e.event) {
                     let win = self.wins[i].index;
+                    self.event_count += 1;
+                    let mut hit = None;
                     if press && (1..=3).contains(&e.detail) {
+                        if i == 0 {
+                            // before the marker moves
+                            hit = self.hit_node(e.event_x, e.event_y);
+                            self.last_clicked_node.clone_from(&hit);
+                        }
                         self.wins[i].click = Some((e.event_x, e.event_y));
                         self.draw(&self.wins[i])?;
                         self.conn.flush()?;
@@ -337,10 +471,16 @@ impl App {
                         "root_x": e.root_x, "root_y": e.root_y,
                         "state": u16::from(e.state), "time": e.time,
                     }));
+                    if self.adapter_mode
+                        && let Some(id) = hit
+                    {
+                        emit(json!({"event": "node_click", "id": id}));
+                    }
                 }
             }
             Event::MotionNotify(e) => {
                 if let Some(i) = self.index_of(e.event) {
+                    self.event_count += 1;
                     emit(json!({"event": "motion", "win": self.wins[i].index,
                         "x": e.event_x, "y": e.event_y,
                         "root_x": e.root_x, "root_y": e.root_y,
@@ -350,6 +490,7 @@ impl App {
             Event::KeyPress(e) | Event::KeyRelease(e) => {
                 let press = matches!(ev, Event::KeyPress(_));
                 if let Some(i) = self.index_of(e.event) {
+                    self.event_count += 1;
                     let state = u16::from(e.state);
                     let sym = self.keysym(e.detail, state);
                     let ch = (0x20..=0x7E)
@@ -385,6 +526,21 @@ impl App {
     }
 }
 
+impl AppView for App {
+    fn state(&self) -> Value {
+        json!({
+            "background": format!("#{:06x}", self.background()),
+            "last_click": self.wins[0].click.map(|(x, y)| json!({"x": x, "y": y})),
+            "event_count": self.event_count,
+            "last_clicked_node": self.last_clicked_node,
+        })
+    }
+
+    fn nodes(&self) -> Vec<Node> {
+        self.scene()
+    }
+}
+
 fn run(o: Opts) -> Result<(), Box<dyn std::error::Error>> {
     #[expect(
         clippy::disallowed_methods,
@@ -400,6 +556,11 @@ fn run(o: Opts) -> Result<(), Box<dyn std::error::Error>> {
         color_index: 0,
         anim_on: false,
         animate: o.animate,
+        adapter_mode: o.adapter,
+        adapter_nodes: o.adapter_nodes,
+        title: o.title.clone(),
+        event_count: 0,
+        last_clicked_node: None,
         keysyms: map.keysyms,
         per_keycode: usize::from(map.keysyms_per_keycode),
         min_keycode: min,
@@ -427,7 +588,14 @@ fn run(o: Opts) -> Result<(), Box<dyn std::error::Error>> {
     }
     app.conn.flush()?;
 
+    // Connects once, or not at all (SCRYPORT_DEBUG_SOCKET unset or empty, connect failed).
+    let mut adapter = if o.adapter {
+        adapter::Adapter::connect_from_env(o.adapter_cfg)
+    } else {
+        None
+    };
     let mut next_anim = Instant::now() + ANIM_PERIOD;
+    let mut next_frame = Instant::now();
     loop {
         while let Some(ev) = app.conn.poll_for_event()? {
             app.handle(ev)?;
@@ -443,7 +611,21 @@ fn run(o: Opts) -> Result<(), Box<dyn std::error::Error>> {
             next_anim = now + ANIM_PERIOD;
             app.redraw_all()?;
         }
-        std::thread::sleep(Duration::from_millis(2));
+        if o.adapter {
+            // 16 ms frame loop: events, animation, then one adapter poll per frame
+            if let Some(a) = adapter.as_mut() {
+                a.poll(&app);
+            }
+            next_frame += FRAME_PERIOD;
+            let now = Instant::now();
+            if next_frame > now {
+                std::thread::sleep(next_frame - now);
+            } else {
+                next_frame = now;
+            }
+        } else {
+            std::thread::sleep(Duration::from_millis(2));
+        }
     }
 }
 
