@@ -18,6 +18,8 @@ use std::time::{Duration, Instant};
 pub const TERM_GRACE: Duration = Duration::from_millis(3000);
 const XVFB_GRACE: Duration = Duration::from_millis(2000);
 const POLL: Duration = Duration::from_millis(20);
+/// Where Xvfb puts its socket files. Fixed in the X server; TMPDIR does not move it.
+const X11_SOCKET_DIR: &str = "/tmp/.X11-unix";
 
 pub fn is_executable(p: &Path) -> bool {
     use std::os::unix::ffi::OsStrExt;
@@ -87,6 +89,60 @@ fn xvfb_failure(paths: &SessionPaths, message: String) -> CliError {
 }
 
 /// Start Xvfb per spec §6.1 and return it with the display number it picked (`-displayfd`).
+/// Make sure Xvfb's socket directory exists before any Xvfb needs it.
+///
+/// When several `-displayfd` servers start at once and the directory is missing (a fresh
+/// container), all but one fail their own mkdir. Such a server marks that display as only partly
+/// bound, and from then on xtrans ignores "address in use" for the rest of its display search: it
+/// unlinks the socket file of each live display it passes, binds its own and closes it again.
+/// Clients that connect by path (most X libraries) can then no longer reach those displays.
+/// Creating the directory first, atomically and already 01777, removes that first failure.
+fn ensure_x11_socket_dir(dir: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+
+    if std::fs::symlink_metadata(dir).is_ok() {
+        return Ok(());
+    }
+    let (Some(parent), Some(name)) = (dir.parent(), dir.file_name()) else {
+        return Err(std::io::Error::other("socket directory has no parent"));
+    };
+    // Prepare it under a private name so no Xvfb sees it before it has its final mode.
+    let tmp = parent.join(format!(
+        "{}.scryport-{}-{}",
+        name.to_string_lossy(),
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::create_dir(&tmp)?;
+    let res = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o1777))
+        .and_then(|()| rename_noreplace(&tmp, dir));
+    if res.is_err() {
+        let _ = std::fs::remove_dir(&tmp);
+    }
+    match res {
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        other => other,
+    }
+}
+
+fn rename_noreplace(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let from = std::ffi::CString::new(from.as_os_str().as_bytes())?;
+    let to = std::ffi::CString::new(to.as_os_str().as_bytes())?;
+    // SAFETY: both arguments are valid NUL-terminated paths.
+    errno_result(unsafe {
+        libc::renameat2(
+            libc::AT_FDCWD,
+            from.as_ptr(),
+            libc::AT_FDCWD,
+            to.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    })
+}
+
 pub fn spawn_xvfb(
     paths: &SessionPaths,
     width: u32,
@@ -96,6 +152,10 @@ pub fn spawn_xvfb(
     let xvfb = which("Xvfb").ok_or_else(|| {
         CliError::new(ErrorCode::DependencyMissing, "Xvfb not found on PATH").hint(super::XVFB_HINT)
     })?;
+    if let Err(e) = ensure_x11_socket_dir(Path::new(X11_SOCKET_DIR)) {
+        // Not fatal: Xvfb creates the directory itself, as it would without this step.
+        super::diag(format!("cannot create {X11_SOCKET_DIR}: {e}"));
+    }
     let mut fds = [0 as libc::c_int; 2];
     // SAFETY: `fds` has room for the two descriptors pipe2 writes.
     errno_result(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) })
@@ -364,6 +424,65 @@ mod tests {
         assert_eq!(which_in("tool", Some(&path)), Some(p));
         assert_eq!(which_in("nope", Some(&path)), None);
         assert_eq!(which_in("tool", None), None);
+    }
+
+    fn mode_of(p: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(p).unwrap().permissions().mode() & 0o7777
+    }
+
+    fn entries(d: &Path) -> Vec<OsString> {
+        std::fs::read_dir(d)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect()
+    }
+
+    #[test]
+    fn x11_socket_dir_is_created_sticky_and_world_writable() {
+        let d = tempfile::Builder::new()
+            .prefix("sp")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let x = d.path().join(".X11-unix");
+        ensure_x11_socket_dir(&x).unwrap();
+        assert_eq!(mode_of(&x), 0o1777);
+        assert_eq!(entries(d.path()), vec![OsString::from(".X11-unix")]);
+    }
+
+    #[test]
+    fn existing_x11_socket_dir_is_left_alone() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::Builder::new()
+            .prefix("sp")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let x = d.path().join(".X11-unix");
+        std::fs::create_dir(&x).unwrap();
+        std::fs::set_permissions(&x, std::fs::Permissions::from_mode(0o700)).unwrap();
+        ensure_x11_socket_dir(&x).unwrap();
+        assert_eq!(mode_of(&x), 0o700);
+        assert_eq!(entries(d.path()), vec![OsString::from(".X11-unix")]);
+    }
+
+    #[test]
+    fn concurrent_x11_socket_dir_creation_all_succeed() {
+        let d = tempfile::Builder::new()
+            .prefix("sp")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let x = d.path().join(".X11-unix");
+        let barrier = std::sync::Barrier::new(16);
+        std::thread::scope(|s| {
+            for _ in 0..16 {
+                s.spawn(|| {
+                    barrier.wait();
+                    ensure_x11_socket_dir(&x).unwrap();
+                });
+            }
+        });
+        assert_eq!(mode_of(&x), 0o1777);
+        assert_eq!(entries(d.path()), vec![OsString::from(".X11-unix")]);
     }
 
     #[test]
