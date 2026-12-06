@@ -6,7 +6,8 @@ mod p2_support;
 
 use common::Harness;
 use p2_support::{
-    adapter_log, adapter_status, launch_echo_adapter, run, wait_adapter, wait_for_state,
+    adapter_log, adapter_status, launch_echo_adapter, logged_messages, run, wait_adapter,
+    wait_for_state,
 };
 use serde_json::{Value, json};
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
@@ -100,11 +101,15 @@ fn handshake_connects_and_status_shows_adapter() {
     // adapter.log has the traffic of both directions.
     let log = adapter_log(&h).expect("adapter.log");
     assert!(
-        log.contains(" -> {\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"Application.getInfo\""),
+        logged_messages(&log, "->")
+            .iter()
+            .any(|m| m["jsonrpc"] == "2.0" && m["id"] == 1 && m["method"] == "Application.getInfo"),
         "{log}"
     );
     assert!(
-        log.contains(" <- {\"jsonrpc\":\"2.0\",\"id\":1,\"result\""),
+        logged_messages(&log, "<-")
+            .iter()
+            .any(|m| m["jsonrpc"] == "2.0" && m["id"] == 1 && m["result"].is_object()),
         "{log}"
     );
     assert!(log.contains("connection accepted"), "{log}");

@@ -5,7 +5,8 @@ mod p2_support;
 
 use common::{Harness, pixel, wait_until};
 use p2_support::{
-    adapter_log, adapter_status, launch_echo_adapter, run, wait_adapter, wait_for_state,
+    adapter_log, adapter_status, launch_echo_adapter, logged_messages, run, wait_adapter,
+    wait_for_state,
 };
 use serde_json::{Value, json};
 use std::path::Path;
@@ -405,8 +406,9 @@ fn late_response_after_timeout_keeps_connection() {
     let log = adapter_log(&h).unwrap_or_default();
     assert!(dropped, "the late response never arrived: {log}");
     assert!(
-        log.lines()
-            .any(|l| l.contains(" <- ") && l.contains("\"id\":2,\"result\":{\"frame\":")),
+        logged_messages(&log, "<-")
+            .iter()
+            .any(|m| m["id"] == 2 && m["result"]["frame"].is_u64()),
         "{log}"
     );
     // The connection is intact.

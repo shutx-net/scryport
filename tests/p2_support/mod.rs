@@ -114,3 +114,14 @@ pub fn wait_for_state(h: &Harness, state: &str, timeout: Duration) -> Value {
 pub fn adapter_log(h: &Harness) -> Option<String> {
     std::fs::read_to_string(h.session_dir().join("adapter.log")).ok()
 }
+
+/// The messages `adapter.log` records in one direction (`"->"` to the adapter, `"<-"` from it),
+/// parsed as JSON. Key order is not part of the protocol (the echo fixture's order depends on
+/// the serde_json features it was built with), so tests compare values, not text.
+pub fn logged_messages(log: &str, direction: &str) -> Vec<Value> {
+    let marker = format!(" {direction} ");
+    log.lines()
+        .filter_map(|l| l.split_once(&marker))
+        .filter_map(|(_, msg)| serde_json::from_str(msg).ok())
+        .collect()
+}
