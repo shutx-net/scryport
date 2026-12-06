@@ -2,7 +2,7 @@
 
 > Status: Draft / Exploratory
 > 
-> 本書は構想の記録であり、今後の調査および設計議論の起点とする。Phase 1 で確定した仕様と技術選定は [phase1.md](./phase1.md) に定める。Phase 2 以降のプロトコル仕様は暫定。
+> 本書は構想の記録であり、今後の調査および設計議論の起点とする。Phase 1 で確定した仕様と技術選定は [phase1.md](./phase1.md) に、Phase 2 の Debug Protocol の仕様は [phase2.md](./phase2.md) に定める。Phase 3 以降は暫定。
 
 ## 1. 背景
 
@@ -83,16 +83,11 @@ CLI を主要インターフェースとし、AI エージェントからの利�
 
 外部操作レイヤーの CLI（セッション管理、画面取得、入力、待機）は [phase1.md](./phase1.md) で確定した。
 
-内部検査機能のコマンドは Phase 2 で設計する。以下は使用イメージであり、コマンド名と引数は未確定とする。
-
-```bash
-scryport inspect
-scryport metrics
-```
+内部検査機能のコマンド（`inspect state` / `tree` / `node` / `metrics`、`wait adapter`、`wait frames`）は [phase2.md](./phase2.md) で定めた。
 
 ## 7. Debug Protocol の構想
 
-JSON-RPC 2.0 と Unix Domain Socket を初期候補とする。メソッド名・型・イベント形式は今後定義する。
+トランスポート（JSON-RPC 2.0 と Unix Domain Socket）、ハンドシェイク、capability negotiation、および Phase 2 で実装するメソッド（`Application.getInfo`、`Runtime.getState`、`Scene.getTree`、`Scene.getNode`、`Renderer.getMetrics`、`Renderer.waitFrames`）は [phase2.md](./phase2.md) で定めた。下表のうち残りのメソッドとイベント形式は、Phase 3 以降の案である。
 
 | メソッド（案） | 機能 |
 | --- | --- |
@@ -106,7 +101,7 @@ JSON-RPC 2.0 と Unix Domain Socket を初期候補とする。メソッド名�
 | `Runtime.getState` | アプリケーション固有の状態取得 |
 | `Log.subscribe` | ログイベントの購読（通知形式は未定） |
 
-すべての Adapter に全メソッドの実装を要求するのではなく、対応機能を検出する capability negotiation を検討する。外部操作レイヤーで得られる情報と Adapter が提供する情報は区別する。
+すべての Adapter に全メソッドの実装を要求するのではなく、対応しているメソッドを接続時に交換する（capability negotiation）。外部操作レイヤーで得られる情報と Adapter が提供する情報は区別する。
 
 例として、3D グラフ可視化アプリケーションが `Scene.getTree` に対して次のような構造を返すことを想定する。
 
@@ -125,7 +120,7 @@ JSON-RPC 2.0 と Unix Domain Socket を初期候補とする。メソッド名�
 }
 ```
 
-これはメソッドの結果データ例であり、JSON-RPC のレスポンスエンベロープや正式なスキーマではない。
+これは構想段階の結果データ例である。正式な形は [phase2.md](./phase2.md) §5.4 で定めた。
 
 ## 8. 初期ユースケース
 
@@ -142,13 +137,11 @@ Odin で実装される 3D ソースコードグラフ可視化アプリケー�
 
 ## 9. 技術スタックの候補
 
-Phase 1 の技術選定（Rust、Linux、X11 / Xvfb、XTEST、ソフトウェアレンダリング、Nix flakes）は [phase1.md](./phase1.md) で確定した。Phase 2 以降については次を候補とする。
+Phase 1 の技術選定（Rust、Linux、X11 / Xvfb、XTEST、ソフトウェアレンダリング、Nix flakes）は [phase1.md](./phase1.md) で確定した。Phase 2 の技術選定（Unix Domain Socket、JSON-RPC 2.0、Odin ネイティブの Adapter）は [phase2.md](./phase2.md) で確定した。Phase 3 以降については次を候補とする。
 
 | 項目 | 候補 |
 | --- | --- |
-| Debug Adapter との IPC | Unix Domain Socket |
-| 内部検査プロトコル | JSON-RPC 2.0 |
-| 初期 Adapter | Odin（将来的に C ABI 等を検討） |
+| 他言語の Adapter | C ABI 等を検討 |
 | AI 統合 | CLI に加え、オプションとして MCP |
 
 Wayland ネイティブアプリケーションや GPU アクセラレーションが必要なアプリケーションへの適合性は、Phase 1 の事前検証の結果を踏まえて調査する。
@@ -165,18 +158,18 @@ Wayland ネイティブアプリケーションや GPU アクセラレーショ�
 | Phase | 内容 | 到達目標 |
 | --- | --- | --- |
 | 1 — Desktop Harness（[仕様](./phase1.md)） | Linux 上の仮想ディスプレイ、プロセス管理、画面取得、入力操作 | 対象アプリケーションを変更せず、AI エージェントが一連の GUI 操作を実行できる |
-| 2 — Debug Protocol | IPC、プロトコル設計、Odin Adapter | 外部操作に加えて、対象アプリケーションの内部状態を取得できる |
+| 2 — Debug Protocol（[仕様](./phase2.md)） | IPC、プロトコル設計、Odin Adapter | 外部操作に加えて、対象アプリケーションの内部状態を取得できる |
 | 3 — Visual Testing | 画像差分、操作シーケンス、回帰テスト、CI 連携 | 再現可能な GUI 検証を自動化できる |
 | 4 — Extension | Wayland、他 OS、言語別 Adapter、MCP | 必要性に応じて対応範囲を拡大する |
 
 ## 12. 今後の検討事項
 
-Phase 1 で決定した事項を除き、少なくとも以下を調査・議論する。
+Phase 1 と Phase 2 で決定した事項を除き、少なくとも以下を調査・議論する。
 
 - 既存の GUI 自動化ツール、ヘッドレスコンポジタ、アクセシビリティ API、GPU デバッガー、AI 向けデスクトップ操作基盤との比較と差別化。
 - GPU アクセラレーション、Vulkan、ヘッドレス Wayland への対応。
-- Debug Protocol の責務、バージョン管理、capability negotiation、イベント・バイナリデータ転送の設計。
-- アプリケーション側の Adapter SDK の責務、描画スレッドとの同期、実装コスト、言語間の互換性。
+- Debug Protocol のイベント通知とバイナリデータ転送の設計。
+- Adapter の言語間の互換性（C ABI 等）と、言語ごとの実装コスト。
 - アクセシビリティツリーと独自シーングラフの共通化の可否、フレームワーク固有の拡張方法。
 - 画像比較の許容誤差、アニメーション、時刻、乱数シード、フォントや描画環境の再現性。
 - AI エージェントへの画像・構造化データの受け渡し、操作回数やトークン消費の評価。
