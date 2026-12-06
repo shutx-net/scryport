@@ -55,7 +55,7 @@ Typical output of the first three commands:
 Notes:
 
 - `launch` waits until the application's first window is visible, so you can take a screenshot right after it returns. `window` is the main window (`null` with `--no-wait`).
-- Read the screenshot PNG with your image viewing tool to see the screen. The screenshot is the whole virtual screen (800x600 here), not just the window.
+- Read the screenshot PNG with your image viewing tool to see the screen. The screenshot is the whole virtual screen (800x600 here), not just the window. When the application has a Debug Adapter (section 3.1), you can usually skip this and read its state as JSON instead.
 - After each input, wait for the application to react: `wait stable` returns when the screen has stopped changing; if the application animates continuously, use `wait frames` when it has a Debug Adapter and a fixed `sleep` otherwise (section 7).
 - Always finish with `scryport stop`. It kills the application, Xvfb and the supervisor, and removes the session directory.
 
@@ -66,7 +66,7 @@ A **Debug Adapter** is a small component an application embeds to answer questio
 How to tell whether the application has an adapter:
 
 - `scryport status` has an `adapter` object. `adapter.state` is `connected` when the adapter is there and answering, `waiting` when none has connected (yet), and `closed` when it was connected and is gone (`adapter.reason` says why). An application without an adapter stays `waiting` forever.
-- `scryport wait adapter` blocks until the state is `connected`. It returns `timeout` when no adapter shows up, which means the application does not embed one (or has not reached its first frame). In that case use the screenshot workflow of section 3.
+- `scryport wait adapter` blocks until the state is `connected`. It returns `timeout` when no adapter shows up, which means the application does not embed one (or has not reached its first frame). In that case use the screenshot workflow of section 3, and confirm the result of an action from a screenshot; how a change shows on screen (a colour, a highlight) is specific to the application. Checking `status` right after `launch` is cheaper than waiting for the timeout: an `adapter.state` of `waiting` there does not prove there is no adapter, but `connected` proves there is one.
 
 The data comes from the application. scryport relays it and adds only `screen_bounds`; it does not check that the application tells the truth. Treat it as the application's own report, and fall back to a screenshot when something looks wrong.
 
@@ -76,8 +76,8 @@ Worked example with the raylib fixture of this repository: a 3D scene with five 
 scryport launch -- result/bin/scryport-raylib-odin --animate
 scryport wait adapter
 scryport inspect tree --label gamma
-# {"ok":true,"frame":181,"nodes":[{"id":"cube-2","type":"graph_node","parent":null,"label":"gamma","visible":true,"bounds":{"x":401,"y":318,"width":93,"height":93},"props":{"position":[0.6,-0.75,-3.0],"selected":false},"screen_bounds":{"x":401,"y":318,"width":93,"height":93}}],"truncated":false}
-scryport click 447 364        # centre of screen_bounds: x + width/2, y + height/2 (rounded)
+# {"ok":true,"frame":181,"nodes":[{"id":"cube-2","type":"graph_node","parent":null,"label":"gamma","visible":true,"bounds":{"x":401,"y":318,"width":93,"height":93},"props":{"position":[0.6,-0.75,-3.0],"selected":false},"screen_bounds":{"x":641,"y":418,"width":93,"height":93}}],"truncated":false}
+scryport click 687 464        # centre of screen_bounds: x + width/2, y + height/2 (integer division)
 scryport wait frames
 scryport inspect node cube-2
 # {"ok":true,"frame":186,"node":{"id":"cube-2",...,"props":{"position":[0.6,-0.75,-3.0],"selected":true},"screen_bounds":{...}}}
@@ -254,7 +254,7 @@ These commands ask the application's Debug Adapter (section 3.1) and need it to 
 | `--output PATH` | Write the whole result to the file and print only a summary (below) |
 
 ```json
-{"ok":true,"frame":181,"nodes":[{"id":"cube-2","type":"graph_node","parent":null,"label":"gamma","visible":true,"bounds":{"x":401,"y":318,"width":93,"height":93},"props":{"position":[0.6,-0.75,-3.0],"selected":false},"screen_bounds":{"x":401,"y":318,"width":93,"height":93}}],"truncated":false}
+{"ok":true,"frame":181,"nodes":[{"id":"cube-2","type":"graph_node","parent":null,"label":"gamma","visible":true,"bounds":{"x":401,"y":318,"width":93,"height":93},"props":{"position":[0.6,-0.75,-3.0],"selected":false},"screen_bounds":{"x":641,"y":418,"width":93,"height":93}}],"truncated":false}
 ```
 
 Node fields: `id` (a string unique in the scene, stable while the object exists), `type`, `parent` (the id of the real parent, or `null`; a filter never adds the parent to the result), and optionally `label`, `visible` (drawn in this frame), `bounds`, `screen_bounds`, `child_count` and `props` (application-defined). A node without `bounds` has no position on screen (it is off screen or has no position): you cannot click it. The filters do not prune: a node that does not match is left out but its descendants are still examined.
