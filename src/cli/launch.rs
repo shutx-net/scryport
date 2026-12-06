@@ -215,6 +215,10 @@ fn start_supervisor(paths: &SessionPaths, cfg: &LaunchConfig) -> Result<Value, C
             Ok(())
         });
     }
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "starts the detached supervisor from the single-threaded CLI"
+    )]
     let mut child = cmd.spawn().map_err(|e| {
         fail_cleanup(CliError::internal(format!(
             "cannot start the supervisor: {e}"

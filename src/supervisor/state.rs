@@ -147,7 +147,7 @@ impl Shared {
         if let Err(e) = meta::write_atomic(&self.paths.session_json, &g.meta)
             && !self.paths_gone()
         {
-            eprintln!("supervisor: cannot write session.json: {e}");
+            super::diag(format_args!("cannot write session.json: {e}"));
         }
     }
 

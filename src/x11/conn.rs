@@ -61,6 +61,8 @@ fn open_stream(display: u32) -> std::io::Result<UnixStream> {
     }
 }
 
+/// The only way to open an X11 connection in scryport. `x11rb::connect` and
+/// `RustConnection::connect` are banned in clippy.toml because they follow the host's `DISPLAY`.
 pub fn connect(display: u32, cookie: &[u8; 16]) -> Result<X, CliError> {
     let fail = |m: String| CliError::new(ErrorCode::DisplayStartFailed, m);
     let stream = open_stream(display)

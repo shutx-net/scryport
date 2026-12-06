@@ -30,7 +30,7 @@ pub fn spawn_accept_thread(listener: UnixListener, shared: Arc<Shared>) {
                     std::thread::spawn(move || serve(stream, &shared));
                 }
                 Err(e) => {
-                    eprintln!("supervisor: accept failed: {e}");
+                    super::diag(format_args!("accept failed: {e}"));
                     std::thread::sleep(std::time::Duration::from_millis(50));
                 }
             }
@@ -48,7 +48,7 @@ fn serve(mut stream: UnixStream, shared: &Shared) {
         Err(e) => (e.to_json(), false),
     };
     if let Err(e) = protocol::write_response(&mut stream, &resp) {
-        eprintln!("supervisor: cannot write response: {e}");
+        super::diag(format_args!("cannot write response: {e}"));
     }
     if was_stop {
         shared.mark_reply_written();

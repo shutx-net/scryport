@@ -140,6 +140,10 @@ mod tests {
 
     #[test]
     fn zombies_are_not_alive() {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test needs a short-lived zombie child"
+        )]
         let mut child = std::process::Command::new("true").spawn().unwrap();
         let pid = child.id();
         let ticks = proc_start_ticks(pid).unwrap();

@@ -15,6 +15,12 @@ pub fn is_verbose() -> bool {
 }
 
 /// Diagnostic output; stderr only when `--verbose` is set.
+///
+/// The only CLI stderr writer: `clippy::print_stderr` and clippy.toml enforce this (spec §7.1).
+#[expect(
+    clippy::print_stderr,
+    reason = "--verbose diagnostics are the only CLI stderr output (spec §7.1)"
+)]
 pub fn verbose(msg: impl Display) {
     if is_verbose() {
         eprintln!("scryport: {msg}");
@@ -29,6 +35,11 @@ pub fn ok_envelope(fields: Map<String, Value>) -> Value {
     Value::Object(m)
 }
 
+/// The only stdout writer; `[workspace.lints]` and clippy.toml reject every other one (spec §7.1).
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the single stdout writer (spec §7.1)"
+)]
 fn write_line(v: &Value) {
     let mut out = std::io::stdout().lock();
     let _ = writeln!(out, "{v}");

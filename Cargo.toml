@@ -13,6 +13,12 @@ resolver = "3"
 allow_attributes_without_reason = "warn"
 todo = "warn"
 unimplemented = "warn"
+# stdout/stderr are only written by sanctioned helpers (spec 7.1); clippy.toml holds the
+# method-level rules.
+print_stdout = "warn"
+print_stderr = "warn"
+dbg_macro = "warn"
+undocumented_unsafe_blocks = "warn"
 
 [lints]
 workspace = true
