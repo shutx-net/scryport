@@ -1,0 +1,308 @@
+//! Root-window capture (spec §10): GetImage on the root window converted to opaque RGBA8.
+use super::conn::X;
+use crate::cli::error::CliError;
+use std::io::BufWriter;
+use std::path::Path;
+use x11rb::connection::Connection;
+use x11rb::protocol::xproto::{ConnectionExt, ImageFormat, ImageOrder};
+
+/// A rectangle in screen coordinates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Rect {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl Rect {
+    /// Intersection with `other`, `None` when empty.
+    pub fn intersect(&self, other: &Rect) -> Option<Rect> {
+        let x0 = self.x.max(other.x);
+        let y0 = self.y.max(other.y);
+        let x1 = (self.x + self.width as i32).min(other.x + other.width as i32);
+        let y1 = (self.y + self.height as i32).min(other.y + other.height as i32);
+        (x1 > x0 && y1 > y0).then(|| Rect {
+            x: x0,
+            y: y0,
+            width: (x1 - x0) as u32,
+            height: (y1 - y0) as u32,
+        })
+    }
+}
+
+/// Opaque RGBA8 image, row-major, 4 bytes per pixel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Image {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Masks {
+    red: u32,
+    green: u32,
+    blue: u32,
+}
+
+fn channel(pixel: u32, mask: u32) -> u8 {
+    if mask == 0 {
+        return 0;
+    }
+    let bits = mask.count_ones();
+    let v = (pixel & mask) >> mask.trailing_zeros();
+    if bits >= 8 {
+        (v >> (bits - 8)) as u8
+    } else {
+        (v * 255 / ((1 << bits) - 1)) as u8
+    }
+}
+
+/// Convert 32-bit ZPixmap data into RGBA8 with alpha 255.
+fn convert(data: &[u8], little_endian: bool, m: Masks) -> Vec<u8> {
+    let mut out = Vec::with_capacity(data.len());
+    for &b in data.as_chunks::<4>().0 {
+        let p = if little_endian {
+            u32::from_le_bytes(b)
+        } else {
+            u32::from_be_bytes(b)
+        };
+        out.extend_from_slice(&[
+            channel(p, m.red),
+            channel(p, m.green),
+            channel(p, m.blue),
+            255,
+        ]);
+    }
+    out
+}
+
+/// Raw GetImage data with what is needed to interpret it.
+struct Raw {
+    data: Vec<u8>,
+    little_endian: bool,
+    masks: Masks,
+}
+
+fn fetch(x: &X, rect: Rect) -> Result<Raw, CliError> {
+    let setup = x.conn.setup();
+    let screen = &setup.roots[0];
+    let format = setup
+        .pixmap_formats
+        .iter()
+        .find(|f| f.depth == screen.root_depth)
+        .ok_or_else(|| {
+            CliError::internal(format!("no pixmap format for depth {}", screen.root_depth))
+        })?;
+    if format.bits_per_pixel != 32 || format.scanline_pad != 32 {
+        return Err(CliError::internal(format!(
+            "unsupported pixmap format: depth {} with {} bits per pixel (pad {}); expected 32",
+            format.depth, format.bits_per_pixel, format.scanline_pad
+        )));
+    }
+    let visual = screen
+        .allowed_depths
+        .iter()
+        .flat_map(|d| d.visuals.iter())
+        .find(|v| v.visual_id == screen.root_visual)
+        .ok_or_else(|| CliError::internal("root visual not found"))?;
+    let masks = Masks {
+        red: visual.red_mask,
+        green: visual.green_mask,
+        blue: visual.blue_mask,
+    };
+    let fits = |v: i64, max: i64| (0..=max).contains(&v);
+    if !(fits(rect.x as i64, i16::MAX as i64)
+        && fits(rect.y as i64, i16::MAX as i64)
+        && (1..=u16::MAX as i64).contains(&(rect.width as i64))
+        && (1..=u16::MAX as i64).contains(&(rect.height as i64)))
+    {
+        return Err(CliError::internal(format!(
+            "bad capture rectangle {rect:?}"
+        )));
+    }
+    let reply = x
+        .conn
+        .get_image(
+            ImageFormat::Z_PIXMAP,
+            x.root,
+            rect.x as i16,
+            rect.y as i16,
+            rect.width as u16,
+            rect.height as u16,
+            !0,
+        )
+        .map_err(|e| CliError::internal(format!("GetImage failed: {e}")))?
+        .reply()
+        .map_err(|e| CliError::internal(format!("GetImage failed: {e}")))?;
+    let expected = rect.width as usize * rect.height as usize * 4;
+    if reply.data.len() != expected {
+        return Err(CliError::internal(format!(
+            "GetImage returned {} bytes, expected {expected}",
+            reply.data.len()
+        )));
+    }
+    Ok(Raw {
+        data: reply.data,
+        little_endian: setup.image_byte_order == ImageOrder::LSB_FIRST,
+        masks,
+    })
+}
+
+/// Capture `rect` (already clipped to the screen) from the root window.
+pub fn capture(x: &X, rect: Rect) -> Result<Image, CliError> {
+    let raw = fetch(x, rect)?;
+    Ok(Image {
+        width: rect.width,
+        height: rect.height,
+        rgba: convert(&raw.data, raw.little_endian, raw.masks),
+    })
+}
+
+/// Hash of the colour content of `rect` (FNV-1a over the pixels' colour bits), without the
+/// conversion to RGBA: `wait stable` samples every few milliseconds.
+pub fn capture_hash(x: &X, rect: Rect) -> Result<u64, CliError> {
+    let raw = fetch(x, rect)?;
+    let m = raw.masks;
+    Ok(hash_pixels(
+        &raw.data,
+        raw.little_endian,
+        m.red | m.green | m.blue,
+    ))
+}
+
+fn hash_pixels(data: &[u8], little_endian: bool, colour_bits: u32) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in data.as_chunks::<4>().0 {
+        let p = if little_endian {
+            u32::from_le_bytes(b)
+        } else {
+            u32::from_be_bytes(b)
+        };
+        h ^= u64::from(p & colour_bits);
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+/// Write `img` as an 8-bit RGBA PNG.
+pub fn write_png(path: &Path, img: &Image) -> Result<(), CliError> {
+    let fail = |e: &dyn std::fmt::Display| {
+        CliError::internal(format!("cannot write {}: {e}", path.display()))
+    };
+    let file = std::fs::File::create(path).map_err(|e| fail(&e))?;
+    let mut enc = png::Encoder::new(BufWriter::new(file), img.width, img.height);
+    enc.set_color(png::ColorType::Rgba);
+    enc.set_depth(png::BitDepth::Eight);
+    let mut w = enc.write_header().map_err(|e| fail(&e))?;
+    w.write_image_data(&img.rgba).map_err(|e| fail(&e))?;
+    w.finish().map_err(|e| fail(&e))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BGRX: Masks = Masks {
+        red: 0xFF0000,
+        green: 0x00FF00,
+        blue: 0x0000FF,
+    };
+
+    #[test]
+    fn converts_little_endian_bgrx() {
+        // pixel 0x1E2F3C stored little endian: B G R X
+        let out = convert(&[0x3C, 0x2F, 0x1E, 0x00], true, BGRX);
+        assert_eq!(out, vec![0x1E, 0x2F, 0x3C, 255]);
+    }
+
+    #[test]
+    fn converts_big_endian() {
+        let out = convert(&[0x00, 0x1E, 0x2F, 0x3C], false, BGRX);
+        assert_eq!(out, vec![0x1E, 0x2F, 0x3C, 255]);
+    }
+
+    #[test]
+    fn narrow_channels_scale() {
+        assert_eq!(channel(0b11111, 0b11111), 255);
+        assert_eq!(channel(0, 0b11111), 0);
+        assert_eq!(channel(0x3FF, 0x3FF), 255);
+    }
+
+    #[test]
+    fn rect_intersection() {
+        let s = Rect {
+            x: 0,
+            y: 0,
+            width: 100,
+            height: 50,
+        };
+        let w = Rect {
+            x: 90,
+            y: -10,
+            width: 30,
+            height: 30,
+        };
+        assert_eq!(
+            w.intersect(&s),
+            Some(Rect {
+                x: 90,
+                y: 0,
+                width: 10,
+                height: 20
+            })
+        );
+        let off = Rect {
+            x: 200,
+            y: 0,
+            width: 5,
+            height: 5,
+        };
+        assert_eq!(off.intersect(&s), None);
+    }
+
+    #[test]
+    fn pixel_hash_is_stable_and_sensitive() {
+        let a = [0x3C, 0x2F, 0x1E, 0x00, 1, 2, 3, 0];
+        let mut b = a;
+        assert_eq!(
+            hash_pixels(&a, true, 0xFFFFFF),
+            hash_pixels(&b, true, 0xFFFFFF)
+        );
+        // the unused byte does not matter ...
+        b[3] = 0x77;
+        assert_eq!(
+            hash_pixels(&a, true, 0xFFFFFF),
+            hash_pixels(&b, true, 0xFFFFFF)
+        );
+        // ... a colour bit does
+        b[0] = 9;
+        assert_ne!(
+            hash_pixels(&a, true, 0xFFFFFF),
+            hash_pixels(&b, true, 0xFFFFFF)
+        );
+        assert_eq!(hash_pixels(&[], true, 0xFFFFFF), 0xcbf29ce484222325);
+    }
+
+    #[test]
+    fn png_round_trip() {
+        let d = tempfile::Builder::new()
+            .prefix("sp")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let p = d.path().join("a.png");
+        let img = Image {
+            width: 2,
+            height: 1,
+            rgba: vec![1, 2, 3, 255, 4, 5, 6, 255],
+        };
+        write_png(&p, &img).unwrap();
+        let dec = png::Decoder::new(std::io::BufReader::new(std::fs::File::open(&p).unwrap()));
+        let mut r = dec.read_info().unwrap();
+        let mut buf = vec![0; r.output_buffer_size().unwrap()];
+        let info = r.next_frame(&mut buf).unwrap();
+        assert_eq!((info.width, info.height), (2, 1));
+        assert_eq!(&buf[..8], &img.rgba[..]);
+    }
+}
