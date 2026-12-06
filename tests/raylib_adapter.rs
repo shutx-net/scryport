@@ -1,5 +1,6 @@
-//! The Odin adapter embedded in the raylib fixture (phase2 §8, §9.2): inspect access (P2-A6) and
-//! the compile-time switch (P2-A7). Ignored by default; needs `SCRYPORT_RAYLIB_FIXTURE` and
+//! The Odin adapter embedded in the raylib fixture (phase2 §8, §9.2): inspect access, selecting a
+//! cube by its label and the input synchronisation under animation (P2-A4, P2-A5, P2-A6), the frame
+//! time under `inspect tree` (P2-A8) and the compile-time switch (P2-A7). Ignored by default; needs `SCRYPORT_RAYLIB_FIXTURE` and
 //! `SCRYPORT_RAYLIB_NOADAPTER_FIXTURE` pointing at the two builds (`nix build .#raylib-odin`,
 //! `nix build .#raylib-odin-noadapter`).
 mod common;
@@ -10,6 +11,7 @@ use serde_json::Value;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 
 const MARKER: &str = "SCRYPORT_DEBUG_SOCKET";
 const SOCKET_SYMBOLS: [&str; 4] = ["socket", "connect", "send", "recv"];
@@ -84,9 +86,15 @@ fn ok_json(h: &Harness, args: &[&str]) -> Value {
 }
 
 fn launch(h: &Harness, extra: &[&str], fixture: &str) -> Value {
+    launch_with_args(h, extra, fixture, &[])
+}
+
+/// `launch [extra] -- fixture [app_args]`: asserts success and the 800x600 window.
+fn launch_with_args(h: &Harness, extra: &[&str], fixture: &str, app_args: &[&str]) -> Value {
     let mut args = vec!["--timeout", "30000", "launch"];
     args.extend_from_slice(extra);
     args.extend_from_slice(&["--", fixture]);
+    args.extend_from_slice(app_args);
     let l = run(h, &args);
     assert!(l.ok(), "launch failed: {}", l.json);
     assert_eq!(l.json["window"]["width"], 800, "{}", l.json);
@@ -101,6 +109,49 @@ fn camera_of(state: &Value) -> (f64, f64, f64) {
             .unwrap_or_else(|| panic!("state.camera.{k} is not a number: {state}"))
     };
     (f("yaw"), f("pitch"), f("distance"))
+}
+
+/// The colour of the selected cube in the fixture (`SELECTED_COLOR`), used nowhere else.
+const SELECTED_RGB: [u8; 3] = [255, 0, 220];
+
+/// The cubes of `inspect tree`, in tree order.
+fn cubes(h: &Harness) -> Vec<Value> {
+    let tree = ok_json(h, &["inspect", "tree", "--type", "graph_node"]);
+    tree["nodes"].as_array().expect("nodes").clone()
+}
+
+/// The centre of the node's `screen_bounds`.
+fn centre(node: &Value) -> (i64, i64) {
+    let b = &node["screen_bounds"];
+    let n = |k: &str| {
+        b[k].as_i64()
+            .unwrap_or_else(|| panic!("screen_bounds.{k} is missing: {node}"))
+    };
+    (n("x") + n("width") / 2, n("y") + n("height") / 2)
+}
+
+fn click(h: &Harness, x: i64, y: i64) {
+    let r = run(h, &["click", &x.to_string(), &y.to_string()]);
+    assert!(r.ok(), "click {x},{y} failed: {}", r.json);
+}
+
+/// How many pixels of `img` inside the node's `screen_bounds` have the colour `rgb`.
+fn count_in_screen_bounds(img: &Pixels, node: &Value, rgb: [u8; 3]) -> usize {
+    let b = &node["screen_bounds"];
+    let n = |k: &str| b[k].as_i64().unwrap_or_else(|| panic!("no {k}: {node}"));
+    let (x0, y0) = (n("x").max(0), n("y").max(0));
+    let x1 = (n("x") + n("width")).min(i64::from(img.0));
+    let y1 = (n("y") + n("height")).min(i64::from(img.1));
+    let mut count = 0;
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let i = (y as usize * img.0 as usize + x as usize) * 4;
+            if img.2[i..i + 3] == rgb {
+                count += 1;
+            }
+        }
+    }
+    count
 }
 
 /// The adapter never connected: `wait adapter` times out and adapter.log has no connection.
@@ -164,47 +215,72 @@ fn raylib_adapter_connects_and_serves_inspect() {
     assert_eq!(state["state"]["selected"], Value::Null, "{state}");
     assert!(state["frame"].as_u64().unwrap() >= 1, "{state}");
 
-    // Scene.getTree: the cube, with window and screen bounds.
+    // Scene.getTree: the five cubes, with window and screen bounds.
     let tree = ok_json(&h, &["inspect", "tree", "--type", "graph_node"]);
     let nodes = tree["nodes"].as_array().expect("nodes");
-    assert_eq!(nodes.len(), 1, "{tree}");
+    assert_eq!(nodes.len(), 5, "{tree}");
     assert_eq!(tree["truncated"], false, "{tree}");
-    let cube = &nodes[0];
-    assert_eq!(cube["id"], "cube-0", "{tree}");
-    assert_eq!(cube["type"], "graph_node", "{tree}");
-    assert_eq!(cube["parent"], Value::Null, "{tree}");
-    assert_eq!(cube["label"], "cube", "{tree}");
-    assert_eq!(cube["visible"], true, "{tree}");
+    let ids: Vec<&str> = nodes.iter().filter_map(|n| n["id"].as_str()).collect();
     assert_eq!(
-        cube["props"]["position"],
-        serde_json::json!([0.0, 0.0, 0.0]),
+        ids,
+        ["cube-0", "cube-1", "cube-2", "cube-3", "cube-4"],
         "{tree}"
     );
-    assert_eq!(cube["props"]["selected"], false, "{tree}");
-    let b = &cube["bounds"];
-    let (bx, by, bw, bh) = (
-        b["x"].as_i64().expect("bounds.x"),
-        b["y"].as_i64().expect("bounds.y"),
-        b["width"].as_i64().expect("bounds.width"),
-        b["height"].as_i64().expect("bounds.height"),
+    let labels: Vec<&str> = nodes.iter().filter_map(|n| n["label"].as_str()).collect();
+    assert_eq!(
+        labels,
+        ["alpha", "beta", "gamma", "delta", "epsilon"],
+        "{tree}"
     );
-    assert!(bw > 20 && bh > 20 && bw < 800 && bh < 600, "{tree}");
+    for cube in nodes {
+        assert_eq!(cube["type"], "graph_node", "{tree}");
+        assert_eq!(cube["parent"], Value::Null, "{tree}");
+        assert_eq!(cube["visible"], true, "{tree}");
+        assert_eq!(cube["props"]["selected"], false, "{tree}");
+        assert_eq!(
+            cube["props"]["position"].as_array().map(Vec::len),
+            Some(3),
+            "{tree}"
+        );
+        let b = &cube["bounds"];
+        let (bx, by, bw, bh) = (
+            b["x"].as_i64().expect("bounds.x"),
+            b["y"].as_i64().expect("bounds.y"),
+            b["width"].as_i64().expect("bounds.width"),
+            b["height"].as_i64().expect("bounds.height"),
+        );
+        assert!(bw > 20 && bh > 20 && bw < 800 && bh < 600, "{tree}");
+        assert!(
+            bx >= 0 && by >= 0 && bx + bw <= 800 && by + bh <= 600,
+            "{tree}"
+        );
+        let s = &cube["screen_bounds"];
+        assert!(s.is_object(), "no screen_bounds: {tree}");
+        assert_eq!(s["width"], b["width"], "{tree}");
+        assert_eq!(s["height"], b["height"], "{tree}");
+    }
+    let position: Vec<f64> = nodes[0]["props"]["position"]
+        .as_array()
+        .expect("position")
+        .iter()
+        .filter_map(Value::as_f64)
+        .collect();
     assert!(
-        bx >= 0 && by >= 0 && bx + bw <= 800 && by + bh <= 600,
+        position
+            .iter()
+            .zip([1.25, -0.6, 2.8])
+            .all(|(got, want)| (got - want).abs() < 1e-4),
         "{tree}"
     );
-    let s = &cube["screen_bounds"];
-    assert!(s.is_object(), "no screen_bounds: {tree}");
-    assert_eq!(s["width"], b["width"], "{tree}");
-    assert_eq!(s["height"], b["height"], "{tree}");
 
-    // Scene.getNode, and the unfiltered tree has the same node.
+    // Scene.getNode, and the unfiltered tree has the same nodes.
     let node = ok_json(&h, &["inspect", "node", "cube-0"]);
     assert_eq!(node["node"]["id"], "cube-0", "{node}");
+    assert_eq!(node["node"]["label"], "alpha", "{node}");
     assert!(node["node"]["bounds"]["width"].as_i64().is_some(), "{node}");
     assert!(node["node"]["screen_bounds"].is_object(), "{node}");
     let all = ok_json(&h, &["inspect", "tree"]);
-    assert_eq!(all["nodes"].as_array().unwrap().len(), 1, "{all}");
+    assert_eq!(all["nodes"].as_array().unwrap().len(), 5, "{all}");
     let missing = run(&h, &["inspect", "node", "nope"]);
     assert_eq!(missing.error_code(), "node_not_found", "{}", missing.json);
 
@@ -244,6 +320,163 @@ fn raylib_adapter_connects_and_serves_inspect() {
         "the camera did not change after the drag: {state} -> {after}"
     );
 
+    let stop = run(&h, &["stop"]);
+    assert!(stop.ok(), "{}", stop.json);
+}
+
+/// P2-A6 and P2-A4 on raylib: pick a cube by its label, click the centre of its `screen_bounds`
+/// and read the selection back through the adapter; a click on empty space clears it.
+#[test]
+#[ignore = "needs SCRYPORT_RAYLIB_FIXTURE and SCRYPORT_RAYLIB_NOADAPTER_FIXTURE (nix build .#raylib-odin / .#raylib-odin-noadapter)"]
+fn raylib_select_cube_by_label() {
+    let fixture = fixture();
+    let _ = noadapter_fixture();
+    let h = Harness::new("raysel");
+    launch(&h, &[], &fixture);
+    let w = wait_adapter(&h, 15000);
+    assert!(w.ok(), "the adapter did not connect: {}", w.json);
+
+    for label in ["gamma", "delta"] {
+        let found = ok_json(&h, &["inspect", "tree", "--label", label]);
+        let nodes = found["nodes"].as_array().expect("nodes");
+        assert_eq!(
+            nodes.len(),
+            1,
+            "exactly one cube is labelled {label}: {found}"
+        );
+        let id = nodes[0]["id"].as_str().expect("id").to_string();
+        assert_eq!(nodes[0]["props"]["selected"], false, "{found}");
+
+        let (x, y) = centre(&nodes[0]);
+        click(&h, x, y);
+        ok_json(&h, &["wait", "frames"]);
+
+        let node = ok_json(&h, &["inspect", "node", &id]);
+        assert_eq!(node["node"]["props"]["selected"], true, "{label}: {node}");
+        let state = ok_json(&h, &["inspect", "state"]);
+        assert_eq!(state["state"]["selected"], id.as_str(), "{label}: {state}");
+        let selected = cubes(&h)
+            .iter()
+            .filter(|n| n["props"]["selected"] == true)
+            .count();
+        assert_eq!(selected, 1, "{label}: only the clicked cube is selected");
+        let logs = ok_json(&h, &["logs", "--stream", "stdout", "--tail", "100000"]);
+        let out = logs["stdout"]["lines"].to_string();
+        assert!(
+            out.contains(&format!(r#"\"event\":\"select\",\"id\":\"{id}\""#)),
+            "no select event for {id}: {out}"
+        );
+    }
+
+    // Empty space: a window corner that no cube covers.
+    let status = ok_json(&h, &["status"]);
+    let (ox, oy) = (
+        status["window"]["x"].as_i64().unwrap(),
+        status["window"]["y"].as_i64().unwrap(),
+    );
+    let (ex, ey) = (ox + 20, oy + 580);
+    for cube in cubes(&h) {
+        let b = &cube["screen_bounds"];
+        let (bx, by) = (b["x"].as_i64().unwrap(), b["y"].as_i64().unwrap());
+        let inside = (bx..bx + b["width"].as_i64().unwrap()).contains(&ex)
+            && (by..by + b["height"].as_i64().unwrap()).contains(&ey);
+        assert!(!inside, "the empty-space point is inside {cube}");
+    }
+    click(&h, ex, ey);
+    ok_json(&h, &["wait", "frames"]);
+    let state = ok_json(&h, &["inspect", "state"]);
+    assert_eq!(state["state"]["selected"], Value::Null, "{state}");
+    assert!(
+        cubes(&h).iter().all(|n| n["props"]["selected"] == false),
+        "a cube is still selected"
+    );
+
+    let stop = run(&h, &["stop"]);
+    assert!(stop.ok(), "{}", stop.json);
+}
+
+/// P2-A5 on raylib: the camera never stops turning, so `wait stable` cannot be used; `wait frames`
+/// alone makes the state and the screenshot show the click that came before it. No sleep anywhere.
+#[test]
+#[ignore = "needs SCRYPORT_RAYLIB_FIXTURE and SCRYPORT_RAYLIB_NOADAPTER_FIXTURE (nix build .#raylib-odin / .#raylib-odin-noadapter)"]
+fn raylib_wait_frames_syncs_input_while_animating() {
+    let fixture = fixture();
+    let _ = noadapter_fixture();
+    let h = Harness::new("rayan");
+    launch_with_args(&h, &[], &fixture, &["--animate"]);
+    let w = wait_adapter(&h, 15000);
+    assert!(w.ok(), "the adapter did not connect: {}", w.json);
+
+    // The camera really turns.
+    let yaw_before = camera_of(&ok_json(&h, &["inspect", "state"])).0;
+    ok_json(&h, &["wait", "frames", "--count", "30"]);
+    let yaw_after = camera_of(&ok_json(&h, &["inspect", "state"])).0;
+    assert!(yaw_after > yaw_before, "yaw {yaw_before} -> {yaw_after}");
+
+    let ids: Vec<String> = cubes(&h)
+        .iter()
+        .map(|n| n["id"].as_str().expect("id").to_string())
+        .collect();
+    assert_eq!(ids.len(), 5, "{ids:?}");
+    for round in 0..2 {
+        for id in &ids {
+            let node = ok_json(&h, &["inspect", "node", id]);
+            assert!(node["node"]["screen_bounds"].is_object(), "{node}");
+            let (x, y) = centre(&node["node"]);
+            click(&h, x, y);
+            ok_json(&h, &["wait", "frames"]);
+
+            let state = ok_json(&h, &["inspect", "state"]);
+            assert_eq!(
+                state["state"]["selected"],
+                id.as_str(),
+                "round {round}, {id}: {state}"
+            );
+            let node = ok_json(&h, &["inspect", "node", id]);
+            assert_eq!(node["node"]["props"]["selected"], true, "{id}: {node}");
+            let shot = h.screenshot_pixels(&[]);
+            let selected = count_in_screen_bounds(&shot, &node["node"], SELECTED_RGB);
+            assert!(
+                selected >= 200,
+                "round {round}, {id}: only {selected} selection-colour pixels inside {}",
+                node["node"]["screen_bounds"]
+            );
+        }
+    }
+
+    let stop = run(&h, &["stop"]);
+    assert!(stop.ok(), "{}", stop.json);
+}
+
+/// P2-A8 on raylib: calling `inspect tree` every second must not stretch a frame beyond the limit
+/// of P2-S3 (50 ms; M0 measured an idle maximum of 19.7 ms and about 100 ms for a 10000-node stall).
+#[test]
+#[ignore = "needs SCRYPORT_RAYLIB_FIXTURE and SCRYPORT_RAYLIB_NOADAPTER_FIXTURE (nix build .#raylib-odin / .#raylib-odin-noadapter)"]
+fn raylib_inspect_tree_every_second_keeps_frame_time() {
+    const LIMIT_MS: f64 = 50.0;
+    let fixture = fixture();
+    let _ = noadapter_fixture();
+    let h = Harness::new("raytim");
+    launch(&h, &[], &fixture);
+    let w = wait_adapter(&h, 15000);
+    assert!(w.ok(), "the adapter did not connect: {}", w.json);
+    // The frames of the start-up leave the 60-frame metrics window.
+    ok_json(&h, &["wait", "frames", "--count", "120"]);
+
+    let mut worst = 0.0f64;
+    for _ in 0..10 {
+        ok_json(&h, &["inspect", "tree"]);
+        let metrics = ok_json(&h, &["inspect", "metrics"]);
+        let max = metrics["frame_time_ms"]["max"]
+            .as_f64()
+            .unwrap_or_else(|| panic!("frame_time_ms.max is missing: {metrics}"));
+        worst = worst.max(max);
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    assert!(
+        worst <= LIMIT_MS,
+        "frame_time_ms.max reached {worst} ms (limit {LIMIT_MS} ms) while inspect tree ran every second"
+    );
     let stop = run(&h, &["stop"]);
     assert!(stop.ok(), "{}", stop.json);
 }
