@@ -42,4 +42,5 @@ jobs:
         with:
           github_access_token: ${{ secrets.GITHUB_TOKEN }}
       - run: nix build .#raylib-odin -L
-      - run: nix develop -c env SCRYPORT_RAYLIB_FIXTURE="$PWD/result/bin/scryport-raylib-odin" cargo test --test raylib_odin -- --ignored
+      - run: nix build .#raylib-odin-noadapter -L -o result-noadapter
+      - run: nix develop -c env SCRYPORT_RAYLIB_FIXTURE="$PWD/result/bin/scryport-raylib-odin" SCRYPORT_RAYLIB_NOADAPTER_FIXTURE="$PWD/result-noadapter/bin/scryport-raylib-odin" cargo test --test raylib_odin --test raylib_adapter -- --ignored

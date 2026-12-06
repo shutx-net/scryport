@@ -29,40 +29,59 @@
             doCheck = false;
             meta.mainProgram = "scryport";
           };
-          raylib-odin = pkgs.stdenv.mkDerivation {
-            pname = "scryport-raylib-odin";
-            version = "0.1.0";
-            src = ./fixtures/raylib-odin;
-            nativeBuildInputs = [
-              pkgs.odin
-              pkgs.makeWrapper
-            ];
-            buildInputs = [ pkgs.raylib ];
-            buildPhase = ''
-              runHook preBuild
-              export HOME=$TMPDIR
-              odin build . -out:scryport-raylib-odin
-              runHook postBuild
-            '';
-            installPhase = ''
-              runHook preInstall
-              install -Dm755 scryport-raylib-odin $out/bin/scryport-raylib-odin
-              wrapProgram $out/bin/scryport-raylib-odin \
-                --prefix LD_LIBRARY_PATH : ${
-                  lib.makeLibraryPath [
-                    pkgs.libglvnd
-                    pkgs.mesa
-                  ]
-                } \
-                --set-default LIBGL_DRIVERS_PATH ${pkgs.mesa}/lib/dri \
-                --set-default __EGL_VENDOR_LIBRARY_FILENAMES ${pkgs.mesa}/share/glvnd/egl_vendor.d/50_mesa.json
-              runHook postInstall
-            '';
-            meta.mainProgram = "scryport-raylib-odin";
+          # The fixture is built from a fileset of its own sources and the Odin adapter, so that
+          # `import sp "scryport:scryport"` resolves through the collection flag.
+          mkRaylibOdin =
+            {
+              pname,
+              odinFlags ? [ ],
+            }:
+            pkgs.stdenv.mkDerivation {
+              inherit pname;
+              version = "0.1.0";
+              src = lib.fileset.toSource {
+                root = ./.;
+                fileset = lib.fileset.unions [
+                  ./fixtures/raylib-odin
+                  ./adapters/odin
+                ];
+              };
+              nativeBuildInputs = [
+                pkgs.odin
+                pkgs.makeWrapper
+              ];
+              buildInputs = [ pkgs.raylib ];
+              buildPhase = ''
+                runHook preBuild
+                export HOME=$TMPDIR
+                odin build fixtures/raylib-odin -collection:scryport=adapters/odin ${lib.escapeShellArgs odinFlags} -out:scryport-raylib-odin
+                runHook postBuild
+              '';
+              installPhase = ''
+                runHook preInstall
+                install -Dm755 scryport-raylib-odin $out/bin/scryport-raylib-odin
+                wrapProgram $out/bin/scryport-raylib-odin \
+                  --prefix LD_LIBRARY_PATH : ${
+                    lib.makeLibraryPath [
+                      pkgs.libglvnd
+                      pkgs.mesa
+                    ]
+                  } \
+                  --set-default LIBGL_DRIVERS_PATH ${pkgs.mesa}/lib/dri \
+                  --set-default __EGL_VENDOR_LIBRARY_FILENAMES ${pkgs.mesa}/share/glvnd/egl_vendor.d/50_mesa.json
+                runHook postInstall
+              '';
+              meta.mainProgram = "scryport-raylib-odin";
+            };
+          raylib-odin = mkRaylibOdin { pname = "scryport-raylib-odin"; };
+          # The same fixture with the adapter compiled out (no socket code at all).
+          raylib-odin-noadapter = mkRaylibOdin {
+            pname = "scryport-raylib-odin-noadapter";
+            odinFlags = [ "-define:SCRYPORT_ADAPTER=false" ];
           };
         in
         {
-          inherit scryport raylib-odin;
+          inherit scryport raylib-odin raylib-odin-noadapter;
           default = scryport;
         }
       );
