@@ -4,7 +4,7 @@
 >
 > [init-plan.md](./init-plan.md) の Phase 2（内部検査レイヤー）を実装可能な粒度まで具体化する。
 > [phase1.md](./phase1.md) の仕様と規約（出力形式、終了コード、期限、後始末、静的検査）を前提とし、本書で変更しない事項は Phase 1 に従う。
-> 「暫定」と記した値は実装中の検証結果で見直してよい。
+> 「暫定」と記した値は実装中の検証結果で見直してよい。M0〜M3 で確定した値は、根拠（§12 の M0 の結果）とともに本文へ反映済みである。P2-A9 の試行に依存する箇所は「試行待ち」と記す。
 > 決定事項・受け入れ基準・事前検証の番号は、Phase 1 の D1、A1、S1 などと区別するため `P2-` を付ける。
 
 ## 1. 到達目標
@@ -32,13 +32,30 @@
 | P2-D3 | 経路 | CLI → `ctl.sock` → supervisor → `debug.sock` → Adapter。CLI は Adapter に直接接続せず、Phase 1 と同じく状態を持たない |
 | P2-D4 | プロトコル | JSON-RPC 2.0 を 1 行 1 メッセージ（NDJSON、UTF-8）で送る。公開仕様として独自のバージョン番号を持つ。Phase 1 の CLI ↔ supervisor の内部プロトコルとは別物である |
 | P2-D5 | Adapter の同期 | Adapter はスレッドを持たない。アプリはメインループから毎フレーム 1 回 `poll` を呼び、要求の読み取り、処理、応答をその中で行う。状態はフレームの区切りで取得されるため一貫しており、アプリ側にロックは要らない |
-| P2-D6 | 初期 Adapter | Odin ネイティブで実装する（`core:sys/posix` と `core:encoding/json` のみに依存）。C ABI 化と他言語版は Phase 4 で検討する |
+| P2-D6 | 初期 Adapter | Odin ネイティブで実装する。依存は標準ライブラリ（`core:sys/posix`、`core:encoding/json`）に加え、`base:runtime`、`core:c`、`core:reflect` である（`json.marshal` はポインタをたどらないため、ポインタを渡された値は型情報を使って参照先に直してから渡す。P2-S1 で実測）。Odin は `when` の中に `import` を置けないので、無効化したビルドでもインポートはファイルの先頭に残る（使われないインポートは `-vet` を通すため定数への参照で使う）。C ABI 化と他言語版は Phase 4 で検討する |
 | P2-D7 | 検証用アプリ | `fixtures/raylib-odin` を拡張し、Adapter を組み込んだデモとする。結合テストでは、`fixtures/echo` に Rust で書いた最小の Adapter を組み込んで使う |
 | P2-D8 | スキーマの性格 | 標準メソッドは、結果の外枠と少数の共通フィールドだけを定める。状態やノード属性の中身はアプリが定義する |
 | P2-D9 | 座標 | ノードの画面上の位置は、Adapter がウィンドウ左上を原点とするピクセル座標（`bounds`）で返す。supervisor はこれにメインウィンドウの位置を足し、スクリーン座標（`screen_bounds`）を付け加える |
-| P2-D10 | 有効化 | Adapter は `SCRYPORT_DEBUG_SOCKET` が空でないときだけ接続する。Odin Adapter はコンパイル時の設定で丸ごと無効化でき、その場合はソケットのコードを生成しない |
+| P2-D10 | 有効化 | Adapter は `SCRYPORT_DEBUG_SOCKET` が空でないときだけ接続する。Odin Adapter はコンパイル時の設定 `SCRYPORT_ADAPTER` で丸ごと無効化でき、その場合はソケットのコードを生成しない。`SCRYPORT_ADAPTER` の既定値は `true` とする（§8） |
 | P2-D11 | 再接続 | Adapter は初期化時に 1 回だけ接続を試みる。失敗した場合や切断された場合は再接続せず、何もしない状態になる |
 | P2-D12 | 公開仕様の文書 | Adapter 実装者向けのプロトコル仕様は `doc/debug-protocol.md` に英語で書く。`agent-guide.md` と同じく、外部の実装者とエージェントが読むためである。本書の §5 はその原案とする |
+
+### 2.1 実装中に確定した事項
+
+仕様が定めていなかった点を、実装中に次のとおり決めた。
+
+| 項目 | 決定 |
+| --- | --- |
+| `Scene.getTree` に `root` を指定したとき | 起点のノード自身も結果に含める（深さ 0）。フィルタは起点にも適用する。`root` を省略したときは、仮想の最上位ノードを返さず、最上位のノードの深さを 1 とする（`doc/debug-protocol.md` §6.3） |
+| 閉じた Adapter に対する `wait adapter` | すぐに失敗する。`reason` が `version_mismatch` なら `version_mismatch`、それ以外は `adapter_not_connected`。切断の直後で、アプリがすでに終了している場合は `app_exited` になる |
+| 閉じた Adapter に対する `inspect` 系と `wait frames` | `adapter_not_connected`（`details` に `state` と `reason`）。`version_mismatch` で閉じた場合は `version_mismatch` |
+| `status.adapter` の `closed` 時の値 | ハンドシェイクで得た `protocol`、`name`、`version`、`app`、`methods` を保つ。`connected_at_ms` は `null` に戻す |
+| 解決できない `--pointer` | `usage`（終了コード 2）。`details` に `pointer` と `frame` を入れる。構文の誤り（空でも `/` で始まってもいない）は、supervisor に接続する前に `usage` にする |
+| `inspect` 系の出力 | `session` キーを含めない。Adapter の結果のキーの前に `ok` を置き、Adapter が `ok` を返してもそれは捨てる。結果がオブジェクトでなければ `adapter_error`（`details.reason` は `invalid_result`、接続は閉じない） |
+| `--output` の要約 | `{"ok":true,"path":<絶対パス>,"frame":N}`。`tree` は `node_count` と `truncated` を加える。ファイルには、`--output` を付けなければ stdout に出るはずの JSON（`ok` を含む 1 行）をそのまま書く。出力先のディレクトリがなければ `usage`。`--pointer` は `--output` より先に適用する |
+| `screen_bounds` | `bounds` を持つノードにだけ付ける。メインウィンドウがない場合と、`bounds` の形が不正な場合は `null` |
+| 見捨てた要求への遅い応答 | 捨てるだけでなく、`adapter.log` に `event: dropped a response to abandoned id N` の行を残す |
+| `--limit`、`--depth`、`--count` の範囲 | `--limit` と `--depth` は 1 以上、`--count` は 1〜600。範囲外は supervisor に接続する前に `usage` |
 
 ## 3. スコープ
 
@@ -114,7 +131,7 @@ doc/debug-protocol.md       Adapter 実装者向けのプロトコル仕様（�
 
 - Unix domain stream socket を使う。パスは環境変数 `SCRYPORT_DEBUG_SOCKET` で Adapter に渡す（Phase 1 §6.2 で予約済み）。
 - 1 メッセージは、改行（`\n`）で終わる 1 行の UTF-8 の JSON とする。JSON の中に生の改行を含めてはならない。
-- 1 メッセージの上限は 16 MiB（暫定）とする。上限を超えた場合はプロトコル違反として扱う（§5.6）。
+- 1 メッセージの上限は 16 MiB（16777216 バイト）とする。10000 ノードのシーンが約 2.06 MB（1 ノード約 206 バイト）なので 8 倍の余裕がある（P2-S3）。上限を超えた場合はプロトコル違反として扱う（§5.6）。
 
 ### 5.2 JSON-RPC の使い方
 
@@ -187,7 +204,7 @@ doc/debug-protocol.md       Adapter 実装者向けのプロトコル仕様（�
 {"frame":1234,"fps":59.8,"frame_time_ms":{"last":16.7,"avg":16.7,"max":21.3},"extra":{"draw_calls":42}}
 ```
 
-`fps` と `frame_time_ms` は、Adapter が `poll` を呼ばれた間隔から計算する。対象は直近 60 フレーム（暫定）である。`extra` には、アプリが定義する指標を任意で入れる。
+`fps` と `frame_time_ms` は、Adapter が `poll` を呼ばれた間隔から計算する。対象は直近 60 フレーム（60 回分の間隔、60 FPS で約 1 秒）である。`extra` には、アプリが定義する指標を任意で入れる。
 
 #### `Renderer.waitFrames`
 
@@ -226,7 +243,7 @@ JSON-RPC 2.0 の標準エラー（`-32700`、`-32600`、`-32601`、`-32602`、`-
 ## 6. supervisor の変更
 
 - `launch` で Xvfb を起動した後、アプリを起動する前に `debug.sock` を作成して待ち受ける。作成に失敗した場合は `launch` を失敗させる（`internal`）。
-- Adapter との送受信を `adapter.log` に記録する。各メッセージは先頭 4 KiB までに切り詰め、ファイル全体は 16 MiB（暫定）を上限とする。Adapter の実装者が問題を調べるためのものである。
+- Adapter との送受信を `adapter.log` に記録する。各メッセージは先頭 4 KiB までに切り詰め、ファイル全体は 16 MiB を上限とする（アプリのログと同じ上限）。Adapter の実装者が問題を調べるためのものである。
 - Adapter とのやり取りは、アイドルタイムアウト（Phase 1 §5.3）の計時をリセットしない。CLI からの要求だけがリセットする。
 - アプリが終了すると、接続は閉じて `closed` になる。この後の `inspect` 系は、Phase 1 §5.3 に従って `app_not_running` を返す。
 
@@ -239,15 +256,16 @@ Phase 1 §7 の共通規約に従う。JSON を 1 つだけ出力すること、
 | コマンド | メソッド | 機能 |
 | --- | --- | --- |
 | `inspect state [--pointer PTR] [--output PATH]` | `Runtime.getState` | アプリ固有の状態を返す。`--pointer` は RFC 6901 の JSON Pointer で、指定した部分だけを返す |
-| `inspect tree [--root ID] [--depth N] [--limit N] [--type T] [--label TEXT] [--output PATH]` | `Scene.getTree` | ノードの一覧を返す。`--limit` の既定は 200（暫定） |
+| `inspect tree [--root ID] [--depth N] [--limit N] [--type T] [--label TEXT] [--output PATH]` | `Scene.getTree` | ノードの一覧を返す。`--limit` の既定は 200（200 ノードは約 40 KB で、シリアライズに約 2 ms。P2-S3） |
 | `inspect node <ID>` | `Scene.getNode` | ノードを 1 つ返す |
 | `inspect metrics` | `Renderer.getMetrics` | メトリクスを返す |
 | `wait adapter` | — | Adapter の状態が `connected` になるまで待つ |
-| `wait frames [--count N]` | `Renderer.waitFrames` | アプリが N フレームを描画し終えるまで待つ。既定の N は 2（暫定。P2-S2 で決める） |
+| `wait frames [--count N]` | `Renderer.waitFrames` | アプリが N フレームを描画し終えるまで待つ。既定の N は 3（P2-S2 の実測の最悪値 2 に 1 の余裕を足した値） |
 
 - `inspect` 系の出力では、Adapter が返したフィールドをそのまま返す。scryport が付け加えるのは `screen_bounds` だけであり、外部操作レイヤーで得た情報と Adapter が提供した情報を区別できる。
 - `screen_bounds` は、`bounds` にメインウィンドウの位置を足したスクリーン座標である。そのまま `click` などに使える。メインウィンドウがない場合は `null` にする。
 - `--output PATH` を指定すると、結果の全体をファイルに書き、stdout には要約（パス、`frame`、ノード数、`truncated`）だけを返す。大きな結果でトークンを消費しないためである。
+- `wait frames` の数え方: 要求を読み取った `poll`（読み取りの poll）は数えない。フレーム `k` の `poll` が読み取った要求は、フレーム `k + N` の `poll` で、それより早くは応答しない。たとえば `count` が 3 の要求をフレーム 10 で読み取ると、応答はフレーム 13 の `poll` で返り、`{"frame": 13}` となる（`doc/debug-protocol.md` §6.6）。
 - `wait adapter` は、状態が `closed` ならすぐに失敗する。`waiting` のまま期限を過ぎた場合は `timeout` を返す。待っている間にアプリが終了した場合は `app_exited` を返す。
 
 ```bash
@@ -287,7 +305,7 @@ scryport inspect node node-1           # props.selected を確認する
 
 ## 8. Odin Adapter
 
-API の形は次を想定する（暫定。M3 で確定する）。
+実装した API は次のとおりである（M3 で確定。詳細は [odin-adapter.md](./odin-adapter.md)）。
 
 ```odin
 import sp "scryport:scryport"
@@ -303,16 +321,26 @@ for !rl.WindowShouldClose() {
 
 build_scene :: proc(b: ^sp.Scene_Builder) {
     for &n in app.nodes {
-        sp.node(b, id = n.id, type = "graph_node", label = n.name, bounds = screen_rect(n), props = &n.props)
+        if !sp.node(b, n.id, "graph_node", n.name, bounds = screen_rect(n), props = &n.props) {
+            return // 応答が完成した。走査を打ち切ってよい
+        }
     }
+}
+
+extra_metrics :: proc(b: ^sp.Metrics_Builder) {
+    sp.metric(b, "draw_calls", app.draw_calls)
 }
 ```
 
-- `state` と `props` には任意の値のポインタを渡し、`core:encoding/json` の marshal で JSON にする。
-- `Scene_Builder` は `depth`、`limit`、`type`、`label` の条件を Adapter 側で処理する。条件に合わないノードは JSON にしない。アプリは `sp.skip_children(b)` で、展開不要な部分木の走査を省略できる。
-- `Renderer.getMetrics` と `Renderer.waitFrames` は、`poll` の呼び出しから Adapter が自ら実装する。アプリが何もしなくても公開される。
-- `state` や `scene` を渡さなければ、対応するメソッドは `methods` に含まれない。
-- `-define:SCRYPORT_ADAPTER=false` で無効化でき、その場合は全 API が空の手続きになる。既定値は、`ODIN_DEBUG` に連動させるかを含め P2-S1 で決める。
+- `Config.state` はポインタでなければならず、`sp.shutdown()` まで有効でなければならない。ポインタとその型は `init` で取り出し、リクエストのたびに参照先を JSON にする。ポインタでない値や nil の場合、`Runtime.getState` は公開されない。
+- `sp.node(b, id, type, label = nil, visible = true, bounds = nil, props = nil, children = -1) -> bool` でノードを 1 つ出力する。`bounds` は `sp.Rect{x, y, width, height: i32}`（ウィンドウ左上が原点）。`props` は `node` の呼び出しの中で JSON にされるので、呼び出しの間だけ有効であればよい。`children` はアプリが安く知っている子の数で、`depth` で子を省くときの `child_count` に使われる。戻り値が `false` なら応答が完成している（`limit` に達した、または求めたノードを見つけた）。
+- 子は `sp.begin_children(b)` と `sp.end_children(b)` の間に出力する。`sp.skip_children(b)` が真なら、直前に出力したノードの子孫は不要なので走査を省略できる。省略しなくても結果は正しい。
+- `Scene_Builder` は `root`、`depth`、`limit`、`type`、`label` の条件を Adapter 側で処理する。条件に合わないノードは JSON にしない（`props` も含む）。
+- `Metrics_Proc` は `proc(b: ^sp.Metrics_Builder)` で、`sp.metric(b, name, value)` で指標を追加する。値は `metric` の呼び出しの中で JSON にされる。`any` を返す形にしなかったのは、コールバックが返す `any` がスタックの一時値を指して不正になるためである。
+- `Renderer.getMetrics` と `Renderer.waitFrames` は、`poll` の呼び出しから Adapter が自ら実装する。アプリが何もしなくても公開される。`state` や `scene` を渡さなければ、対応するメソッドは `methods` に含まれない。
+- Adapter の名前は `scryport-odin`、バージョンは `0.1.0` を報告する。
+- `-define:SCRYPORT_ADAPTER=false` で無効化でき、その場合は全 API が空の手続きになり、ソケットのコードは含まれない。**既定値は `true`** とする。`#config(SCRYPORT_ADAPTER, ODIN_DEBUG)` にすると、`-debug` を付けない flake の `odin build` では Adapter が成果物から消え（実測: マーカー文字列が 0 件）、fixture とすべてのリリースビルドから Adapter が黙って落ちるためである。`ODIN_DEBUG` 連動は採用しなかった。Adapter は `SCRYPORT_DEBUG_SOCKET` がなければ元から何もしないので、常に有効でも scryport の外では無害である。本番ビルドからの除外は、明示的な `=false` で行う（P2-D10、P2-A7）。
+- 実装は `adapters/odin/scryport/` の 4 ファイル（公開 API、状態とソケットと `poll`、JSON-RPC、`Scene_Builder`）に分かれている。メッセージの上限は 16 MiB、未送信データの上限は 64 MiB（超えると接続を捨てて何もしない状態になる）、1 回の `poll` で読むのは最大 1 MiB である。`poll` 内のメモリは専用のアリーナを使い、`poll` の終わりに解放する。アプリの `context.allocator` と `context.temp_allocator` には触れない。ラベルと ID の不正な UTF-8 は U+FFFD に置き換える。
 
 ## 9. 検証用アプリ
 
@@ -350,8 +378,12 @@ build_scene :: proc(b: ^sp.Scene_Builder) {
 | P2-A5 | `wait frames` の直後に取得した状態とスクリーンショットが、直前の入力を反映している。常にアニメーションしているアプリでも、`sleep` なしで入力から確認までを行える | echo（`--animate`）、raylib |
 | P2-A6 | Odin + raylib の fixture で、`inspect state` / `tree` / `node` / `metrics` が取得できる。ラベルで選んだ立方体をクリックし、選択状態の変化を `inspect node` で確認できる | 任意の Nix ジョブ（Phase 1 §12.2 と同じ扱い） |
 | P2-A7 | `SCRYPORT_DEBUG_SOCKET` を空にして起動した fixture は接続を試みず、Adapter を無効にしてビルドした fixture はソケットのコードを含まない | 結合テスト、ビルド成果物の確認 |
-| P2-A8 | `inspect tree` を毎秒呼び続けても、raylib fixture のフレーム時間が規定値（P2-S3 で決める）を超えない | 任意の Nix ジョブ |
+| P2-A8 | `inspect tree` を毎秒呼び続けても、raylib fixture のフレーム時間の最大値が 50 ms を超えない（10 秒以上、最初の 120 フレームを除く）。計測は `inspect tree` の直後に `inspect metrics` を読み、1 秒の窓（60 フレーム）から最大値を集める。raylib での観測は 16.7〜16.9 ms | 任意の Nix ジョブ |
 | P2-A9 | 利用手順書だけを読んだエージェントが、raylib fixture で「ラベル X の立方体を選択し、選択されたことを確かめる」作業を、スクリーンショットを画像として解析せずに完了できる。Adapter を使わない場合と、操作回数とトークン消費量を比較して記録する | 実際のエージェントで試行 |
+
+> **P2-A9: 試行待ち。** 試行は M4 の最後に別のエージェントで行い、その結果（成否、操作回数、トークン消費量、Adapter を使わない場合との比較）を本表の下に記録する。この版には記録がない。
+
+P2-A8 の限界: 規定値 50 ms はフレーム間隔（60 FPS で 16.7 ms）の 3 倍である。`--limit` の既定値 200 では、ノード 200 個のシリアライズ（約 2 ms）は 60 FPS のフレームの待ち時間（スリープ）に吸収されるため、フレーム時間は上がらない。したがって P2-A8 が検出できるのは、フレーム時間が 50 ms を超えるほどの停止（おおむね 30 ms 以上のシリアライズの停止。シリアライズが `--limit` を無視して無制限になった場合や、`poll` 内でブロッキング I/O をした場合）である。既定の経路の小さな劣化（たとえば 2 ms が 10 ms になる）は検出できない。M0 では、10000 ノードの呼び出し（約 100 ms の停止）を陽性対照とした。
 
 ## 12. 実装順序
 
@@ -363,6 +395,15 @@ build_scene :: proc(b: ^sp.Scene_Builder) {
 | P2-S2 | XTEST で送った入力が、raylib アプリの状態と画面に反映されるまで何フレームかかるか（`EndDrawing` の後に `poll` を呼ぶ場合） | `wait frames` の既定値 |
 | P2-S3 | Odin でノード 1 万個のシーンを JSON にする時間とサイズはどれくらいか | `--limit` の既定値、メッセージの上限、P2-A8 の規定値 |
 | P2-S4 | Odin の collection で Adapter パッケージを参照する構成が、`src` を fileset に変えた Nix の sandbox ビルドで通るか | §4.2 |
+
+M0 の結果（すべて完了。検証用のコードと生データはリポジトリに含めていない）:
+
+| # | 結果 | 決まったこと |
+| --- | --- | --- |
+| P2-S1 | 成功。`core:sys/posix` で `SOCK_CLOEXEC \| SOCK_NONBLOCK` を付けた AF_UNIX ソケットを 1 回の `socket` で作り、`connect`、`send`（`MSG_NOSIGNAL`）、`recv` ができた。ノンブロッキングの `connect` は即座に完了する（接続先がなければ `ENOENT`）。部分的な送信は実際に起きるので送信キューが要る。`MSG_NOSIGNAL` を外すと切断で SIGPIPE（終了コード 141）になる。`json.marshal` はポインタをたどらない（`Unsupported_Type`）ので `reflect.deref` を使う。`#config` による無効化は両側で確認した（有効なビルドにはマーカー文字列と動的シンボル `socket`/`connect`/`send`/`recv` の参照があり、無効なビルドにはどちらもない。実 ELF `.scryport-raylib-odin-wrapped` で確認） | P2-D6 の依存の書き換え、`SCRYPORT_ADAPTER` の既定値を `true` にする（§8）、P2-A7 の確認コマンド（`strings -a ELF \| grep SCRYPORT_DEBUG_SOCKET`） |
+| P2-S2 | 120 試行（クリックからスクリーンショットまで）で、状態と画面にクリックが反映されるまでのフレーム数は中央値 2、最大 2（最小 1）。Adapter が要求を読み取る `poll` からは 1〜2 回の `poll` である。`click` の戻りから 1 フレーム待っただけでは足りない場合がある（即時のスクリーンショットで変化が見えたのは 42/60） | `wait frames` の既定値を 3 にする（最大 2 に 1 の余裕）。数え方は「読み取りの後の `poll` を N 回」とする |
+| P2-S3 | 200 ノード: 約 40 KB、約 2 ms（-o:minimal、負荷の少ない時）。1000 ノード: 約 200 KB、約 10 ms。10000 ノード: 約 2.06 MB、約 110 ms（最大 300 ms 超）。200 ノードを毎秒シリアライズしてもフレーム時間の最大値は 16.7〜22 ms（アイドル時 16.8〜19.7 ms）、1000 ノードでも最大 16.9 ms、10000 ノードでは 100 ms 前後の停止が出る（1203 フレーム中 20 フレームが 33 ms 超、最大 157 ms）。負荷の高い環境でのフレーム間隔の単発の乱れは 35 ms 程度 | `--limit` の既定値を 200、メッセージの上限を 16 MiB、P2-A8 の規定値を 50 ms（アイドルでの最大値 19.7 ms と 35 ms の乱れより上、停止の水準より下）にする。`limit` は走査の中で適用する（シリアライズしてから切らない） |
+| P2-S4 | 成功。`lib.fileset.toSource` で `fixtures/raylib-odin` と `adapters/odin` を含めた `src` を、Nix の sandbox で `-collection:scryport=adapters/odin` を付けて `odin build` できた。有効版と無効版の両方が通り、有効版は scryport の下で 800x600 のウィンドウを出した | §4.2 のとおり（`flake.nix` に `raylib-odin` と `raylib-odin-noadapter` を置く） |
 
 ### M1 — プロトコルと supervisor
 
@@ -389,15 +430,15 @@ build_scene :: proc(b: ^sp.Scene_Builder) {
 
 - `agent-guide.md` への追記、Odin Adapter の組み込み手順書
 - P2-A9 の試行
-- 本書の暫定値と決定事項の更新
+- 本書の暫定値と決定事項の更新（暫定値は反映済み。P2-A9 に依存する項目は試行待ち）
 
 ## 13. 未決事項
 
 | 項目 | 決める時期 |
 | --- | --- |
-| ノードを指定した入力（`click --node ID` など） | P2-A9 の試行結果を見て判断 |
-| `launch --wait-adapter`（ウィンドウと Adapter の両方を待つ） | M2 以降、試行結果を見て判断 |
+| ノードを指定した入力（`click --node ID` など） | P2-A9 の試行結果を見て判断（試行待ち） |
+| `launch --wait-adapter`（ウィンドウと Adapter の両方を待つ） | M2 以降、試行結果を見て判断（試行待ち） |
 | イベント通知（`Log.subscribe`）、`Renderer.captureFrame`、`Input.dispatchEvent`、アプリ独自メソッドの呼び出し | Phase 3 以降 |
 | Adapter の C ABI 化と他言語版、アクセシビリティツリーとの共通化 | Phase 4 |
 | Adapter の配布方法（ソースの取り込みか、パッケージ管理か） | リポジトリ公開前 |
-| フレーム数、ノード数、メッセージの上限などの暫定値 | M0〜M2 の検証後 |
+| フレーム数、ノード数、メッセージの上限などの暫定値 | 決定済み（`wait frames` の既定値 3、`--limit` の既定値 200、メッセージの上限 16 MiB、メトリクスの窓 60 フレーム、`adapter.log` の上限 16 MiB。§7.1、§11、§12 の M0 の結果） |

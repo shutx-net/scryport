@@ -140,7 +140,7 @@ Example result:
 {"frame":1234,"fps":59.8,"frame_time_ms":{"last":16.7,"avg":16.7,"max":21.3},"extra":{"draw_calls":42}}
 ```
 
-`fps` and `frame_time_ms` are computed by the adapter from the intervals between consecutive `poll` calls, over the most recent 60 intervals (provisional). `last` is the latest interval, `avg` and `max` cover the window and `fps` is `1000 / avg`. Before two polls have happened there is no interval, and the adapter reports zeros. All numbers MUST be finite. `extra` is an object of application-defined metrics, and may be empty.
+`fps` and `frame_time_ms` are computed by the adapter from the intervals between consecutive `poll` calls, over the most recent 60 intervals (about one second at 60 FPS). `last` is the latest interval, `avg` and `max` cover the window and `fps` is `1000 / avg`. Before two polls have happened there is no interval, and the adapter reports zeros. All numbers MUST be finite. `extra` is an object of application-defined metrics, and may be empty.
 
 ### 6.6 `Renderer.waitFrames`
 
