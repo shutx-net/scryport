@@ -22,7 +22,7 @@ scryport CLI --(ctl.sock)--> supervisor --(debug.sock, JSON-RPC)--> adapter (in 
 - **Socket.** A Unix domain stream socket (`AF_UNIX`, `SOCK_STREAM`). The supervisor passes its path to the application in the environment variable `SCRYPORT_DEBUG_SOCKET`. If the variable is unset or empty the adapter MUST do nothing, and it MUST NOT create a socket.
 - **Connection.** The adapter connects once, at initialisation. It does not retry after a failed connect and it does not reconnect after a disconnect (section 9). The supervisor accepts one adapter connection at a time.
 - **Framing.** One message is one line: a single JSON value encoded as UTF-8, terminated by a line feed (`\n`). A message MUST NOT contain a raw line feed (JSON escapes `\n` inside strings, and compact encoders emit no other line feeds). A carriage return before the line feed is not allowed. Empty lines are ignored.
-- **Size cap.** A message is at most **16 MiB (16777216 bytes)**, not counting the terminating line feed. A longer line is a protocol violation (section 8). For scale: a scene node with typical `props` encodes to about 206 bytes, so 10000 nodes are about 2.06 MB. Adapters should apply `Scene.getTree` limits while walking the scene, never by encoding everything and truncating afterwards.
+- **Size cap.** A message is at most **16 MiB (16777216 bytes)**, not counting the terminating line feed. A longer line is a protocol violation (section 8). An adapter therefore never sends a response over the cap; it answers with an error instead (section 9, rule 8). For scale: a scene node with typical `props` encodes to about 206 bytes, so 10000 nodes are about 2.06 MB. Adapters should apply `Scene.getTree` limits while walking the scene, never by encoding everything and truncating afterwards.
 - **Encoding.** All messages are JSON-RPC 2.0 objects with `"jsonrpc":"2.0"`. Batches (JSON arrays) are not used, and an adapter does not need to support them.
 
 ## 3. Using JSON-RPC
@@ -162,7 +162,7 @@ Errors use the JSON-RPC shape `{"code": <int>, "message": "<text>", "data": <opt
 | `-32601` | The method does not exist or is not implemented by this adapter. |
 | `-32602` | Invalid params. |
 | `-32603` | Internal error in the adapter. |
-| `-32000` | The application failed to produce the state or scene (a callback failed). |
+| `-32000` | The application failed to produce the state or scene (a callback failed), or the result would not fit the message cap (section 9, rule 8). |
 | `-32001` | The requested node does not exist. |
 
 ## 8. Protocol violations
@@ -188,6 +188,7 @@ An adapter, in any language, MUST:
 5. Connect once at initialisation, and never retry or reconnect. After a failed connect, a disconnect (end of file or error) or a protocol failure on its side, close the socket and become inert: `poll` then does nothing.
 6. Not disturb the application's memory. For example, do not release or reset the application's temporary allocator, and use a dedicated allocator.
 7. Ignore unknown fields and answer unknown methods with `-32601`.
+8. Never send a response line longer than 16777216 bytes, counting the terminating line feed. When the serialized response to a request would exceed that, answer the same `id` with error `-32000` and a message such as "result exceeds the 16 MiB message limit" instead. The supervisor closes the connection with `protocol_error` on an over-long line, and the adapter never reconnects, so one huge result (for example `Scene.getTree` with a very large `limit`) would otherwise end the adapter for the rest of the session. (The cap on a received line does not count the line feed; the rule for sending is one byte stricter on purpose.)
 
 Adapters SHOULD apply `Scene.getTree` filters and `limit` during the scene walk, so that a request costs time and memory in proportion to what it returns.
 

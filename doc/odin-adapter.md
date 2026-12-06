@@ -190,7 +190,7 @@ Details that matter:
 
 - With `--root ID` the root node itself is part of the result. Filters apply to it like to any node.
 - `limit` and `truncated` are decided during the walk: the adapter stops as soon as one more match is known, so a huge scene does not cost a huge request.
-- The message cap is 16 MiB. A longer incoming line (a malformed request) closes the connection. As a size guide, a node with a small `props` struct encodes to about 200 bytes, so the CLI default of `--limit 200` is about 40 KB.
+- The message cap is 16 MiB. A longer incoming line (a malformed request) closes the connection. A response that would be longer is not sent: the same request id gets the error `-32000` with the message "result exceeds the 16 MiB message limit" (CLI: `adapter_error`), and the connection stays open. Lower `--limit` or shrink `props`. As a size guide, a node with a small `props` struct encodes to about 200 bytes, so the CLI default of `--limit 200` is about 40 KB.
 
 ## 5. A complete small example
 
@@ -307,13 +307,13 @@ Start with `scryport status`: the `adapter` object tells you what the supervisor
 
 | Symptom | Likely cause |
 | --- | --- |
-| `adapter.state` stays `waiting`, `wait adapter` returns `timeout` | `sp.init` was never reached or `sp.poll` is never called (the handshake is answered inside the first `poll`); the build used `-define:SCRYPORT_ADAPTER=false`; the application did not get the environment (started without `scryport launch`, or your own code clears it); a failed `connect` (for example a socket path longer than 107 bytes: use a shorter `--session` name or `TMPDIR`) |
-| `adapter.state` is `closed`, `reason` `disconnected` | The adapter gave up (write backlog over 64 MiB, a line over 16 MiB) or the application closed it with `sp.shutdown()`. The adapter does not reconnect: relaunch |
+| `adapter.state` stays `waiting`, `wait adapter` returns `timeout` | `sp.init` was never reached or `sp.poll` is never called (the handshake is answered inside the first `poll`); the build used `-define:SCRYPORT_ADAPTER=false`; the application did not get the environment (started without `scryport launch`, or your own code clears it) |
+| `adapter.state` is `closed`, `reason` `disconnected` | The adapter gave up (write backlog over 64 MiB, an incoming line over 16 MiB) or the application closed it with `sp.shutdown()`. The adapter does not reconnect: relaunch |
 | `closed`, `reason` `protocol_error` | The adapter wrote something that is not valid protocol (an encoding bug, or a mismatched copy of the package) |
 | `closed`, `reason` `version_mismatch` | The adapter reports a protocol version this scryport does not support. Update scryport or the adapter package |
 | `inspect` returns `method_not_supported` | You did not give that method what it needs (section 3). `status` lists `adapter.methods` |
 | `inspect` returns `timeout` | The application is not calling `poll` (blocked, hung, or the main loop does not reach it) |
-| `adapter_error` with code `-32000` | A state, props or metric value cannot be encoded: pointers inside the state, `rawptr`, procedures, `any`, or invalid UTF-8. Use plain data |
+| `adapter_error` with code `-32000` | A state, props or metric value cannot be encoded: pointers inside the state, `rawptr`, procedures, `any`, or invalid UTF-8. Use plain data. Or, with the message "result exceeds the 16 MiB message limit", the response was too large: lower `--limit` or shrink `props` |
 | `inspect tree` returns no nodes | Nothing matched the filters, or `scene` is built with `bounds = nil` everywhere. Run it without filters |
 | Nodes found but `click` at their centre misses | `bounds` are not in window pixels, or computed before the frame was drawn, or the window is not where the CLI thinks. Check `screen_bounds` against a screenshot |
 | Frame hitches while inspecting | A huge `--limit`, a large scene without `skip_children`, or large `props`. Keep `props` small; the adapter encodes only returned nodes |

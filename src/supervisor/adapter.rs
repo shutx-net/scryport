@@ -31,7 +31,15 @@ pub const LOG_MSG_BYTES: usize = 4096;
 /// `adapter.log` stops growing here.
 pub const LOG_CAP_BYTES: u64 = 16 * 1024 * 1024;
 /// How long a disconnect waits for the main loop to notice that the application exited.
-pub const APP_GONE_GRACE: Duration = Duration::from_millis(200);
+///
+/// The main loop needs up to one `MAIN_TICK` to see the exit, then `CAPTURE_JOIN_BOUND` to join
+/// the output captures before it sets `Phase::Exited`, so the grace covers both plus a margin
+/// (500 ms in all). A shorter grace turns `app_exited` into `adapter_not_connected` when a
+/// grandchild holds the application's stdout open. The worst case, a disconnect at the request
+/// deadline, still answers inside the CLI's read timeout of `timeout_ms + 1000`.
+pub const APP_GONE_GRACE: Duration = super::MAIN_TICK
+    .saturating_add(super::CAPTURE_JOIN_BOUND)
+    .saturating_add(Duration::from_millis(150));
 
 const GET_INFO: &str = "Application.getInfo";
 /// Bytes read from the socket per `read` call.

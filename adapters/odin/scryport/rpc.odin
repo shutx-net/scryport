@@ -21,6 +21,9 @@ when SCRYPORT_ADAPTER {
 	ERR_APP_FAILED :: -32000
 	ERR_NODE_NOT_FOUND :: -32001
 
+	// The message of the -32000 error that replaces a response over the line cap (MAX_LINE).
+	RESULT_TOO_LARGE :: "result exceeds the 16 MiB message limit"
+
 	// The methods in the order Application.getInfo lists them.
 	METHODS := [?]string {
 		"Application.getInfo",
@@ -191,6 +194,12 @@ when SCRYPORT_ADAPTER {
 		strings.write_string(&sb, `,"result":`)
 		strings.write_string(&sb, result)
 		strings.write_byte(&sb, '}')
+		if strings.builder_len(sb) + 1 > MAX_LINE {
+			// The supervisor ends the connection on a longer line, and the adapter never
+			// reconnects: answer with an error instead.
+			send_error(a, id_json, {ERR_APP_FAILED, RESULT_TOO_LARGE})
+			return
+		}
 		queue_line(a, strings.to_string(sb))
 	}
 

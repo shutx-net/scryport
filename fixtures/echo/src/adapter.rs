@@ -71,7 +71,10 @@ const ERR_PARSE: i64 = -32700;
 const ERR_INVALID_REQUEST: i64 = -32600;
 const ERR_METHOD_NOT_FOUND: i64 = -32601;
 const ERR_INVALID_PARAMS: i64 = -32602;
+const ERR_APP_FAILED: i64 = -32000;
 const ERR_NODE_NOT_FOUND: i64 = -32001;
+/// The message of the `-32000` error that replaces a response over `MAX_LINE`.
+const RESULT_TOO_LARGE: &str = "result exceeds the 16 MiB message limit";
 
 type Rpc = Result<Value, (i64, String)>;
 
@@ -645,13 +648,22 @@ impl Adapter {
                 json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
             }
         };
-        self.queue(&msg);
+        let mut bytes = line_of(&msg);
+        if bytes.len() > MAX_LINE {
+            // The supervisor ends the connection on a longer line, and the adapter never
+            // reconnects: answer with an error instead.
+            let err = json!({"jsonrpc": "2.0", "id": id,
+                "error": {"code": ERR_APP_FAILED, "message": RESULT_TOO_LARGE}});
+            bytes = line_of(&err);
+            if bytes.len() > MAX_LINE {
+                return; // even the error does not fit (a request id of nearly 16 MiB)
+            }
+        }
+        self.queue_raw(&bytes);
     }
 
     fn queue(&mut self, v: &Value) {
-        let mut bytes = serde_json::to_vec(v).unwrap_or_default();
-        bytes.push(b'\n');
-        self.queue_raw(&bytes);
+        self.queue_raw(&line_of(v));
     }
 
     fn queue_raw(&mut self, bytes: &[u8]) {
@@ -706,6 +718,13 @@ impl Adapter {
     }
 }
 
+/// A message as one line: its JSON and the line feed.
+fn line_of(v: &Value) -> Vec<u8> {
+    let mut bytes = serde_json::to_vec(v).unwrap_or_default();
+    bytes.push(b'\n');
+    bytes
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -714,11 +733,17 @@ mod tests {
 
     struct FakeView {
         nodes: Vec<Node>,
+        /// Bytes of padding in the state, to make a response of a chosen size.
+        pad: usize,
     }
 
     impl AppView for FakeView {
         fn state(&self) -> Value {
-            json!({"a": 1})
+            if self.pad == 0 {
+                json!({"a": 1})
+            } else {
+                json!({"a": 1, "pad": "x".repeat(self.pad)})
+            }
         }
         fn nodes(&self) -> Vec<Node> {
             self.nodes.clone()
@@ -915,7 +940,10 @@ mod tests {
                 buf: Vec::new(),
                 eof: false,
                 adapter,
-                view: FakeView { nodes: sample() },
+                view: FakeView {
+                    nodes: sample(),
+                    pad: 0,
+                },
                 next_id: 0,
             }
         }
@@ -1324,6 +1352,65 @@ mod tests {
             rig.poll();
         }
         assert!(rig.lines().is_empty());
+    }
+
+    /// Poll and read until a whole line has arrived (a response of megabytes takes several polls).
+    fn read_one_line(rig: &mut Rig) -> Vec<u8> {
+        for _ in 0..10_000 {
+            rig.poll();
+            rig.fill();
+            if let Some(p) = rig.buf.iter().position(|&b| b == b'\n') {
+                let mut line: Vec<u8> = rig.buf.drain(..=p).collect();
+                line.pop();
+                return line;
+            }
+        }
+        panic!("no response line");
+    }
+
+    #[test]
+    fn a_response_over_the_cap_becomes_an_error_and_keeps_the_connection() {
+        let mut rig = Rig::new(Config::default());
+        rig.handshake();
+        // Measure a small state response, then pad it to exactly MAX_LINE bytes with the line feed.
+        rig.view.pad = 1000;
+        let id = rig.req("Runtime.getState", json!({}));
+        let small = read_one_line(&mut rig);
+        assert_eq!(serde_json::from_slice::<Value>(&small).unwrap()["id"], id);
+        rig.view.pad = 1000 + (MAX_LINE - (small.len() + 1));
+        rig.req("Runtime.getState", json!({}));
+        let exact = read_one_line(&mut rig);
+        assert_eq!(
+            exact.len() + 1,
+            MAX_LINE,
+            "a line of the cap length is sent"
+        );
+        assert!(serde_json::from_slice::<Value>(&exact).unwrap()["result"].is_object());
+
+        // One byte more: the same id gets an error, and the connection stays usable.
+        rig.view.pad += 1;
+        let id = rig.req("Runtime.getState", json!({}));
+        let line = read_one_line(&mut rig);
+        let m: Value = serde_json::from_slice(&line).unwrap();
+        assert_eq!(m["id"], id);
+        assert_eq!(m["error"]["code"], ERR_APP_FAILED);
+        assert_eq!(m["error"]["message"], RESULT_TOO_LARGE);
+        assert!(m.get("result").is_none());
+        assert!(!rig.adapter.is_inert());
+        assert_eq!(rig.adapter.unsent(), 0);
+        rig.view.pad = 0;
+        let m = rig.call("Runtime.getState", json!({}));
+        assert_eq!(m["result"]["state"]["a"], 1);
+    }
+
+    #[test]
+    fn a_request_id_that_makes_even_the_error_too_long_gets_no_response() {
+        let mut rig = Rig::new(Config::default());
+        rig.handshake();
+        rig.adapter
+            .respond(json!("y".repeat(MAX_LINE)), Ok(json!({"state": 1})), None);
+        assert_eq!(rig.adapter.unsent(), 0);
+        assert!(!rig.adapter.is_inert());
     }
 
     #[test]

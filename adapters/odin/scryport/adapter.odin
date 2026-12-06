@@ -275,10 +275,13 @@ when SCRYPORT_ADAPTER {
 		}
 	}
 
-	// Appends one message (and its line feed) to the bytes waiting to be sent.
+	// Appends one message (and its line feed) to the bytes waiting to be sent. A message whose line
+	// (line feed included) would be over MAX_LINE is dropped, never sent: the supervisor ends the
+	// connection on such a line. `send_result` turns an over-long result into an error before this;
+	// only an error that is itself too long (a request id of nearly 16 MiB) is dropped here.
 	@(private)
 	queue_line :: proc(a: ^Adapter, message: string) {
-		if !a.active {
+		if !a.active || len(message) + 1 > MAX_LINE {
 			return
 		}
 		append(&a.wbuf, message)

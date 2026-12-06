@@ -740,6 +740,55 @@ when SCRYPORT_ADAPTER {
 	}
 
 	@(test)
+	a_response_over_the_cap_becomes_an_error_and_keeps_the_connection :: proc(t: ^testing.T) {
+		arena: virtual.Arena
+		context.allocator = test_arena(t, &arena)
+		defer virtual.arena_destroy(&arena)
+
+		// End to end: a state that encodes to more than 16 MiB.
+		huge := make([]byte, MAX_LINE)
+		for &ch in huge {
+			ch = 'x'
+		}
+		big_state := Test_State {
+			selected = string(huge),
+		}
+		r: Rig
+		rig_start(t, &r, full_config(), &big_state)
+		defer rig_stop(&r)
+		m := call(t, &r, "Runtime.getState")
+		testing.expect_value(t, error_code(m), ERR_APP_FAILED)
+		testing.expect_value(t, m["error"].(json.Object)["message"].(json.String), RESULT_TOO_LARGE)
+		testing.expect(t, r.a.active)
+		testing.expect_value(t, len(r.a.wbuf), 0) // nothing over the cap was queued
+		// the connection still serves requests
+		testing.expect(t, call(t, &r, "Application.getInfo")["result"] != nil)
+
+		// At the boundary: the line, line feed included, may be exactly MAX_LINE bytes long.
+		prefix := `{"jsonrpc":"2.0","id":7,"result":`
+		fill := MAX_LINE - len(prefix) - len("}\n")
+		body := string(huge[:fill])
+		b: Rig
+		rig_start(t, &b, full_config())
+		defer rig_stop(&b)
+		send_result(&b.a, "7", body)
+		testing.expect_value(t, len(b.a.wbuf), MAX_LINE)
+		clear(&b.a.wbuf)
+		send_result(&b.a, "7", string(huge[:fill + 1]))
+		msgs := take(&b.a)
+		testing.expect_value(t, len(msgs), 1)
+		testing.expect_value(t, msgs[0]["id"].(json.Integer), 7)
+		testing.expect_value(t, error_code(msgs[0]), ERR_APP_FAILED)
+		testing.expect(t, b.a.active)
+
+		// An error that cannot fit either (a request id of nearly 16 MiB) is dropped, not sent.
+		clear(&b.a.wbuf)
+		send_error(&b.a, string(huge), {ERR_APP_FAILED, "x"})
+		testing.expect_value(t, len(b.a.wbuf), 0)
+		testing.expect(t, b.a.active)
+	}
+
+	@(test)
 	connection_loss_makes_the_adapter_inert :: proc(t: ^testing.T) {
 		arena: virtual.Arena
 		context.allocator = test_arena(t, &arena)
