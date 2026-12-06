@@ -1,16 +1,17 @@
-// CliError is the uniform error type (spec-shaped struct with Value details); size is irrelevant here.
-#![allow(clippy::result_large_err)]
+#![allow(
+    clippy::result_large_err,
+    reason = "CliError is the uniform, spec-shaped error type; its size is irrelevant here"
+)]
 
-// Later phases (supervisor, input, ...) use the not-yet-called parts of these modules.
-#[allow(dead_code)]
 mod cli;
-#[allow(dead_code)]
 mod session;
-#[allow(dead_code)]
 mod supervisor;
-#[allow(dead_code)]
 mod x11;
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the only process exit: cli::run has already written the JSON line (spec §7.1, §7.2)"
+)]
 fn main() {
     std::process::exit(cli::run())
 }

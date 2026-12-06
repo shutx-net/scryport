@@ -15,6 +15,12 @@ pub fn is_verbose() -> bool {
 }
 
 /// Diagnostic output; stderr only when `--verbose` is set.
+///
+/// The only CLI stderr writer: `clippy::print_stderr` and clippy.toml enforce this (spec §7.1).
+#[expect(
+    clippy::print_stderr,
+    reason = "--verbose diagnostics are the only CLI stderr output (spec §7.1)"
+)]
 pub fn verbose(msg: impl Display) {
     if is_verbose() {
         eprintln!("scryport: {msg}");
@@ -29,6 +35,11 @@ pub fn ok_envelope(fields: Map<String, Value>) -> Value {
     Value::Object(m)
 }
 
+/// The only stdout writer; `[workspace.lints]` and clippy.toml reject every other one (spec §7.1).
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the single stdout writer (spec §7.1)"
+)]
 fn write_line(v: &Value) {
     let mut out = std::io::stdout().lock();
     let _ = writeln!(out, "{v}");
@@ -50,6 +61,13 @@ pub fn emit(result: Result<Map<String, Value>, CliError>) -> i32 {
 }
 
 /// Exit code for a response relayed from the supervisor.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "used only by emit_raw (not wired in yet) and unit tests"
+    )
+)]
 pub fn exit_code_for(v: &Value) -> i32 {
     match v.get("ok").and_then(Value::as_bool) {
         Some(true) if v.is_object() => 0,
@@ -59,6 +77,10 @@ pub fn exit_code_for(v: &Value) -> i32 {
 }
 
 /// Relay a supervisor response verbatim. Malformed responses become `internal`.
+#[expect(
+    dead_code,
+    reason = "verbatim relay of a supervisor response; not wired into any command yet"
+)]
 pub fn emit_raw(v: &Value) -> i32 {
     let valid = match v.get("ok").and_then(Value::as_bool) {
         Some(true) => v.is_object(),

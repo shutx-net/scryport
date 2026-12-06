@@ -32,9 +32,19 @@ struct Opts {
     ignore_sigterm: bool,
 }
 
-fn usage_exit(msg: String) -> ! {
+/// Report `msg` on stderr and exit with `code`; the only exit path of the fixture.
+#[expect(
+    clippy::print_stderr,
+    clippy::disallowed_methods,
+    reason = "fixture behaviour (spec §12.1): diagnostics on stderr and chosen exit codes"
+)]
+fn exit_with(code: i32, msg: impl std::fmt::Display) -> ! {
     eprintln!("scryport-echo: {msg}");
-    exit(2);
+    exit(code);
+}
+
+fn usage_exit(msg: String) -> ! {
+    exit_with(2, msg)
 }
 
 fn parse_args() -> Opts {
@@ -91,6 +101,10 @@ fn parse_args() -> Opts {
 }
 
 /// Print one JSON object per line and flush.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the event log on stdout is the fixture's interface (spec §12.1)"
+)]
 fn emit(v: Value) {
     let mut out = std::io::stdout().lock();
     let _ = writeln!(out, "{v}");
@@ -141,11 +155,13 @@ impl App {
     }
 
     fn fail(msg: impl std::fmt::Display) -> ! {
-        eprintln!("scryport-echo: {msg}");
-        exit(1);
+        exit_with(1, msg)
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "window geometry, title and override-redirect are independent fixture knobs"
+    )]
     fn create_window(
         &mut self,
         index: u32,
@@ -370,6 +386,10 @@ impl App {
 }
 
 fn run(o: Opts) -> Result<(), Box<dyn std::error::Error>> {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the fixture is an ordinary X11 client and must follow the DISPLAY scryport sets"
+    )]
     let (conn, _screen) = RustConnection::connect(None)?;
     let setup = conn.setup();
     let (min, max) = (setup.min_keycode, setup.max_keycode);
@@ -416,8 +436,7 @@ fn run(o: Opts) -> Result<(), Box<dyn std::error::Error>> {
         if let Some(ms) = o.exit_after_ms
             && now.duration_since(mapped_at) >= Duration::from_millis(ms)
         {
-            eprintln!("scryport-echo: exiting with {}", o.exit_code);
-            exit(o.exit_code);
+            exit_with(o.exit_code, format_args!("exiting with {}", o.exit_code));
         }
         if app.animate && now >= next_anim {
             app.anim_on = !app.anim_on;
@@ -435,8 +454,7 @@ fn main() {
         unsafe { libc::signal(libc::SIGTERM, libc::SIG_IGN) };
     }
     if let Some(code) = o.exit_before_window {
-        eprintln!("scryport-echo: exiting before window");
-        exit(code);
+        exit_with(code, "exiting before window");
     }
     if o.print_env {
         let vars: Map<String, Value> = std::env::vars_os()

@@ -24,6 +24,13 @@ pub enum ErrorCode {
 }
 
 impl ErrorCode {
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "exhaustive list used by the §7.2 exit-code table test"
+        )
+    )]
     pub const ALL: [ErrorCode; 16] = [
         ErrorCode::DependencyMissing,
         ErrorCode::DisplayStartFailed,

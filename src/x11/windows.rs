@@ -382,7 +382,7 @@ pub fn start(shared: &Arc<Shared>) -> Result<(), CliError> {
                 match x.conn.wait_for_event() {
                     Ok(ev) => handle_event(&shared, &x, ev),
                     Err(e) => {
-                        eprintln!("supervisor: X11 connection lost: {e}");
+                        crate::supervisor::diag(format_args!("X11 connection lost: {e}"));
                         lost(&shared);
                         return;
                     }

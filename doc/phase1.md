@@ -71,7 +71,8 @@ flowchart LR
 ### 4.1 リポジトリ構成
 
 ```
-Cargo.toml             ルートパッケージ兼 workspace
+Cargo.toml             ルートパッケージ兼 workspace（lint レベルは [workspace.lints]）
+clippy.toml            規約の機械検査（disallowed-methods）
 src/main.rs            エントリポイント
 src/cli/               コマンド定義、出力、エラー
 src/session/           セッションディレクトリ、発見、stale の掃除
@@ -83,7 +84,7 @@ fixtures/echo/         Rust 製 X11 検証アプリ（workspace メンバー）
 fixtures/raylib-odin/  Odin + raylib サンプル
 doc/                   仕様。agent-guide.md はエージェント向け利用手順書
 .github/workflows/     CI（Nix）
-flake.nix
+flake.nix              開発環境、ビルド、検査
 ```
 
 ### 4.2 依存
@@ -95,6 +96,25 @@ flake.nix
 | 開発環境 | Nix flakes で Rust、Xvfb、Mesa、Odin、raylib を提供する |
 
 `Xvfb` が見つからない場合は `dependency_missing` を返し、ヒントに導入方法を示す。
+
+### 4.3 静的検査
+
+lint のレベルはルートの `Cargo.toml` の `[workspace.lints]` に、パスで指定する規則は `clippy.toml` に置く。CI は clippy を `-D warnings` で実行する。規約の例外は `#[expect(..., reason = "...")]` で、できるだけ狭い範囲（文または関数）に付ける。
+
+| 規約 | 根拠 | 検査 |
+| --- | --- | --- |
+| stdout は JSON 1 行のみ | D6, §7.1 | `disallowed-methods` の `std::io::stdout`、`print_stdout`。書き込み箇所は `cli::output::write_line` のみ |
+| stderr は `--verbose` 時のみ | §7.1 | `print_stderr`、`dbg_macro`、`disallowed-methods` の `std::io::stderr`。書き込み箇所は `cli::output::verbose` と、supervisor の `supervisor::diag`（`supervisor.log`）のみ |
+| 終了は `main` のみ | §7.1, §7.2 | `disallowed-methods` の `std::process::exit` |
+| X11 接続はセッションのディスプレイに cookie 付きで行う | §6.1, A10 | `disallowed-methods` の `x11rb::connect`、`RustConnection::connect`（代わりに `x11::conn::connect` を使う） |
+| 子プロセスの起動箇所 | §5.4 | `disallowed-methods` の `std::process::Command::spawn`（メインスレッドからの起動自体はレビューで確認する） |
+| `unsafe` ブロックには `SAFETY` コメントを付ける | — | `undocumented_unsafe_blocks` |
+| Rust の書式 | — | rustfmt（`checks.fmt`、`cargo fmt --check`） |
+| Nix の書式（flake の formatter は nixfmt） | — | `checks.nixfmt` |
+| GitHub Actions のワークフロー | — | `checks.actionlint`（`run:` は shellcheck でも検査） |
+| `ci/` のシェルスクリプト | — | `checks.shellcheck` |
+
+CI の `nix flake check -L` はこれらの flake の検査をすべて実行する。
 
 ## 5. セッション
 
@@ -138,7 +158,7 @@ stateDiagram-v2
 
 - 対象アプリは独立したプロセスグループで起動する。停止時はグループに SIGTERM を送り、3 秒（暫定）待って残っていれば SIGKILL を送る。
 - その後 Xvfb を停止し、セッションディレクトリを削除する。
-- supervisor が強制終了された場合に備え、子プロセスには親の終了で SIGKILL が届く設定（`PR_SET_PDEATHSIG`）を付ける。この設定は子を起動したスレッドの終了で発火するため、子の起動は supervisor の存続中ずっと生きているスレッドから行う。
+- supervisor が強制終了された場合に備え、子プロセスには親の終了で SIGKILL が届く設定（`PR_SET_PDEATHSIG`）を付ける。この設定は子を起動したスレッドの終了で発火するため、子の起動は supervisor の存続中ずっと生きているスレッドから行う。（子を起動できる箇所は §4.3 で検査）
 - CLI は実行のたびに、supervisor が存在しないセッションディレクトリ（stale）を検出して掃除する。PID の再利用による誤判定を避けるため、PID と起動時刻の両方で照合する。
 - 制限: プロセスグループから離脱する孫プロセスは回収できない。必要になれば cgroup の利用を検討する。
 
@@ -179,8 +199,8 @@ stateDiagram-v2
 
 ### 7.1 共通規約
 
-- stdout には JSON オブジェクトを 1 つだけ出力する。成功時も失敗時も同じである。
-- stderr には通常何も出力しない。`--verbose` を付けたときだけ診断ログを出す。
+- stdout には JSON オブジェクトを 1 つだけ出力する。成功時も失敗時も同じである。（§4.3 で検査）
+- stderr には通常何も出力しない。`--verbose` を付けたときだけ診断ログを出す。（§4.3 で検査）
 - 時間の単位はすべてミリ秒とする（`--idle-timeout` のみ秒）。
 - すべてのコマンドが `--timeout <ms>` を受け付ける。既定は `launch` と `wait` が 10000、その他が 5000。期限を過ぎたら必ず `timeout` を返して終了する。`launch` が期限を過ぎた場合はセッションを残さない。
 - 座標が画面外の場合は、入力を送らずに `out_of_bounds` を返す。

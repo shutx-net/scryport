@@ -1,0 +1,9 @@
+# Path-based rules. Lint levels live in Cargo.toml [workspace.lints].
+disallowed-methods = [
+    { path = "std::io::stdout", reason = "stdout carries exactly one JSON object (spec D6, 7.1); write it only via cli::output::emit" },
+    { path = "std::io::stderr", reason = "stderr stays empty unless --verbose (spec 7.1); use cli::output::verbose, or supervisor::diag in the supervisor" },
+    { path = "std::process::exit", reason = "cli::run returns the exit code after the JSON line is written; only main exits (spec 7.1, 7.2)" },
+    { path = "x11rb::connect", reason = "reads the host's DISPLAY/XAUTHORITY; use crate::x11::conn::connect, which authenticates to the session display with its cookie (spec 6.1, A10)" },
+    { path = "x11rb::rust_connection::RustConnection::connect", reason = "reads the host's DISPLAY/XAUTHORITY; use crate::x11::conn::connect, which authenticates to the session display with its cookie (spec 6.1, A10)" },
+    { path = "std::process::Command::spawn", reason = "children are spawned only by supervisor::process (main thread, PR_SET_PDEATHSIG) and by cli::launch for the supervisor itself (spec 5.4)" },
+]

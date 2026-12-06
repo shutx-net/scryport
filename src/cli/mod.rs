@@ -261,7 +261,9 @@ pub fn run() -> i32 {
             ..
         }) => {
             // The supervisor has no terminal: panics must reach supervisor.log.
-            std::panic::set_hook(Box::new(|info| eprintln!("supervisor panic: {info}")));
+            std::panic::set_hook(Box::new(|info| {
+                crate::supervisor::diag(format_args!("panic: {info}"));
+            }));
             return crate::supervisor::run(dir, ready_fd);
         }
         Ok(cli) => run_parsed(cli),

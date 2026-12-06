@@ -2,7 +2,8 @@
 //!
 //! Every spawn here MUST be called from the supervisor's main thread: PR_SET_PDEATHSIG fires when
 //! the thread that created the child exits, and only the main thread lives as long as the
-//! supervisor (spec §5.4).
+//! supervisor (spec §5.4). clippy.toml's `disallowed-methods` confines `Command::spawn` to this
+//! module and `cli::launch`; the main-thread requirement itself is still checked by review.
 use super::LaunchConfig;
 use super::logs;
 use crate::cli::error::{CliError, ErrorCode};
@@ -189,6 +190,10 @@ pub fn spawn_xvfb(
             child_setup(parent)
         });
     }
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "spawned from the supervisor's main thread with PR_SET_PDEATHSIG (spec §5.4)"
+    )]
     let mut child = cmd
         .spawn()
         .map_err(|e| xvfb_failure(paths, format!("cannot start Xvfb: {e}")))?;
@@ -368,6 +373,10 @@ pub fn spawn_app(
             child_setup(parent)
         });
     }
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "spawned from the supervisor's main thread with PR_SET_PDEATHSIG (spec §5.4)"
+    )]
     let mut child = cmd.spawn().map_err(|e| {
         CliError::new(
             ErrorCode::AppStartFailed,

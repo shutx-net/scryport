@@ -57,7 +57,13 @@ pub fn launch_json_path(paths: &SessionPaths) -> PathBuf {
     paths.dir.join("launch.json")
 }
 
-fn diag(msg: impl std::fmt::Display) {
+/// The supervisor's only diagnostic writer: its stderr is `supervisor.log`. `[workspace.lints]`
+/// and clippy.toml reject every other stderr write.
+#[expect(
+    clippy::print_stderr,
+    reason = "the supervisor's stderr is supervisor.log (cli::launch redirects it)"
+)]
+pub(crate) fn diag(msg: impl std::fmt::Display) {
     eprintln!("supervisor[{}]: {msg}", std::process::id());
 }
 
