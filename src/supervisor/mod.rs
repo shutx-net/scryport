@@ -3,6 +3,7 @@
 //! It owns Xvfb, an authenticated X11 connection and the application, serves the control
 //! socket and tears everything down on stop, idle timeout or signals. All children are spawned
 //! from the main thread (see `process`).
+pub mod adapter;
 pub mod handlers;
 pub mod logs;
 pub mod process;
@@ -142,6 +143,14 @@ impl Sup {
             m.xvfb_pid = Some(xvfb_pid);
             m.xvfb_start_ticks = proc_start_ticks(xvfb_pid);
         });
+
+        // The adapter socket exists before the application starts, so an adapter can connect
+        // right away (phase2 §4). A failure to bind fails the launch.
+        let debug_listener = adapter::bind(&self.paths)
+            .map_err(|e| CliError::internal(format!("cannot bind debug socket: {e}")))?;
+        let handle = adapter::start(debug_listener, self.shared.clone())
+            .map_err(|e| CliError::internal(format!("cannot start the adapter thread: {e}")))?;
+        let _ = self.shared.adapter.set(handle);
 
         let mut app = process::spawn_app(cfg, display, &self.paths)?;
         let app_pid = app.pid();
@@ -291,6 +300,9 @@ impl Sup {
                         exit_code: code,
                         signal: sig,
                     });
+                    if let Some(a) = self.shared.adapter.get() {
+                        a.close_connection();
+                    }
                 }
                 Event::None => {}
             }

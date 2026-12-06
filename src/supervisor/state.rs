@@ -1,4 +1,5 @@
 //! State shared between the supervisor's main thread and its connection threads.
+use super::adapter::{AdapterHandle, AdapterStatus};
 use super::logs;
 use crate::cli::error::{CliError, ErrorCode};
 use crate::session::dir::SessionPaths;
@@ -58,6 +59,8 @@ pub struct Inner {
     pub tracker_lost: bool,
     /// Number of the next default screenshot file.
     pub shot_counter: u32,
+    /// The Debug Adapter state machine (phase2 §4.1); every change notifies the condvar.
+    pub adapter: AdapterStatus,
 }
 
 pub struct Shared {
@@ -69,6 +72,8 @@ pub struct Shared {
     /// Set once the capture threads exist.
     pub stdout_truncated: OnceLock<Arc<AtomicBool>>,
     pub stderr_truncated: OnceLock<Arc<AtomicBool>>,
+    /// Set once the adapter thread runs (before the application starts).
+    pub adapter: OnceLock<AdapterHandle>,
 }
 
 impl Shared {
@@ -88,11 +93,13 @@ impl Shared {
                 table: Table::default(),
                 tracker_lost: false,
                 shot_counter: 1,
+                adapter: AdapterStatus::default(),
             }),
             cv: Condvar::new(),
             input: Mutex::new(()),
             stdout_truncated: OnceLock::new(),
             stderr_truncated: OnceLock::new(),
+            adapter: OnceLock::new(),
         })
     }
 
@@ -167,6 +174,22 @@ impl Shared {
         };
         self.persist(&g);
         self.cv.notify_all();
+    }
+
+    /// Change the adapter status and wake every waiter.
+    pub fn update_adapter(&self, f: impl FnOnce(&mut AdapterStatus)) {
+        let mut g = self.lock();
+        f(&mut g.adapter);
+        self.cv.notify_all();
+    }
+
+    /// Wait up to `grace` for the application (or the display) to be gone, then return the
+    /// phase. A closing adapter connection is noticed before the main loop reaps the app.
+    pub fn wait_app_gone(&self, grace: Duration) -> Phase {
+        let g = self.wait_for(self.lock(), grace, |i| {
+            !matches!(i.phase, Phase::Starting | Phase::Running)
+        });
+        g.phase
     }
 
     pub fn request_stop(&self) {

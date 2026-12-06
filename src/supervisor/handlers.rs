@@ -1,4 +1,5 @@
 //! Request handlers served on the control socket.
+use super::adapter::{self, AdapterState, CloseReason};
 use super::logs;
 use super::state::{Phase, Shared};
 use crate::cli::error::{CliError, ErrorCode};
@@ -28,6 +29,7 @@ pub fn handle(shared: &Shared, req: &Request) -> Value {
         "wait_window" => wait_window(shared, &req.args, req.timeout_ms),
         "wait_stable" => wait_stable(shared, &req.args, req.timeout_ms),
         "wait_exit" => wait_exit(shared, req.timeout_ms),
+        "wait_adapter" => wait_adapter(shared, req.timeout_ms),
         "resize" => resize(shared, &req.args, req.timeout_ms),
         "move" => move_cmd(shared, &req.args, deadline),
         "click" => click(shared, &req.args, deadline),
@@ -82,6 +84,7 @@ fn status(shared: &Shared) -> Result<Value, CliError> {
         },
         "idle_timeout_s": m.idle_timeout_s,
         "started_at_ms": m.started_at_ms,
+        "adapter": adapter::status_json(&g.adapter),
     }))
 }
 
@@ -363,6 +366,60 @@ fn wait_exit(shared: &Shared, timeout_ms: u64) -> Result<Value, CliError> {
             format!("the application did not exit within {timeout_ms} ms"),
         )
         .hint("increase --timeout, or stop it with: scryport stop")
+        .details(json!({"timeout_ms": timeout_ms}))),
+    }
+}
+
+/// Error for an application that is gone while waiting for the adapter.
+fn adapter_wait_app_gone(shared: &Shared, phase: Phase) -> Option<CliError> {
+    match phase {
+        Phase::Exited { exit_code, signal } => Some(shared.app_exit_error(
+            "the application exited while waiting for the Debug Adapter",
+            exit_code,
+            signal,
+        )),
+        Phase::DisplayLost => Some(super::state::display_lost_error()),
+        Phase::Starting | Phase::Running => None,
+    }
+}
+
+fn wait_adapter(shared: &Shared, timeout_ms: u64) -> Result<Value, CliError> {
+    // Order: session, application state, adapter state (phase2 §7.3).
+    shared.require_running()?;
+    let g = shared.wait_for(shared.lock(), Duration::from_millis(timeout_ms), |i| {
+        i.adapter.state != AdapterState::Waiting
+            || !matches!(i.phase, Phase::Starting | Phase::Running)
+    });
+    if let Some(e) = adapter_wait_app_gone(shared, g.phase) {
+        return Err(e);
+    }
+    let status = g.adapter.clone();
+    let session = g.meta.name.clone();
+    drop(g);
+    match (status.state, status.reason) {
+        (AdapterState::Connected, _) => Ok(json!({
+            "ok": true,
+            "session": session,
+            "adapter": adapter::status_json(&status),
+        })),
+        (AdapterState::Closed, Some(CloseReason::VersionMismatch)) => Err(
+            adapter::version_mismatch_error(status.info.as_ref().map_or(0, |i| i.protocol)),
+        ),
+        (AdapterState::Closed, reason) => {
+            if reason == Some(CloseReason::Disconnected) {
+                // The connection ends before the main loop notices that the application exited.
+                let phase = shared.wait_app_gone(adapter::APP_GONE_GRACE);
+                if let Some(e) = adapter_wait_app_gone(shared, phase) {
+                    return Err(e);
+                }
+            }
+            Err(adapter::not_connected_error(AdapterState::Closed, reason))
+        }
+        (AdapterState::Waiting, _) => Err(CliError::new(
+            ErrorCode::Timeout,
+            format!("no Debug Adapter connected within {timeout_ms} ms"),
+        )
+        .hint("the application may not embed a Debug Adapter, or has not started it yet; increase --timeout")
         .details(json!({"timeout_ms": timeout_ms}))),
     }
 }

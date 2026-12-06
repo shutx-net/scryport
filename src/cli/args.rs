@@ -228,6 +228,8 @@ pub enum WaitCommand {
     },
     /// Wait for the application to exit
     Exit,
+    /// Wait until the Debug Adapter is connected
+    Adapter,
 }
 
 #[cfg(test)]
@@ -520,6 +522,12 @@ mod tests {
             cmd(&["wait", "exit"]),
             Command::Wait {
                 what: WaitCommand::Exit
+            }
+        ));
+        assert!(matches!(
+            cmd(&["wait", "adapter"]),
+            Command::Wait {
+                what: WaitCommand::Adapter
             }
         ));
     }

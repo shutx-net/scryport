@@ -152,6 +152,9 @@ fn dispatch(cli: &Cli, ctx: &Ctx) -> Result<Map<String, Value>, CliError> {
         Command::Wait {
             what: WaitCommand::Exit,
         } => lifecycle::call_session(ctx, "wait_exit", json!({})),
+        Command::Wait {
+            what: WaitCommand::Adapter,
+        } => lifecycle::call_session(ctx, "wait_adapter", json!({})),
         Command::Resize {
             width,
             height,
