@@ -1,6 +1,9 @@
 //! Shared integration-test harness. Every harness owns a short private XDG_RUNTIME_DIR under /tmp
 //! (the control socket path must fit into sun_path) and a unique session name.
-#![allow(dead_code)]
+#![allow(
+    dead_code,
+    reason = "each integration-test crate uses a different subset of the shared harness"
+)]
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::process::Command;

@@ -145,7 +145,10 @@ impl App {
         exit(1);
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "window geometry, title and override-redirect are independent fixture knobs"
+    )]
     fn create_window(
         &mut self,
         index: u32,

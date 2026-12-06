@@ -8,6 +8,9 @@ publish = false
 name = "scryport-echo"
 path = "src/main.rs"
 
+[lints]
+workspace = true
+
 [dependencies]
 x11rb = "0.14"
 serde_json = "1"

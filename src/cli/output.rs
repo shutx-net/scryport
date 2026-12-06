@@ -50,6 +50,13 @@ pub fn emit(result: Result<Map<String, Value>, CliError>) -> i32 {
 }
 
 /// Exit code for a response relayed from the supervisor.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "used only by emit_raw (not wired in yet) and unit tests"
+    )
+)]
 pub fn exit_code_for(v: &Value) -> i32 {
     match v.get("ok").and_then(Value::as_bool) {
         Some(true) if v.is_object() => 0,
@@ -59,6 +66,10 @@ pub fn exit_code_for(v: &Value) -> i32 {
 }
 
 /// Relay a supervisor response verbatim. Malformed responses become `internal`.
+#[expect(
+    dead_code,
+    reason = "verbatim relay of a supervisor response; not wired into any command yet"
+)]
 pub fn emit_raw(v: &Value) -> i32 {
     let valid = match v.get("ok").and_then(Value::as_bool) {
         Some(true) => v.is_object(),

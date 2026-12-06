@@ -8,6 +8,15 @@ publish = false
 members = [".", "fixtures/echo"]
 resolver = "3"
 
+# Single place for Rust lint levels; path-based rules live in clippy.toml.
+[workspace.lints.clippy]
+allow_attributes_without_reason = "warn"
+todo = "warn"
+unimplemented = "warn"
+
+[lints]
+workspace = true
+
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
