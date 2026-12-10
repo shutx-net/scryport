@@ -1,0 +1,15 @@
+{
+  "scenario": 1,
+  "name": "raylib-select",
+  "description": "The raylib fixture: the initial scene and the scene after selecting the gamma cube.",
+  "launch": ["--width", "800", "--height", "600", "--timeout", "30000", "--", "scryport-raylib-odin"],
+  "steps": [
+    {"run": ["wait", "adapter"]},
+    {"run": ["wait", "frames", "--count", "10"]},
+    {"expect_screenshot": "raylib-select/initial.png"},
+    {"run": ["click", "545", "287"]},
+    {"run": ["wait", "frames"]},
+    {"run": ["inspect", "state", "--pointer", "/selected"], "expect": {"/state": "cube-2"}},
+    {"expect_screenshot": "raylib-select/selected.png"}
+  ]
+}

@@ -1,0 +1,15 @@
+{
+  "scenario": 1,
+  "name": "echo-basic",
+  "description": "The echo fixture: the initial screen, the screen after a click and after a key.",
+  "launch": ["--width", "800", "--height", "600", "--", "scryport-echo", "--title", "scryport-visual"],
+  "steps": [
+    {"expect_screenshot": "echo-basic/initial.png"},
+    {"run": ["click", "100", "100"]},
+    {"expect_screenshot": "echo-basic/clicked.png"},
+    {"run": ["windows"], "expect": {"/windows/0/width": 640, "/windows/0/height": 480}},
+    {"run": ["key", "a"]},
+    {"expect_screenshot": "echo-basic/key.png"},
+    {"run": ["logs", "--stream", "stdout"], "expect": {"/stdout/truncated": false}}
+  ]
+}

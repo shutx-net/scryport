@@ -179,6 +179,19 @@ fn parse_window_arg(args: &Value) -> Result<Option<u32>, CliError> {
     }
 }
 
+/// The optional `masks` argument: an array of `{x, y, width, height}` objects; absent or null
+/// means none.
+fn parse_masks_arg(args: &Value) -> Result<Vec<Rect>, CliError> {
+    match args.get("masks") {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Array(list)) => list
+            .iter()
+            .map(|m| crate::visual::diff::mask_from_json(m).map_err(CliError::usage))
+            .collect(),
+        Some(_) => Err(CliError::usage("invalid argument 'masks'")),
+    }
+}
+
 fn no_such_window(id: u32) -> CliError {
     CliError::new(
         ErrorCode::WindowNotFound,
@@ -328,6 +341,7 @@ fn wait_stable(shared: &Shared, args: &Value, timeout_ms: u64) -> Result<Value, 
     shared.require_running()?;
     let x = x_conn(shared)?;
     let window = parse_window_arg(args)?;
+    let masks = parse_masks_arg(args)?;
     let quiet = Duration::from_millis(arg_u64(args, "quiet_ms", 300)?);
     let start = Instant::now();
     let deadline = start + Duration::from_millis(timeout_ms);
@@ -351,7 +365,7 @@ fn wait_stable(shared: &Shared, args: &Value, timeout_ms: u64) -> Result<Value, 
             Err(e) => return Err(e),
         }
         let rect = region_for(shared, &x, window)?;
-        let h = capture::capture_hash(&x, rect)?;
+        let h = capture::capture_hash(&x, rect, &masks)?;
         let now = Instant::now();
         if last_hash != Some(h) {
             last_hash = Some(h);

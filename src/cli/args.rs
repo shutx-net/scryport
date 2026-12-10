@@ -1,3 +1,5 @@
+use crate::visual::diff::{DEFAULT_MAX_DIFF_PIXELS, DEFAULT_THRESHOLD, parse_mask};
+use crate::x11::capture::Rect;
 use clap::{Parser, Subcommand, ValueEnum, value_parser};
 use std::path::PathBuf;
 
@@ -11,7 +13,8 @@ pub struct Cli {
     /// Session name (default: $SCRYPORT_SESSION or "default")
     #[arg(long, global = true)]
     pub session: Option<String>,
-    /// Command timeout in milliseconds (default: 10000 for launch/wait, 5000 otherwise)
+    /// Command timeout in milliseconds (default: 10000 for launch/wait, 600000 for test, 5000
+    /// otherwise)
     #[arg(long, global = true)]
     pub timeout: Option<u64>,
     /// Print diagnostics to stderr
@@ -205,6 +208,41 @@ pub enum Command {
         #[command(subcommand)]
         what: InspectCommand,
     },
+    /// Compare two PNG images
+    Compare {
+        /// The reference image (a baseline, or an earlier screenshot)
+        expected: PathBuf,
+        /// The image to check
+        actual: PathBuf,
+        /// A pixel differs when its largest channel difference is greater than this (0-255)
+        #[arg(long, default_value_t = DEFAULT_THRESHOLD)]
+        threshold: u8,
+        /// The images match when at most this many pixels differ
+        #[arg(long, default_value_t = DEFAULT_MAX_DIFF_PIXELS)]
+        max_diff_pixels: u64,
+        /// Rectangle that is not compared (repeatable)
+        #[arg(long = "mask", value_name = "X,Y,W,H", value_parser = parse_mask, allow_hyphen_values = true)]
+        mask: Vec<Rect>,
+        /// Write an image of the differences here
+        #[arg(long, value_name = "PATH")]
+        diff: Option<PathBuf>,
+    },
+    /// Run scenario files (regression tests)
+    Test {
+        /// Scenario files, or directories whose *.json files are run in name order
+        #[arg(required = true, value_name = "SCENARIO")]
+        scenarios: Vec<PathBuf>,
+        /// Directory for logs, screenshots and report.json
+        #[arg(long, value_name = "DIR", default_value = "scryport-artifacts")]
+        artifacts: PathBuf,
+        /// Directory that relative baseline paths are resolved against (default: the
+        /// directory of each scenario file)
+        #[arg(long, value_name = "DIR")]
+        baselines: Option<PathBuf>,
+        /// Write the baselines that are missing or do not match
+        #[arg(long)]
+        update_baselines: bool,
+    },
     /// Print the version
     Version,
     /// Internal: run the detached session supervisor
@@ -230,6 +268,10 @@ pub enum WaitCommand {
         quiet_ms: u64,
         #[arg(long, value_parser = parse_window_id)]
         window: Option<WindowId>,
+        /// Rectangle that is ignored (repeatable); with --window, relative to the top-left of the
+        /// captured part of the window (the `origin` of `screenshot --window`)
+        #[arg(long = "mask", value_name = "X,Y,W,H", value_parser = parse_mask, allow_hyphen_values = true)]
+        mask: Vec<Rect>,
     },
     /// Wait for the application to exit
     Exit,
@@ -558,7 +600,8 @@ mod tests {
             Command::Wait {
                 what: WaitCommand::Stable {
                     quiet_ms: 100,
-                    window: Some(WindowId(1))
+                    window: Some(WindowId(1)),
+                    ..
                 }
             }
         ));
@@ -567,7 +610,8 @@ mod tests {
             Command::Wait {
                 what: WaitCommand::Stable {
                     quiet_ms: 300,
-                    window: None
+                    window: None,
+                    ..
                 }
             }
         ));
@@ -583,6 +627,180 @@ mod tests {
                 what: WaitCommand::Adapter
             }
         ));
+    }
+
+    #[test]
+    fn wait_stable_masks() {
+        match cmd(&["wait", "stable"]) {
+            Command::Wait {
+                what: WaitCommand::Stable { mask, .. },
+            } => assert!(mask.is_empty()),
+            c => panic!("{c:?}"),
+        }
+        match cmd(&[
+            "wait", "stable", "--mask", "1,2,3,4", "--mask", "0,0,5,6", "--window", "0x1",
+        ]) {
+            Command::Wait {
+                what: WaitCommand::Stable { mask, window, .. },
+            } => {
+                assert_eq!(window, Some(WindowId(1)));
+                assert_eq!(mask.len(), 2);
+                assert_eq!(
+                    (mask[0].x, mask[0].y, mask[0].width, mask[0].height),
+                    (1, 2, 3, 4)
+                );
+                assert_eq!((mask[1].x, mask[1].width), (0, 5));
+            }
+            c => panic!("{c:?}"),
+        }
+        for bad in ["1,2,3", "-1,0,1,1", "0,0,0,1", "x"] {
+            assert_eq!(
+                kind(&["wait", "stable", "--mask", bad]),
+                ErrorKind::ValueValidation,
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn compare_defaults_and_options() {
+        match cmd(&["compare", "a.png", "b.png"]) {
+            Command::Compare {
+                expected,
+                actual,
+                threshold,
+                max_diff_pixels,
+                mask,
+                diff,
+            } => {
+                assert_eq!(expected, PathBuf::from("a.png"));
+                assert_eq!(actual, PathBuf::from("b.png"));
+                assert_eq!((threshold, max_diff_pixels), (0, 0));
+                assert!(mask.is_empty());
+                assert_eq!(diff, None);
+            }
+            c => panic!("{c:?}"),
+        }
+        match cmd(&[
+            "compare",
+            "a.png",
+            "b.png",
+            "--threshold",
+            "255",
+            "--max-diff-pixels",
+            "99",
+            "--mask",
+            "10,20,30,40",
+            "--mask",
+            "0,0,1,1",
+            "--diff",
+            "d.png",
+        ]) {
+            Command::Compare {
+                threshold,
+                max_diff_pixels,
+                mask,
+                diff,
+                ..
+            } => {
+                assert_eq!((threshold, max_diff_pixels), (255, 99));
+                // repeated masks keep their order
+                assert_eq!(mask.len(), 2);
+                assert_eq!(
+                    (mask[0].x, mask[0].y, mask[0].width, mask[0].height),
+                    (10, 20, 30, 40)
+                );
+                assert_eq!((mask[1].x, mask[1].width), (0, 1));
+                assert_eq!(diff, Some(PathBuf::from("d.png")));
+            }
+            c => panic!("{c:?}"),
+        }
+    }
+
+    #[test]
+    fn test_command_parses_scenarios_and_artifacts() {
+        match cmd(&["test", "a.json", "dir"]) {
+            Command::Test {
+                scenarios,
+                artifacts,
+                baselines,
+                update_baselines,
+            } => {
+                assert_eq!(scenarios, [PathBuf::from("a.json"), PathBuf::from("dir")]);
+                assert_eq!(artifacts, PathBuf::from("scryport-artifacts"));
+                assert_eq!(baselines, None);
+                assert!(!update_baselines);
+            }
+            c => panic!("{c:?}"),
+        }
+        match cmd(&["test", "--artifacts", "out", "a.json"]) {
+            Command::Test {
+                scenarios,
+                artifacts,
+                ..
+            } => {
+                assert_eq!(scenarios, [PathBuf::from("a.json")]);
+                assert_eq!(artifacts, PathBuf::from("out"));
+            }
+            c => panic!("{c:?}"),
+        }
+        match cmd(&["test", "a.json", "--baselines", "b", "--update-baselines"]) {
+            Command::Test {
+                baselines,
+                update_baselines,
+                ..
+            } => {
+                assert_eq!(baselines, Some(PathBuf::from("b")));
+                assert!(update_baselines);
+            }
+            c => panic!("{c:?}"),
+        }
+        assert_eq!(
+            kind(&["test", "a.json", "--baselines"]),
+            ErrorKind::InvalidValue
+        );
+        assert_eq!(kind(&["test"]), ErrorKind::MissingRequiredArgument);
+        assert_eq!(
+            kind(&["test", "--artifacts", "out"]),
+            ErrorKind::MissingRequiredArgument
+        );
+        // the global flags apply to `test`
+        let c = parse(&["test", "a.json", "--timeout", "9", "--session", "s"]).unwrap();
+        assert_eq!((c.timeout, c.session.as_deref()), (Some(9), Some("s")));
+    }
+
+    #[test]
+    fn compare_rejects_bad_values() {
+        assert_eq!(
+            kind(&["compare", "a.png"]),
+            ErrorKind::MissingRequiredArgument
+        );
+        assert_eq!(
+            kind(&["compare", "a.png", "b.png", "--threshold", "256"]),
+            ErrorKind::ValueValidation
+        );
+        assert_eq!(
+            kind(&["compare", "a.png", "b.png", "--threshold", "-1"]),
+            ErrorKind::UnknownArgument
+        );
+        assert_eq!(
+            kind(&["compare", "a.png", "b.png", "--max-diff-pixels", "x"]),
+            ErrorKind::ValueValidation
+        );
+        for bad in [
+            "1,2,3",
+            "1,2,3,4,5",
+            "-1,0,1,1",
+            "0,0,0,1",
+            "0,0,1,0",
+            "a,b,c,d",
+        ] {
+            assert_eq!(
+                kind(&["compare", "a.png", "b.png", "--mask", bad]),
+                ErrorKind::ValueValidation,
+                "{bad}"
+            );
+        }
     }
 
     #[test]

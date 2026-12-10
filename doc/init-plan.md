@@ -2,7 +2,7 @@
 
 > Status: Draft / Exploratory
 > 
-> 本書は構想の記録であり、今後の調査および設計議論の起点とする。Phase 1 で確定した仕様と技術選定は [phase1.md](./phase1.md) に、Phase 2 の Debug Protocol の仕様は [phase2.md](./phase2.md) に定める。Phase 3 以降は暫定。
+> 本書は構想の記録であり、今後の調査および設計議論の起点とする。Phase 1 で確定した仕様と技術選定は [phase1.md](./phase1.md) に、Phase 2 の Debug Protocol の仕様は [phase2.md](./phase2.md) に、Phase 3 の Visual Testing の仕様は [phase3.md](./phase3.md) に定める。Phase 4 以降は暫定。
 
 ## 1. 背景
 
@@ -85,9 +85,11 @@ CLI を主要インターフェースとし、AI エージェントからの利�
 
 内部検査機能のコマンド（`inspect state` / `tree` / `node` / `metrics`、`wait adapter`、`wait frames`）は [phase2.md](./phase2.md) で定めた。
 
+画像の比較（`compare`）と操作シーケンスの実行（`test`）、`wait stable --mask` は [phase3.md](./phase3.md) で定めた。
+
 ## 7. Debug Protocol の構想
 
-トランスポート（JSON-RPC 2.0 と Unix Domain Socket）、ハンドシェイク、capability negotiation、および Phase 2 で実装するメソッド（`Application.getInfo`、`Runtime.getState`、`Scene.getTree`、`Scene.getNode`、`Renderer.getMetrics`、`Renderer.waitFrames`）は [phase2.md](./phase2.md) で定めた。下表のうち残りのメソッドとイベント形式は、Phase 3 以降の案である。
+トランスポート（JSON-RPC 2.0 と Unix Domain Socket）、ハンドシェイク、capability negotiation、および Phase 2 で実装するメソッド（`Application.getInfo`、`Runtime.getState`、`Scene.getTree`、`Scene.getNode`、`Renderer.getMetrics`、`Renderer.waitFrames`）は [phase2.md](./phase2.md) で定めた。下表のうち残りのメソッドとイベント形式は、Phase 4 以降の案である（Phase 3 では扱わない。[phase3.md](./phase3.md) §3.2）。
 
 | メソッド（案） | 機能 |
 | --- | --- |
@@ -137,7 +139,7 @@ Odin で実装される 3D ソースコードグラフ可視化アプリケー�
 
 ## 9. 技術スタックの候補
 
-Phase 1 の技術選定（Rust、Linux、X11 / Xvfb、XTEST、ソフトウェアレンダリング、Nix flakes）は [phase1.md](./phase1.md) で確定した。Phase 2 の技術選定（Unix Domain Socket、JSON-RPC 2.0、Odin ネイティブの Adapter）は [phase2.md](./phase2.md) で確定した。Phase 3 以降については次を候補とする。
+Phase 1 の技術選定（Rust、Linux、X11 / Xvfb、XTEST、ソフトウェアレンダリング、Nix flakes）は [phase1.md](./phase1.md) で確定した。Phase 2 の技術選定（Unix Domain Socket、JSON-RPC 2.0、Odin ネイティブの Adapter）は [phase2.md](./phase2.md) で確定した。Phase 3 は新しい技術を加えていない（[phase3.md](./phase3.md) P3-D2）。Phase 4 以降については次を候補とする。
 
 | 項目 | 候補 |
 | --- | --- |
@@ -159,19 +161,19 @@ Wayland ネイティブアプリケーションや GPU アクセラレーショ�
 | --- | --- | --- |
 | 1 — Desktop Harness（[仕様](./phase1.md)） | Linux 上の仮想ディスプレイ、プロセス管理、画面取得、入力操作 | 対象アプリケーションを変更せず、AI エージェントが一連の GUI 操作を実行できる |
 | 2 — Debug Protocol（[仕様](./phase2.md)） | IPC、プロトコル設計、Odin Adapter | 外部操作に加えて、対象アプリケーションの内部状態を取得できる |
-| 3 — Visual Testing | 画像差分、操作シーケンス、回帰テスト、CI 連携 | 再現可能な GUI 検証を自動化できる |
+| 3 — Visual Testing（[仕様](./phase3.md)） | 画像差分、操作シーケンス、回帰テスト、CI 連携 | 再現可能な GUI 検証を自動化できる |
 | 4 — Extension | Wayland、他 OS、言語別 Adapter、MCP | 必要性に応じて対応範囲を拡大する |
 
 ## 12. 今後の検討事項
 
-Phase 1 と Phase 2 で決定した事項を除き、少なくとも以下を調査・議論する。
+Phase 1〜3 で決定した事項を除き、少なくとも以下を調査・議論する。
 
 - 既存の GUI 自動化ツール、ヘッドレスコンポジタ、アクセシビリティ API、GPU デバッガー、AI 向けデスクトップ操作基盤との比較と差別化。
 - GPU アクセラレーション、Vulkan、ヘッドレス Wayland への対応。
 - Debug Protocol のイベント通知とバイナリデータ転送の設計。
 - Adapter の言語間の互換性（C ABI 等）と、言語ごとの実装コスト。
 - アクセシビリティツリーと独自シーングラフの共通化の可否、フレームワーク固有の拡張方法。
-- 画像比較の許容誤差、アニメーション、時刻、乱数シード、フォントや描画環境の再現性。
+- 時刻と乱数シードの制御、システムのフォントで文字を描くアプリでの描画環境の再現性（画像比較の許容誤差とアニメーションの扱いは [phase3.md](./phase3.md) で定めた）。
 - AI エージェントへの画像・構造化データの受け渡し、操作回数やトークン消費の評価。
 - 配布方式とライセンス。
 

@@ -78,7 +78,7 @@ fn tree_args(
 }
 
 /// RFC 6901: a pointer is empty (the whole document) or starts with `/`.
-fn check_pointer(p: &str) -> Result<(), CliError> {
+pub(super) fn check_pointer(p: &str) -> Result<(), CliError> {
     if p.is_empty() || p.starts_with('/') {
         return Ok(());
     }

@@ -25,6 +25,10 @@ pub enum ErrorCode {
     MethodNotSupported,
     NodeNotFound,
     AdapterError,
+    ImageMismatch,
+    ExpectMismatch,
+    TestFailed,
+    TestError,
 }
 
 impl ErrorCode {
@@ -35,7 +39,7 @@ impl ErrorCode {
             reason = "exhaustive list used by the §7.2 exit-code table test"
         )
     )]
-    pub const ALL: [ErrorCode; 20] = [
+    pub const ALL: [ErrorCode; 24] = [
         ErrorCode::DependencyMissing,
         ErrorCode::DisplayStartFailed,
         ErrorCode::DisplayLost,
@@ -56,18 +60,25 @@ impl ErrorCode {
         ErrorCode::MethodNotSupported,
         ErrorCode::NodeNotFound,
         ErrorCode::AdapterError,
+        ErrorCode::ImageMismatch,
+        ErrorCode::ExpectMismatch,
+        ErrorCode::TestFailed,
+        ErrorCode::TestError,
     ];
 
-    /// Process exit code (1 runtime, 2 usage, 3 session state, 4 timeout, 5 app not running).
+    /// Process exit code (1 runtime, 2 usage, 3 session state, 4 timeout, 5 app not running,
+    /// 6 check did not hold).
     pub fn exit_code(self) -> i32 {
         use ErrorCode::*;
         match self {
             DependencyMissing | DisplayStartFailed | DisplayLost | AppStartFailed
-            | WindowNotFound | VersionMismatch | Internal | NodeNotFound | AdapterError => 1,
+            | WindowNotFound | VersionMismatch | Internal | NodeNotFound | AdapterError
+            | TestError => 1,
             Usage | OutOfBounds | UnknownKey | UnsupportedCharacter | MethodNotSupported => 2,
             SessionNotFound | SessionExists | AdapterNotConnected => 3,
             Timeout => 4,
             AppExited | AppNotRunning => 5,
+            ImageMismatch | ExpectMismatch | TestFailed => 6,
         }
     }
 
@@ -93,6 +104,10 @@ impl ErrorCode {
             ErrorCode::MethodNotSupported => "method_not_supported",
             ErrorCode::NodeNotFound => "node_not_found",
             ErrorCode::AdapterError => "adapter_error",
+            ErrorCode::ImageMismatch => "image_mismatch",
+            ErrorCode::ExpectMismatch => "expect_mismatch",
+            ErrorCode::TestFailed => "test_failed",
+            ErrorCode::TestError => "test_error",
         }
     }
 }
@@ -195,6 +210,10 @@ mod tests {
             (MethodNotSupported, 2),
             (NodeNotFound, 1),
             (AdapterError, 1),
+            (ImageMismatch, 6),
+            (ExpectMismatch, 6),
+            (TestFailed, 6),
+            (TestError, 1),
         ];
         assert_eq!(table.len(), ErrorCode::ALL.len());
         for (c, e) in table {

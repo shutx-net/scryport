@@ -12,6 +12,8 @@ jobs:
   test:
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    env:
+      SCRYPORT_TEST_ARTIFACTS: ${{ github.workspace }}/target/scryport-artifacts
     steps:
       - uses: actions/checkout@v7
       - uses: cachix/install-nix-action@v32
@@ -21,21 +23,37 @@ jobs:
       - run: nix develop -c cargo fmt --all --check
       - run: nix develop -c cargo clippy --workspace --all-targets -- -D warnings
       - run: nix develop -c cargo test --workspace
+      - if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: scryport-artifacts-test
+          path: target/scryport-artifacts
+          if-no-files-found: ignore
 
   container:
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    env:
+      SCRYPORT_TEST_ARTIFACTS: ${{ github.workspace }}/target/scryport-artifacts
     steps:
       - uses: actions/checkout@v7
       - uses: cachix/install-nix-action@v32
         with:
           github_access_token: ${{ secrets.GITHUB_TOKEN }}
       - run: bash ci/container-test.sh
+      - if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: scryport-artifacts-container
+          path: target/scryport-artifacts
+          if-no-files-found: ignore
 
   raylib-odin:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     continue-on-error: true
+    env:
+      SCRYPORT_TEST_ARTIFACTS: ${{ github.workspace }}/target/scryport-artifacts
     steps:
       - uses: actions/checkout@v7
       - uses: cachix/install-nix-action@v32
@@ -43,4 +61,10 @@ jobs:
           github_access_token: ${{ secrets.GITHUB_TOKEN }}
       - run: nix build .#raylib-odin -L
       - run: nix build .#raylib-odin-noadapter -L -o result-noadapter
-      - run: nix develop -c env SCRYPORT_RAYLIB_FIXTURE="$PWD/result/bin/scryport-raylib-odin" SCRYPORT_RAYLIB_NOADAPTER_FIXTURE="$PWD/result-noadapter/bin/scryport-raylib-odin" cargo test --test raylib_odin --test raylib_adapter -- --ignored
+      - run: nix develop -c env SCRYPORT_RAYLIB_FIXTURE="$PWD/result/bin/scryport-raylib-odin" SCRYPORT_RAYLIB_NOADAPTER_FIXTURE="$PWD/result-noadapter/bin/scryport-raylib-odin" cargo test --test raylib_odin --test raylib_adapter --test raylib_visual -- --ignored
+      - if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: scryport-artifacts-raylib-odin
+          path: target/scryport-artifacts
+          if-no-files-found: ignore

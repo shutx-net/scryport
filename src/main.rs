@@ -6,6 +6,7 @@
 mod cli;
 mod session;
 mod supervisor;
+mod visual;
 mod x11;
 
 #[expect(
