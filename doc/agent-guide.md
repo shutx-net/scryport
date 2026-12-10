@@ -66,7 +66,7 @@ Notes:
 - If part of the screen keeps changing (a clock, a blinking cursor), exclude it: `compare --mask X,Y,W,H` and `wait stable --mask X,Y,W,H` ignore a rectangle (repeatable).
 - To keep a check for later, write a scenario file (JSON: how to launch the application, the inputs to send, and the screens that must look the same). Create the expected screens (baselines) with `scryport test scenario.json --update-baselines`, review the PNG files it wrote, and rerun `scryport test scenario.json` whenever you change the application. It exits with 0 when everything matches.
 - When `test` fails, read `error.details.scenarios[].failure`. It names the failing step and, for a screen that differs, `bbox` and `diff_pixels` and the paths of the actual, expected and diff images under the artifacts directory (`scryport-artifacts` by default). Open the diff image only if you need to. If the change is intended, run `test --update-baselines` again and review the changed baselines.
-- The scenario format, baselines, reproducibility and CI are in [visual-testing.md](./visual-testing.md).
+- The scenario format, baselines, reproducibility and CI are in [visual-testing.md](./visual-testing.md). For an application with a Debug Adapter, section 3.4 there is a worked example (find the click point with `inspect tree`, then a scenario that starts with `wait adapter`).
 
 ### 3.1 Debug Adapter: ask the application instead of looking at pixels
 
@@ -299,7 +299,7 @@ A mismatch exits with 6. `bbox` is `{x, y, width, height}` in image pixels, whic
 scryport test SCENARIO... [--baselines DIR] [--artifacts DIR] [--update-baselines] [--timeout 600000]
 ```
 
-Runs scenario files (or every `*.json` in a directory, in name order), one scenario after another, each on its own session that is always stopped at the end. It does not touch other sessions. `--timeout` is the deadline for the whole run (default 600000). Logs, failing screenshots and `report.json` go to `--artifacts` (default `scryport-artifacts` in the current directory; its contents are replaced on every run). Baseline paths are resolved against `--baselines`, or against the scenario file's directory. `--update-baselines` writes the baselines that are missing or do not match. The format is described in [visual-testing.md](./visual-testing.md).
+Runs scenario files (or every `*.json` in a directory, in name order), one scenario after another, each on its own session that is always stopped at the end. It does not touch other sessions. `--timeout` is the deadline for the whole run (default 600000). Logs, failing screenshots and `report.json` go to `--artifacts` (default `scryport-artifacts` in the current directory; its contents are replaced on every run). Baseline paths are resolved against `--baselines`, or against the scenario file's directory. `--update-baselines` writes the baselines that are missing or do not match. Scenario paths and the default `--artifacts` are relative to the current directory, so use absolute paths when you are unsure where you are. The format is described in [visual-testing.md](./visual-testing.md).
 
 ```json
 {"ok":true,"passed":1,"failed":0,"errors":0,"skipped":0,"updated":0,"elapsed_ms":1827,"artifacts":"/work/scryport-artifacts","report":"/work/scryport-artifacts/report.json","scenarios":[{"name":"echo-click","file":"/work/tests/visual/echo-click.json","status":"passed","steps":6,"elapsed_ms":1826,"updated":[],"artifacts":"/work/scryport-artifacts/echo-click","failure":null}]}

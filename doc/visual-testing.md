@@ -126,6 +126,8 @@ A step is an object with exactly one of `run`, `expect_screenshot` and `sleep_ms
 
 The command in a `run` step is parsed exactly like on the command line, so anything that works there works here (and usage mistakes are found before the run starts). If the command returns an error, the step is an error (the scenario `error`s, section 4).
 
+`test` only launches the application; it does not wait for a Debug Adapter. For an application that embeds one, start `steps` with `{"run": ["wait", "adapter"]}`, before any `inspect` step (section 3.4).
+
 **`expect`** maps JSON Pointers (RFC 6901) to expected values. After the command succeeds, the JSON it would have printed (including `ok`) is looked up at each pointer. The step holds when every value equals the expected one. Equality is JSON equality: object key order does not matter, `1` equals `1.0`. A pointer that points at nothing is a mismatch. For example `{"/windows/0/width": 640}` or `{"/state": "cube-2"}`. A failing `expect` is `expect_mismatch`:
 
 ```
@@ -156,11 +158,11 @@ Procedure:
 3. If it matches, the step passes. If not, go back to 1. The repetition covers an application that reacts to input a little late.
 4. When `timeout_ms` (or the rest of the whole run's deadline) is over: if at least one capture was compared, the step fails with `image_mismatch` for the last capture; if the screen never settled, the step is an error with `timeout` and a hint to mask the areas that keep changing.
 
-A failing screen therefore takes the whole `timeout_ms` to report (about 5 s by default).
+A failing screen therefore takes the whole `timeout_ms` to report (about 5 s by default). In a scenario that is expected to fail (for example a check that a changed scenario is caught), lower `timeout_ms` (say 1500) on its `expect_screenshot` steps to get the report sooner.
 
 With `--update-baselines` the procedure is shorter: wait for stability once, capture once, and write the capture as the baseline when the baseline is missing or does not match under the step's options. A baseline that already matches keeps its bytes. A baseline that exists but is not a readable PNG is a `usage` error and is not overwritten. Missing directories are created.
 
-**Path resolution.** A relative baseline path is resolved against `--baselines DIR` if you gave it, else against the directory of the scenario file. An absolute path is used as it is.
+**Path resolution.** A relative baseline path is resolved against `--baselines DIR` if you gave it, else against the directory of the scenario file. An absolute path is used as it is. Scenarios in the same directory share a baseline by naming the same relative path (both use `"base/selected.png"`). `--baselines` is needed only to share one when the scenarios are in different directories.
 
 **Failures.** A screen that differs is an `image_mismatch` (the scenario is `failed`):
 
@@ -179,6 +181,44 @@ A screen that never settles is an error, not a mismatch:
 ```
 {"code":"timeout","message":"the screen did not stay unchanged for 300 ms within 1500 ms","hint":"the screen never settled; mask the areas that keep changing (\"mask\" in the step)","details":{"timeout_ms":1500,"quiet_ms":300}}
 ```
+
+### 3.4 Example: an application with a Debug Adapter
+
+The raylib fixture (`tests/visual/raylib-select.json`) is a static 3D scene with five labelled cubes. The scenario selects the cube `gamma` and checks the screen. The click point comes from the application, so first run one exploratory session with the same fixed size as the scenario:
+
+```
+scryport launch --width 800 --height 600 -- scryport-raylib-odin
+scryport wait adapter
+scryport inspect tree
+scryport stop
+```
+
+`inspect tree` without `--label` lists every node, so one session gives the coordinates of all the cubes. For `gamma` it returns (abridged):
+
+```
+{"id":"cube-2","label":"gamma","screen_bounds":{"x":491,"y":231,"width":108,"height":112},...}
+```
+
+Click the centre of `screen_bounds`, with integer division: `x + width/2` = 491 + 54 = 545 and `y + height/2` = 231 + 56 = 287. On a static scene and with the same `--width` and `--height`, these coordinates stay valid in every run, so you do not need to look them up again.
+
+The scenario (the committed file also checks the initial screen):
+
+```json
+{
+  "scenario": 1,
+  "name": "raylib-select",
+  "launch": ["--width", "800", "--height", "600", "--timeout", "30000", "--", "scryport-raylib-odin"],
+  "steps": [
+    {"run": ["wait", "adapter"]},
+    {"run": ["click", "545", "287"]},
+    {"run": ["wait", "frames"]},
+    {"run": ["inspect", "state", "--pointer", "/selected"], "expect": {"/state": "cube-2"}},
+    {"expect_screenshot": "raylib-select/selected.png"}
+  ]
+}
+```
+
+`wait adapter` comes first because `test` does not wait for the adapter. `wait frames` lets the application present the click, and the `inspect state` expect verifies from data that `gamma` (`cube-2`) is the selected cube, so the baseline can be trusted without viewing it. To test another cube, read its `screen_bounds` from the same `inspect tree` output, change the click and the expected value, and keep the baseline path to compare against the same baseline.
 
 ## 4. Running scenarios
 
@@ -277,7 +317,7 @@ A baseline is the PNG of a screen that you accept as correct. Commit baselines n
    {"ok":true,"passed":1,"failed":0,"errors":0,"skipped":0,"updated":3,"elapsed_ms":1649,"artifacts":"/work/scryport-artifacts","report":"/work/scryport-artifacts/report.json","scenarios":[{"name":"echo-click","file":"/work/tests/visual/echo-click.json","status":"passed","steps":6,"elapsed_ms":1647,"updated":["/work/tests/visual/echo-click/initial.png","/work/tests/visual/echo-click/clicked.png","/work/tests/visual/echo-click/key.png"],"artifacts":"/work/scryport-artifacts/echo-click","failure":null}]}
    ```
 
-3. **Look at every baseline that was written** (`updated` lists them) with your image viewer. A baseline of a broken screen makes the broken screen the expectation. Check for sensitive content too (see section 8).
+3. **Check every baseline that was written** (`updated` lists them). With an image viewer, look at it: a baseline of a broken screen makes the broken screen the expectation. Without one, put a structured check next to each `expect_screenshot`, such as an `inspect state` step with `expect` (section 3.4), so that the state the baseline shows is verified from data. Check for sensitive content too (see section 8).
 4. Run `scryport test` without `--update-baselines`. It should pass, again and again.
 5. Commit the scenario and the baselines.
 6. When a change of the application is intended, `test` fails with `image_mismatch`. Read `bbox` and the diff image to make sure the difference is the intended one, run `test --update-baselines` (it rewrites only the baselines that do not match, and reports them in `updated`), review the changed PNGs and commit them. Several baselines can change from one change: after a click, the marker of the echo fixture also stays on the later screens.
