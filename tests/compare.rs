@@ -550,3 +550,43 @@ fn wait_stable_without_masks_still_works_on_a_static_screen() {
     let r = run(&h, &["wait", "stable", "--mask", "5000,5000,10,10"]);
     assert!(r.ok(), "{}", r.json);
 }
+
+#[test]
+fn diff_over_an_input_is_refused_and_writes_nothing() {
+    let d = Dir::new();
+    let a = d.image("a.png", &[]);
+    let b = d.image("b.png", &[(1, 1, [255, 0, 0, 255])]);
+    let (a_bytes, b_bytes) = (std::fs::read(&a).unwrap(), std::fs::read(&b).unwrap());
+    // a spelling with `..`, a symlink and a hard link of the inputs are the same files
+    std::fs::create_dir(d.path("sub")).unwrap();
+    std::os::unix::fs::symlink(&b, d.path("sub/b-link.png")).unwrap();
+    std::fs::hard_link(&a, d.path("a-hard.png")).unwrap();
+    let dotdot = d.path("sub/../a.png");
+    let sub_b = d.path("sub/b-link.png");
+    let hard = d.path("a-hard.png");
+    for (diff, input) in [
+        (&a, "EXPECTED"),
+        (&b, "ACTUAL"),
+        (&dotdot, "EXPECTED"),
+        (&sub_b, "ACTUAL"),
+        (&hard, "EXPECTED"),
+    ] {
+        let r = d.compare(&a, &b, &["--diff", diff.to_str().unwrap()]);
+        assert_usage(&r, "diff_is_input");
+        assert!(
+            r.json["error"]["message"].as_str().unwrap().contains(input),
+            "{}",
+            r.json
+        );
+        assert_eq!(std::fs::read(&a).unwrap(), a_bytes, "{}", r.json);
+        assert_eq!(std::fs::read(&b).unwrap(), b_bytes, "{}", r.json);
+    }
+    // the check is also made when the images would match, and a fresh path still works
+    assert_usage(
+        &d.compare(&a, &a, &["--diff", a.to_str().unwrap()]),
+        "diff_is_input",
+    );
+    let fresh = d.path("diff.png");
+    let r = d.compare(&a, &b, &["--diff", fresh.to_str().unwrap()]);
+    assert_eq!(assert_mismatch(&r)["diff"], fresh.to_str().unwrap());
+}

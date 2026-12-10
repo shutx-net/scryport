@@ -4,6 +4,7 @@
 //! reads the same wherever it is reported.
 use super::absolute;
 use super::error::{CliError, ErrorCode};
+use super::runner::resolve_lenient;
 use crate::visual::diff::{self, Comparison, Options, Stats};
 use crate::visual::image::load_png;
 use crate::x11::capture::{self, Rect};
@@ -93,6 +94,19 @@ pub fn mismatch_error(
         .details(Value::Object(d))
 }
 
+/// Whether `a` and `b` are one file: the same place once symlinks are resolved (the file need not
+/// exist yet, only its directory), or two names of one file.
+fn same_file(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    if resolve_lenient(a) == resolve_lenient(b) {
+        return true;
+    }
+    match (std::fs::metadata(a), std::fs::metadata(b)) {
+        (Ok(x), Ok(y)) => (x.dev(), x.ino()) == (y.dev(), y.ino()),
+        _ => false,
+    }
+}
+
 pub fn run(o: &Opts) -> Result<Map<String, Value>, CliError> {
     let expected_path = absolute(o.expected)?;
     let actual_path = absolute(o.actual)?;
@@ -106,6 +120,22 @@ pub fn run(o: &Opts) -> Result<Map<String, Value>, CliError> {
             ))
             .details(json!({"path": path_value(p), "reason": "no_such_directory"})));
         }
+    }
+    if let Some(p) = &diff_path
+        && let Some((name, input)) = [("EXPECTED", &expected_path), ("ACTUAL", &actual_path)]
+            .into_iter()
+            .find(|(_, input)| same_file(p, input))
+    {
+        return Err(CliError::usage(format!(
+            "--diff {} is the same file as {name}; the diff image would overwrite it",
+            p.display()
+        ))
+        .hint("choose another path for --diff; nothing was written")
+        .details(json!({
+            "path": path_value(p),
+            "reason": "diff_is_input",
+            "input": path_value(input),
+        })));
     }
     let expected = load_png(&expected_path)?;
     let actual = load_png(&actual_path)?;
