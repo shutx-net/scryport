@@ -153,12 +153,16 @@ fn dispatch(cli: &Cli, ctx: &Ctx) -> Result<Map<String, Value>, CliError> {
         Command::Test {
             scenarios,
             artifacts,
+            baselines,
+            update_baselines,
         } => runner::run(
             ctx,
             cli.session.as_deref(),
             &runner::Opts {
                 scenarios,
                 artifacts,
+                baselines: baselines.as_deref(),
+                update: *update_baselines,
             },
         ),
         Command::Windows => lifecycle::call_session(ctx, "windows", json!({})),

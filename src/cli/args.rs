@@ -234,6 +234,13 @@ pub enum Command {
         /// Directory for logs, screenshots and report.json
         #[arg(long, value_name = "DIR", default_value = "scryport-artifacts")]
         artifacts: PathBuf,
+        /// Directory that relative baseline paths are resolved against (default: the
+        /// directory of each scenario file)
+        #[arg(long, value_name = "DIR")]
+        baselines: Option<PathBuf>,
+        /// Write the baselines that are missing or do not match
+        #[arg(long)]
+        update_baselines: bool,
     },
     /// Print the version
     Version,
@@ -714,9 +721,13 @@ mod tests {
             Command::Test {
                 scenarios,
                 artifacts,
+                baselines,
+                update_baselines,
             } => {
                 assert_eq!(scenarios, [PathBuf::from("a.json"), PathBuf::from("dir")]);
                 assert_eq!(artifacts, PathBuf::from("scryport-artifacts"));
+                assert_eq!(baselines, None);
+                assert!(!update_baselines);
             }
             c => panic!("{c:?}"),
         }
@@ -724,12 +735,28 @@ mod tests {
             Command::Test {
                 scenarios,
                 artifacts,
+                ..
             } => {
                 assert_eq!(scenarios, [PathBuf::from("a.json")]);
                 assert_eq!(artifacts, PathBuf::from("out"));
             }
             c => panic!("{c:?}"),
         }
+        match cmd(&["test", "a.json", "--baselines", "b", "--update-baselines"]) {
+            Command::Test {
+                baselines,
+                update_baselines,
+                ..
+            } => {
+                assert_eq!(baselines, Some(PathBuf::from("b")));
+                assert!(update_baselines);
+            }
+            c => panic!("{c:?}"),
+        }
+        assert_eq!(
+            kind(&["test", "a.json", "--baselines"]),
+            ErrorKind::InvalidValue
+        );
         assert_eq!(kind(&["test"]), ErrorKind::MissingRequiredArgument);
         assert_eq!(
             kind(&["test", "--artifacts", "out"]),

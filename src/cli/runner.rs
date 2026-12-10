@@ -6,9 +6,12 @@
 use super::args::{Cli, Command, InspectCommand};
 use super::error::{CliError, ErrorCode};
 use super::scenario::{self, Action, Scenario};
-use super::{Ctx, default_timeout_ms, dispatch, lifecycle, output};
+use super::{Ctx, compare, default_timeout_ms, dispatch, lifecycle, output};
 use crate::session::dir::{SessionPaths, sessions_root};
 use crate::session::stale::{self, Liveness};
+use crate::visual::diff::{self, Comparison};
+use crate::visual::image::load_png;
+use crate::x11::capture::{self, Image};
 use clap::Parser;
 use serde_json::{Map, Value, json};
 use std::path::{Path, PathBuf};
@@ -24,9 +27,34 @@ pub const MARKER: &str = ".scryport-artifacts";
 /// How long stopping a session may take, even after the run deadline (doc/phase3.md §6.8).
 const STOP_TIMEOUT_MS: u64 = 5000;
 
+/// The time a screenshot may take even when the step's own time is used up: the capture after a
+/// successful stable wait is always finished (it is still bounded by the run deadline).
+const SCREENSHOT_GRACE_MS: u64 = 2000;
+
 pub struct Opts<'a> {
     pub scenarios: &'a [PathBuf],
     pub artifacts: &'a Path,
+    /// `--baselines`: where relative baseline paths are resolved (default: next to the scenario).
+    pub baselines: Option<&'a Path>,
+    /// `--update-baselines`: write the baselines that are missing or do not match.
+    pub update: bool,
+}
+
+/// What every step of a run shares.
+struct RunEnv<'a> {
+    /// `--baselines`, absolute.
+    baselines: Option<&'a Path>,
+    update: bool,
+    deadline: Deadline,
+}
+
+/// What one step needs besides its action.
+struct StepCtx<'a> {
+    session: &'a str,
+    /// `<artifacts>/<name>`.
+    dir: &'a Path,
+    scenario: &'a Scenario,
+    run: &'a RunEnv<'a>,
 }
 
 /// The deadline of the whole run (`--timeout`). A step's budget is the smaller of its own limit
@@ -164,13 +192,16 @@ struct Progress {
 }
 
 impl Progress {
-    /// Record the first failure. An `expect` that did not hold fails the scenario; anything else
-    /// is an error.
+    /// Record the first failure. An `expect` or a screenshot that did not match fails the
+    /// scenario; anything else is an error.
     fn fail(&mut self, step: Option<usize>, action: &'static str, error: CliError) {
         if self.failure.is_some() {
             return;
         }
-        self.status = if error.code == ErrorCode::ExpectMismatch {
+        self.status = if matches!(
+            error.code,
+            ErrorCode::ExpectMismatch | ErrorCode::ImageMismatch
+        ) {
             Status::Failed
         } else {
             Status::Error
@@ -194,8 +225,14 @@ pub fn run(
         crate::session::validate_name(s)?;
     }
     let scenarios = scenario::load_all(o.scenarios)?;
-    let artifacts = prepare_artifacts(o.artifacts, &scenarios)?;
+    let baselines = o.baselines.map(super::absolute).transpose()?;
+    let artifacts = prepare_artifacts(o.artifacts, &scenarios, baselines.as_deref())?;
     let deadline = Deadline::after_ms(ctx.timeout_ms);
+    let env = RunEnv {
+        baselines: baselines.as_deref(),
+        update: o.update,
+        deadline,
+    };
     let pid = std::process::id();
 
     let mut outcomes: Vec<Outcome> = Vec::with_capacity(scenarios.len());
@@ -208,7 +245,7 @@ pub fn run(
         }
         let session =
             explicit_session.map_or_else(|| format!("test-{pid}-{}", i + 1), String::from);
-        let out = run_scenario(sc, &session, &artifacts, deadline);
+        let out = run_scenario(sc, &session, &artifacts, &env);
         timed_out = out.deadline_hit;
         outcomes.push(out);
     }
@@ -284,14 +321,92 @@ fn write_report(path: &Path, report: &Map<String, Value>) -> Result<(), CliError
         .map_err(|e| CliError::internal(format!("cannot write {}: {e}", path.display())))
 }
 
+/// Where the baseline `written` in a scenario file lives: as written when absolute, else under
+/// `--baselines`, else next to the scenario file (doc/phase3.md §6.6).
+fn resolve_baseline(written: &Path, baselines: Option<&Path>, scenario_file: &Path) -> PathBuf {
+    if written.is_absolute() {
+        return written.to_path_buf();
+    }
+    match baselines {
+        Some(b) => b.join(written),
+        None => scenario_file
+            .parent()
+            .unwrap_or(Path::new("/"))
+            .join(written),
+    }
+}
+
+/// `p` with `.` and `..` resolved lexically and the part that exists resolved through symlinks,
+/// so that two spellings of one place compare equal.
+fn resolve_lenient(p: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut norm = PathBuf::new();
+    for c in p.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                norm.pop();
+            }
+            other => norm.push(other),
+        }
+    }
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut cur = norm.clone();
+    loop {
+        if let Ok(real) = cur.canonicalize() {
+            return tail.iter().rev().fold(real, |acc, c| acc.join(c));
+        }
+        match (cur.file_name().map(ToOwned::to_owned), cur.parent()) {
+            (Some(name), Some(parent)) => {
+                tail.push(name);
+                cur = parent.to_path_buf();
+            }
+            _ => return norm,
+        }
+    }
+}
+
 /// Make the artifacts directory ready (doc/phase3.md §6.7) and return its absolute path.
-fn prepare_artifacts(dir: &Path, scenarios: &[Scenario]) -> Result<PathBuf, CliError> {
+///
+/// Clearing must never delete something the run needs: this refuses (`usage`, nothing deleted or
+/// created) when the baselines directory or the location of any baseline is inside the
+/// artifacts directory, and when a scenario file is inside one that would be cleared.
+fn prepare_artifacts(
+    dir: &Path,
+    scenarios: &[Scenario],
+    baselines: Option<&Path>,
+) -> Result<PathBuf, CliError> {
     let dir = super::absolute(dir)?;
     let usage = |msg: String, hint: &str| {
         CliError::usage(msg)
             .hint(hint.to_string())
             .details(json!({"path": dir}))
     };
+    let real_dir = resolve_lenient(&dir);
+    let step_baselines = scenarios.iter().flat_map(|sc| {
+        sc.steps.iter().filter_map(|st| match &st.action {
+            Action::ExpectScreenshot { baseline, .. } => {
+                Some(resolve_baseline(baseline, baselines, &sc.file))
+            }
+            _ => None,
+        })
+    });
+    for place in baselines
+        .map(Path::to_path_buf)
+        .into_iter()
+        .chain(step_baselines)
+    {
+        if resolve_lenient(&place).starts_with(&real_dir) {
+            return Err(usage(
+                format!(
+                    "the baseline location {} is inside the artifacts directory {}, which every run clears",
+                    place.display(),
+                    dir.display()
+                ),
+                "keep the baselines outside --artifacts; nothing was deleted",
+            ));
+        }
+    }
     let io = |what: &str, p: &Path, e: std::io::Error| {
         CliError::internal(format!("cannot {what} {}: {e}", p.display()))
     };
@@ -314,7 +429,10 @@ fn prepare_artifacts(dir: &Path, scenarios: &[Scenario]) -> Result<PathBuf, CliE
         .filter(|p| *p != marker)
         .collect();
     if marker.is_file() {
-        if let Some(sc) = scenarios.iter().find(|s| s.file.starts_with(&dir)) {
+        if let Some(sc) = scenarios
+            .iter()
+            .find(|s| resolve_lenient(&s.file).starts_with(&real_dir))
+        {
             return Err(usage(
                 format!(
                     "the scenario {} is inside the artifacts directory {}, which would be cleared",
@@ -347,7 +465,8 @@ fn prepare_artifacts(dir: &Path, scenarios: &[Scenario]) -> Result<PathBuf, CliE
     Ok(dir)
 }
 
-fn run_scenario(sc: &Scenario, session: &str, artifacts: &Path, deadline: Deadline) -> Outcome {
+fn run_scenario(sc: &Scenario, session: &str, artifacts: &Path, env: &RunEnv) -> Outcome {
+    let deadline = env.deadline;
     let started = Instant::now();
     let dir = artifacts.join(&sc.name);
     let paths = SessionPaths::new(&sessions_root(), session);
@@ -357,6 +476,7 @@ fn run_scenario(sc: &Scenario, session: &str, artifacts: &Path, deadline: Deadli
         failure: None,
     };
     let mut owned = false;
+    let mut updated: Vec<PathBuf> = Vec::new();
     'work: {
         if let Err(e) = std::fs::create_dir_all(&dir) {
             let e = CliError::internal(format!("cannot create {}: {e}", dir.display()));
@@ -385,7 +505,13 @@ fn run_scenario(sc: &Scenario, session: &str, artifacts: &Path, deadline: Deadli
                 break 'work;
             }
             p.steps = i + 1;
-            if let Err(e) = exec_step(&step.action, session, &dir, deadline) {
+            let st = StepCtx {
+                session,
+                dir: &dir,
+                scenario: sc,
+                run: env,
+            };
+            if let Err(e) = exec_step(&step.action, i, &st, &mut updated) {
                 p.fail(Some(i), action, e);
                 break 'work;
             }
@@ -413,7 +539,7 @@ fn run_scenario(sc: &Scenario, session: &str, artifacts: &Path, deadline: Deadli
         status: p.status,
         steps: p.steps,
         elapsed_ms: millis(started.elapsed()),
-        updated: Vec::new(),
+        updated,
         artifacts: dir,
         failure: p.failure,
         deadline_hit,
@@ -499,10 +625,11 @@ fn resolve_outputs(cmd: &mut Command, dir: &Path) {
 
 fn exec_step(
     action: &Action,
-    session: &str,
-    dir: &Path,
-    deadline: Deadline,
+    index: usize,
+    st: &StepCtx,
+    updated: &mut Vec<PathBuf>,
 ) -> Result<(), CliError> {
+    let (session, dir, deadline) = (st.session, st.dir, st.run.deadline);
     match action {
         Action::Sleep { ms } => {
             let remaining = deadline.remaining_ms();
@@ -519,7 +646,239 @@ fn exec_step(
             let result = dispatch_guarded(&cli, &ctx)?;
             check_expect(output::ok_envelope(result), expect)
         }
+        Action::ExpectScreenshot {
+            baseline,
+            masks,
+            threshold,
+            max_diff_pixels,
+            stable_ms,
+            timeout_ms,
+        } => {
+            let shot = Shot {
+                baseline,
+                opts: diff::Options {
+                    threshold: *threshold,
+                    max_diff_pixels: *max_diff_pixels,
+                    masks: masks.clone(),
+                },
+                stable_ms: *stable_ms,
+                timeout_ms: *timeout_ms,
+            };
+            expect_screenshot(&shot, index, st, updated)
+        }
     }
+}
+
+/// The values of an `expect_screenshot` step.
+struct Shot<'a> {
+    /// The baseline path as written in the scenario.
+    baseline: &'a Path,
+    opts: diff::Options,
+    stable_ms: u64,
+    timeout_ms: u64,
+}
+
+/// A session command with its own timeout, guarded like `dispatch_guarded`.
+fn call(
+    st: &StepCtx,
+    command: &str,
+    args: Value,
+    timeout_ms: u64,
+) -> Result<Map<String, Value>, CliError> {
+    let ctx = Ctx {
+        session: st.session.to_string(),
+        timeout_ms,
+        display_lost: false,
+    };
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        lifecycle::call_session(&ctx, command, args)
+    }))
+    .unwrap_or_else(|_| Err(CliError::internal("internal panic")))
+}
+
+fn path_json(p: &Path) -> Result<Value, CliError> {
+    p.to_str()
+        .map(Value::from)
+        .ok_or_else(|| CliError::usage(format!("{} is not valid UTF-8", p.display())))
+}
+
+fn io_error(what: &str, p: &Path, e: &std::io::Error) -> CliError {
+    CliError::internal(format!("cannot {what} {}: {e}", p.display()))
+}
+
+/// The `timeout` error of a screen that never stayed unchanged (doc/phase3.md §6.5).
+fn never_stable(shot: &Shot, budget_ms: u64) -> CliError {
+    CliError::new(
+        ErrorCode::Timeout,
+        format!(
+            "the screen did not stay unchanged for {} ms within {budget_ms} ms",
+            shot.stable_ms
+        ),
+    )
+    .hint("the screen never settled; mask the areas that keep changing (\"mask\" in the step)")
+    .details(json!({"timeout_ms": budget_ms, "quiet_ms": shot.stable_ms}))
+}
+
+/// The files of one `expect_screenshot` step.
+struct ShotPaths {
+    baseline: PathBuf,
+    /// `<i>-<stem>.actual.png`: the capture.
+    actual: PathBuf,
+    /// `<i>-<stem>.expected.png`: a copy of the baseline.
+    expected: PathBuf,
+    /// `<i>-<stem>.diff.png`.
+    diff: PathBuf,
+}
+
+impl ShotPaths {
+    fn new(baseline: PathBuf, dir: &Path, index: usize) -> ShotPaths {
+        let stem = baseline.file_stem().map_or_else(
+            || "baseline".to_string(),
+            |s| s.to_string_lossy().into_owned(),
+        );
+        let at = |kind: &str| dir.join(format!("{index}-{stem}.{kind}.png"));
+        ShotPaths {
+            actual: at("actual"),
+            expected: at("expected"),
+            diff: at("diff"),
+            baseline,
+        }
+    }
+}
+
+/// The `image_mismatch` error of a step. `details` follow doc/phase3.md §7.3: `reason`,
+/// `baseline`, `actual`, `expected`, `diff`, then the measurements.
+fn screenshot_mismatch(
+    paths: &ShotPaths,
+    c: &Comparison,
+    opts: &diff::Options,
+    diff: Option<&Path>,
+) -> CliError {
+    let e = compare::mismatch_error(&paths.baseline, &paths.actual, c, opts, diff);
+    let Some(Value::Object(src)) = e.details else {
+        return CliError::new(e.code, e.message);
+    };
+    let path = |p: &Path| json!(p.display().to_string());
+    let mut d = Map::new();
+    d.insert(
+        "reason".into(),
+        src.get("reason").cloned().unwrap_or(Value::Null),
+    );
+    d.insert("baseline".into(), path(&paths.baseline));
+    d.insert("actual".into(), path(&paths.actual));
+    d.insert("expected".into(), path(&paths.expected));
+    d.insert("diff".into(), diff.map_or(Value::Null, path));
+    for (k, v) in src {
+        if !d.contains_key(&k) {
+            d.insert(k, v);
+        }
+    }
+    let mut err = CliError::new(e.code, e.message).details(Value::Object(d));
+    if let Some(h) = e.hint {
+        err = err.hint(h);
+    }
+    err
+}
+
+/// `expect_screenshot` (doc/phase3.md §6.5).
+fn expect_screenshot(
+    shot: &Shot,
+    index: usize,
+    st: &StepCtx,
+    updated: &mut Vec<PathBuf>,
+) -> Result<(), CliError> {
+    let deadline = st.run.deadline;
+    let baseline = resolve_baseline(shot.baseline, st.run.baselines, &st.scenario.file);
+    let paths = ShotPaths::new(baseline, st.dir, index);
+    let budget_ms = deadline.budget(shot.timeout_ms);
+    let step_end = Instant::now() + Duration::from_millis(budget_ms);
+    let left = || millis(step_end.saturating_duration_since(Instant::now()));
+    let masks: Vec<Value> = shot.opts.masks.iter().map(diff::rect_json).collect();
+    // Wait for the screen to settle, then capture it into `paths.actual`. `Ok(None)` when it never
+    // settled within the time left.
+    let settle_and_capture = || -> Result<Option<Image>, CliError> {
+        let t = left();
+        if t == 0 {
+            return Ok(None);
+        }
+        let args = json!({"quiet_ms": shot.stable_ms, "window": null, "masks": masks});
+        match call(st, "wait_stable", args, t) {
+            Ok(_) => {}
+            Err(e) if e.code == ErrorCode::Timeout => return Ok(None),
+            Err(e) => return Err(e),
+        }
+        let t = deadline.budget(left().max(SCREENSHOT_GRACE_MS));
+        let args = json!({"output": path_json(&paths.actual)?, "window": null});
+        call(st, "screenshot", args, t)?;
+        load_png(&paths.actual).map(Some)
+    };
+
+    if st.run.update {
+        let Some(actual) = settle_and_capture()? else {
+            return Err(never_stable(shot, budget_ms));
+        };
+        let write = if paths.baseline.exists() {
+            let base = load_png(&paths.baseline)?;
+            !diff::compare(&base, &actual, &shot.opts).matches(&shot.opts)
+        } else {
+            true
+        };
+        if write {
+            if let Some(parent) = paths.baseline.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| io_error("create", parent, &e))?;
+            }
+            std::fs::copy(&paths.actual, &paths.baseline)
+                .map_err(|e| io_error("write", &paths.baseline, &e))?;
+            updated.push(paths.baseline.clone());
+        }
+        let _ = std::fs::remove_file(&paths.actual);
+        return Ok(());
+    }
+
+    let mut base: Option<Image> = None;
+    let mut last: Option<(Image, Comparison)> = None;
+    while let Some(actual) = settle_and_capture()? {
+        if base.is_none() {
+            if !paths.baseline.exists() {
+                let at = st
+                    .run
+                    .baselines
+                    .map_or_else(String::new, |b| format!(" --baselines {}", b.display()));
+                return Err(CliError::new(
+                    ErrorCode::ImageMismatch,
+                    format!("the baseline {} does not exist", paths.baseline.display()),
+                )
+                .hint(format!(
+                    "create it with: scryport test {}{at} --update-baselines",
+                    st.scenario.file.display()
+                ))
+                .details(json!({
+                    "reason": "baseline_missing",
+                    "baseline": path_json(&paths.baseline)?,
+                    "actual": path_json(&paths.actual)?,
+                })));
+            }
+            base = Some(load_png(&paths.baseline)?);
+        }
+        let Some(expected) = base.as_ref() else { break };
+        let c = diff::compare(expected, &actual, &shot.opts);
+        if c.matches(&shot.opts) {
+            let _ = std::fs::remove_file(&paths.actual);
+            return Ok(());
+        }
+        last = Some((actual, c));
+    }
+    let (Some(expected), Some((actual, c))) = (base, last) else {
+        return Err(never_stable(shot, budget_ms));
+    };
+    std::fs::copy(&paths.baseline, &paths.expected)
+        .map_err(|e| io_error("write", &paths.expected, &e))?;
+    let mut written = None;
+    if let Some(img) = diff::diff_image(&expected, &actual, &shot.opts) {
+        capture::write_png(&paths.diff, &img)?;
+        written = Some(paths.diff.as_path());
+    }
+    Err(screenshot_mismatch(&paths, &c, &shot.opts, written))
 }
 
 /// JSON equality as `expect` defines it: object keys in any order, numbers by value.
@@ -680,36 +1039,131 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         // missing: created with the marker
         let a = t.path().join("new/art");
-        let got = prepare_artifacts(&a, &[]).unwrap();
+        let got = prepare_artifacts(&a, &[], None).unwrap();
         assert_eq!(got, a);
         assert!(a.join(MARKER).is_file());
         // marker: stale contents are removed, the marker stays
         std::fs::write(a.join("stale.txt"), "x").unwrap();
         std::fs::create_dir_all(a.join("old/deeper")).unwrap();
-        prepare_artifacts(&a, &[]).unwrap();
+        prepare_artifacts(&a, &[], None).unwrap();
         assert!(a.join(MARKER).is_file());
         assert!(!a.join("stale.txt").exists());
         assert!(!a.join("old").exists());
         // empty: marker placed
         let e = t.path().join("empty");
         std::fs::create_dir(&e).unwrap();
-        prepare_artifacts(&e, &[]).unwrap();
+        prepare_artifacts(&e, &[], None).unwrap();
         assert!(e.join(MARKER).is_file());
         // non-empty without marker: refused, nothing deleted
         let n = t.path().join("mine");
         std::fs::create_dir(&n).unwrap();
         std::fs::write(n.join("keep.txt"), "x").unwrap();
-        let err = prepare_artifacts(&n, &[]).unwrap_err();
+        let err = prepare_artifacts(&n, &[], None).unwrap_err();
         assert_eq!(err.code, ErrorCode::Usage);
         assert!(n.join("keep.txt").is_file());
         assert!(!n.join(MARKER).exists());
         // a file
-        let err = prepare_artifacts(&n.join("keep.txt"), &[]).unwrap_err();
+        let err = prepare_artifacts(&n.join("keep.txt"), &[], None).unwrap_err();
         assert_eq!(err.code, ErrorCode::Usage);
         // a scenario inside a directory that would be cleared
         let sc = scenario_in(a.join("x.json"));
-        let err = prepare_artifacts(&a, &[sc]).unwrap_err();
+        let err = prepare_artifacts(&a, &[sc], None).unwrap_err();
         assert_eq!(err.code, ErrorCode::Usage);
+    }
+
+    #[test]
+    fn baselines_resolve_against_the_option_or_the_scenario() {
+        let sc = Path::new("/w/tests/a.json");
+        assert_eq!(
+            resolve_baseline(Path::new("x/y.png"), None, sc),
+            PathBuf::from("/w/tests/x/y.png")
+        );
+        assert_eq!(
+            resolve_baseline(Path::new("x/y.png"), Some(Path::new("/b")), sc),
+            PathBuf::from("/b/x/y.png")
+        );
+        assert_eq!(
+            resolve_baseline(Path::new("/abs/y.png"), Some(Path::new("/b")), sc),
+            PathBuf::from("/abs/y.png")
+        );
+    }
+
+    fn scenario_with_baseline(file: PathBuf, baseline: &str) -> Scenario {
+        Scenario {
+            name: "s".into(),
+            file,
+            launch: vec![],
+            steps: vec![scenario::Step {
+                action: Action::ExpectScreenshot {
+                    baseline: PathBuf::from(baseline),
+                    masks: vec![],
+                    threshold: 0,
+                    max_diff_pixels: 0,
+                    stable_ms: 300,
+                    timeout_ms: 5000,
+                },
+            }],
+        }
+    }
+
+    #[test]
+    fn clearing_the_artifacts_never_deletes_baselines() {
+        let t = tempfile::tempdir().unwrap();
+        let art = t.path().join("art");
+        prepare_artifacts(&art, &[], None).unwrap();
+        std::fs::write(art.join("stale.txt"), "x").unwrap();
+        std::fs::create_dir_all(art.join("base")).unwrap();
+        std::fs::write(art.join("base/b.png"), "x").unwrap();
+        let outside = t.path().join("scen/a.json");
+        let sc = scenario_with_baseline(outside.clone(), "b.png");
+        // --baselines inside the artifacts directory
+        let err = prepare_artifacts(&art, std::slice::from_ref(&sc), Some(&art.join("base")))
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::Usage);
+        // the artifacts directory itself, and a spelling with `..`
+        let err = prepare_artifacts(&art, std::slice::from_ref(&sc), Some(&art)).unwrap_err();
+        assert_eq!(err.code, ErrorCode::Usage);
+        let sneaky = t.path().join("scen/../art/base");
+        let err = prepare_artifacts(&art, std::slice::from_ref(&sc), Some(&sneaky)).unwrap_err();
+        assert_eq!(err.code, ErrorCode::Usage);
+        // an absolute baseline inside, even though nothing was written there yet
+        let abs = art.join("new/c.png");
+        let sc_abs = scenario_with_baseline(outside.clone(), abs.to_str().unwrap());
+        let err = prepare_artifacts(&art, &[sc_abs], None).unwrap_err();
+        assert_eq!(err.code, ErrorCode::Usage);
+        // a baseline next to a scenario file that is inside the artifacts directory
+        let inside = scenario_with_baseline(art.join("s.json"), "b.png");
+        let err = prepare_artifacts(&art, &[inside], None).unwrap_err();
+        assert_eq!(err.code, ErrorCode::Usage);
+        // nothing was deleted
+        assert!(art.join("stale.txt").is_file());
+        assert!(art.join("base/b.png").is_file());
+        // a new artifacts directory is refused too, and not created
+        let fresh = t.path().join("fresh");
+        let sc_fresh =
+            scenario_with_baseline(outside.clone(), fresh.join("b.png").to_str().unwrap());
+        let err = prepare_artifacts(&fresh, &[sc_fresh], None).unwrap_err();
+        assert_eq!(err.code, ErrorCode::Usage);
+        assert!(!fresh.exists());
+        // baselines elsewhere (or merely sharing a name prefix) are fine and survive
+        let keep = t.path().join("art-baselines");
+        std::fs::create_dir(&keep).unwrap();
+        std::fs::write(keep.join("b.png"), "x").unwrap();
+        prepare_artifacts(&art, &[sc], Some(&keep)).unwrap();
+        assert!(!art.join("stale.txt").exists());
+        assert!(keep.join("b.png").is_file());
+    }
+
+    #[test]
+    fn resolve_lenient_follows_symlinks_and_dotdot() {
+        let t = tempfile::tempdir().unwrap();
+        let real = t.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        std::os::unix::fs::symlink(&real, t.path().join("link")).unwrap();
+        let a = resolve_lenient(&t.path().join("link/new/x.png"));
+        let b = resolve_lenient(&t.path().join("real/other/../new/x.png"));
+        assert_eq!(a, b);
+        assert!(a.starts_with(resolve_lenient(&real)));
     }
 
     #[test]

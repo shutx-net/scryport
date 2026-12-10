@@ -7,6 +7,8 @@ use super::args::{Cli, Command, WaitCommand};
 use super::error::CliError;
 use super::inspect::check_pointer;
 use crate::session::validate_name;
+use crate::visual::diff::{DEFAULT_MAX_DIFF_PIXELS, DEFAULT_THRESHOLD, mask_from_json};
+use crate::x11::capture::Rect;
 use clap::Parser;
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
@@ -14,6 +16,15 @@ use std::path::{Path, PathBuf};
 
 /// The longest `sleep_ms` (doc/phase3.md §6.3).
 pub const MAX_SLEEP_MS: u64 = 60_000;
+
+/// Default `stable_ms` of `expect_screenshot`: how long the screen must stay unchanged before it
+/// is captured. Fixed by M0 (doc/phase3.md §6.5, P3-S4): one stable-wait-to-compare cycle at
+/// 1280x800 took at most about 780 ms on the slowest runner.
+pub const DEFAULT_STABLE_MS: u64 = 300;
+
+/// Default `timeout_ms` of `expect_screenshot`: how long the wait, capture and compare may be
+/// retried (doc/phase3.md §6.5, P3-S4).
+pub const DEFAULT_SCREENSHOT_TIMEOUT_MS: u64 = 5000;
 
 /// A validated scenario.
 #[derive(Debug, Clone, PartialEq)]
@@ -42,6 +53,16 @@ pub enum Action {
     Sleep {
         ms: u64,
     },
+    /// Compare the whole screen with a baseline (doc/phase3.md §6.5).
+    ExpectScreenshot {
+        /// The baseline path as written in the scenario.
+        baseline: PathBuf,
+        masks: Vec<Rect>,
+        threshold: u8,
+        max_diff_pixels: u64,
+        stable_ms: u64,
+        timeout_ms: u64,
+    },
 }
 
 impl Action {
@@ -50,12 +71,32 @@ impl Action {
         match self {
             Action::Run { .. } => "run",
             Action::Sleep { .. } => "sleep_ms",
+            Action::ExpectScreenshot { .. } => "expect_screenshot",
         }
     }
 }
 
 const TOP_KEYS: [&str; 5] = ["scenario", "name", "description", "launch", "steps"];
-const STEP_KEYS: [&str; 4] = ["run", "expect", "sleep_ms", "note"];
+const STEP_KEYS: [&str; 10] = [
+    "run",
+    "expect",
+    "sleep_ms",
+    "expect_screenshot",
+    "mask",
+    "threshold",
+    "max_diff_pixels",
+    "stable_ms",
+    "timeout_ms",
+    "note",
+];
+/// The keys that go only with `expect_screenshot`.
+const SCREENSHOT_KEYS: [&str; 5] = [
+    "mask",
+    "threshold",
+    "max_diff_pixels",
+    "stable_ms",
+    "timeout_ms",
+];
 
 /// RFC 6901 escaping of one reference token.
 fn esc(token: &str) -> String {
@@ -167,14 +208,33 @@ fn parse_step(file: &Path, i: usize, v: &Value) -> Result<Step, CliError> {
     if obj.get("note").is_some_and(|n| !n.is_string()) {
         return Err(bad(&format!("{ptr}/note"), "'note' must be a string"));
     }
-    match (obj.get("run"), obj.get("sleep_ms")) {
-        (Some(_), Some(_)) => Err(bad(&ptr, "a step has either 'run' or 'sleep_ms', not both")),
-        (None, None) => Err(bad(&ptr, "a step needs 'run' or 'sleep_ms'")),
-        (None, Some(ms)) => {
-            if obj.contains_key("expect") {
-                return Err(bad(&format!("{ptr}/expect"), "'expect' goes with 'run'"));
+    let present: Vec<&str> = ["run", "sleep_ms", "expect_screenshot"]
+        .into_iter()
+        .filter(|k| obj.contains_key(*k))
+        .collect();
+    match present.as_slice() {
+        [] => Err(bad(
+            &ptr,
+            "a step needs 'run', 'expect_screenshot' or 'sleep_ms'",
+        )),
+        [_, _, ..] => Err(bad(
+            &ptr,
+            "a step has exactly one of 'run', 'expect_screenshot' and 'sleep_ms'",
+        )),
+        ["sleep_ms"] => {
+            if let Some(k) = ["expect"]
+                .into_iter()
+                .chain(SCREENSHOT_KEYS)
+                .find(|k| obj.contains_key(*k))
+            {
+                let msg = if k == "expect" {
+                    "'expect' goes with 'run'".to_string()
+                } else {
+                    format!("'{k}' goes with 'expect_screenshot'")
+                };
+                return Err(bad(&format!("{ptr}/{k}"), &msg));
             }
-            let ms = ms
+            let ms = obj["sleep_ms"]
                 .as_u64()
                 .filter(|ms| *ms <= MAX_SLEEP_MS)
                 .ok_or_else(|| {
@@ -187,9 +247,21 @@ fn parse_step(file: &Path, i: usize, v: &Value) -> Result<Step, CliError> {
                 action: Action::Sleep { ms },
             })
         }
-        (Some(run), None) => {
+        ["expect_screenshot"] => {
+            if obj.contains_key("expect") {
+                return Err(bad(&format!("{ptr}/expect"), "'expect' goes with 'run'"));
+            }
+            parse_expect_screenshot(file, &ptr, obj)
+        }
+        _ => {
+            if let Some(k) = SCREENSHOT_KEYS.into_iter().find(|k| obj.contains_key(*k)) {
+                return Err(bad(
+                    &format!("{ptr}/{k}"),
+                    &format!("'{k}' goes with 'expect_screenshot'"),
+                ));
+            }
             let run_ptr = format!("{ptr}/run");
-            let argv = string_array(run, &run_ptr).map_err(|(p, m)| bad(&p, &m))?;
+            let argv = string_array(&obj["run"], &run_ptr).map_err(|(p, m)| bad(&p, &m))?;
             check_run(&argv).map_err(|m| bad(&run_ptr, &m))?;
             let expect = match obj.get("expect") {
                 None => Vec::new(),
@@ -200,6 +272,109 @@ fn parse_step(file: &Path, i: usize, v: &Value) -> Result<Step, CliError> {
             })
         }
     }
+}
+
+/// An optional integer key of `obj` within `min..=max`, or `default`.
+fn int_key(
+    file: &Path,
+    ptr: &str,
+    obj: &Map<String, Value>,
+    key: &str,
+    range: (u64, u64),
+    default: u64,
+) -> Result<u64, CliError> {
+    let Some(v) = obj.get(key) else {
+        return Ok(default);
+    };
+    v.as_u64()
+        .filter(|n| (range.0..=range.1).contains(n))
+        .ok_or_else(|| {
+            let max = if range.1 == u64::MAX {
+                String::new()
+            } else {
+                format!(" up to {}", range.1)
+            };
+            invalid(
+                file,
+                &format!("{ptr}/{key}"),
+                format!("'{key}' must be an integer from {}{max}", range.0),
+            )
+        })
+}
+
+fn parse_expect_screenshot(
+    file: &Path,
+    ptr: &str,
+    obj: &Map<String, Value>,
+) -> Result<Step, CliError> {
+    let baseline = obj["expect_screenshot"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            invalid(
+                file,
+                &format!("{ptr}/expect_screenshot"),
+                "'expect_screenshot' must be a non-empty string (the baseline path)",
+            )
+        })?;
+    let masks = match obj.get("mask") {
+        None => Vec::new(),
+        Some(m) => {
+            let mptr = format!("{ptr}/mask");
+            let arr = m
+                .as_array()
+                .ok_or_else(|| invalid(file, &mptr, "'mask' must be an array of rectangles"))?;
+            arr.iter()
+                .enumerate()
+                .map(|(i, r)| {
+                    mask_from_json(r).map_err(|msg| invalid(file, &format!("{mptr}/{i}"), msg))
+                })
+                .collect::<Result<Vec<_>, _>>()?
+        }
+    };
+    let threshold = int_key(
+        file,
+        ptr,
+        obj,
+        "threshold",
+        (0, 255),
+        u64::from(DEFAULT_THRESHOLD),
+    )?;
+    let max_diff_pixels = int_key(
+        file,
+        ptr,
+        obj,
+        "max_diff_pixels",
+        (0, u64::MAX),
+        DEFAULT_MAX_DIFF_PIXELS,
+    )?;
+    let stable_ms = int_key(
+        file,
+        ptr,
+        obj,
+        "stable_ms",
+        (1, u64::MAX),
+        DEFAULT_STABLE_MS,
+    )?;
+    let timeout_ms = int_key(
+        file,
+        ptr,
+        obj,
+        "timeout_ms",
+        (1, u64::MAX),
+        DEFAULT_SCREENSHOT_TIMEOUT_MS,
+    )?;
+    Ok(Step {
+        action: Action::ExpectScreenshot {
+            baseline: PathBuf::from(baseline),
+            masks,
+            // the range check above keeps this within u8
+            threshold: u8::try_from(threshold).unwrap_or(u8::MAX),
+            max_diff_pixels,
+            stable_ms,
+            timeout_ms,
+        },
+    })
 }
 
 fn parse_expect(file: &Path, ptr: &str, v: &Value) -> Result<Vec<(String, Value)>, CliError> {
@@ -516,11 +691,126 @@ mod tests {
             pointer_of(with_steps(json!([{"sleep_ms": 1, "expect": {}}]))),
             "/steps/0/expect"
         );
-        // expect_screenshot arrives with a later milestone: an unknown key for now
+        // exactly one action
         assert_eq!(
-            pointer_of(with_steps(json!([{"expect_screenshot": "a.png"}]))),
-            "/steps/0/expect_screenshot"
+            pointer_of(with_steps(
+                json!([{"expect_screenshot": "a.png", "run": ["status"]}])
+            )),
+            "/steps/0"
         );
+        assert_eq!(
+            pointer_of(with_steps(
+                json!([{"expect_screenshot": "a.png", "sleep_ms": 1}])
+            )),
+            "/steps/0"
+        );
+        // companion keys go with their own action
+        assert_eq!(
+            pointer_of(with_steps(json!([{"run": ["status"], "mask": []}]))),
+            "/steps/0/mask"
+        );
+        assert_eq!(
+            pointer_of(with_steps(json!([{"sleep_ms": 1, "timeout_ms": 5}]))),
+            "/steps/0/timeout_ms"
+        );
+        assert_eq!(
+            pointer_of(with_steps(
+                json!([{"expect_screenshot": "a.png", "expect": {}}])
+            )),
+            "/steps/0/expect"
+        );
+    }
+
+    fn shot(extra: Value) -> Value {
+        let mut step = json!({"expect_screenshot": "a/b.png"});
+        step.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        with_steps(json!([{"sleep_ms": 0}, step]))
+    }
+
+    #[test]
+    fn expect_screenshot_defaults_and_values() {
+        let sc = parse(shot(json!({}))).unwrap();
+        assert_eq!(
+            sc.steps[1].action,
+            Action::ExpectScreenshot {
+                baseline: PathBuf::from("a/b.png"),
+                masks: vec![],
+                threshold: 0,
+                max_diff_pixels: 0,
+                stable_ms: 300,
+                timeout_ms: 5000,
+            }
+        );
+        assert_eq!(sc.steps[1].action.name(), "expect_screenshot");
+        let sc = parse(shot(json!({
+            "mask": [{"x": 0, "y": 1, "width": 2, "height": 3}],
+            "threshold": 255, "max_diff_pixels": 162, "stable_ms": 1, "timeout_ms": 9, "note": "n"
+        })))
+        .unwrap();
+        assert_eq!(
+            sc.steps[1].action,
+            Action::ExpectScreenshot {
+                baseline: PathBuf::from("a/b.png"),
+                masks: vec![Rect {
+                    x: 0,
+                    y: 1,
+                    width: 2,
+                    height: 3
+                }],
+                threshold: 255,
+                max_diff_pixels: 162,
+                stable_ms: 1,
+                timeout_ms: 9,
+            }
+        );
+        let abs = with_steps(json!([{"expect_screenshot": "/abs/x.png"}]));
+        assert!(parse(abs).is_ok());
+    }
+
+    #[test]
+    fn expect_screenshot_ranges() {
+        for ok in [
+            json!({"threshold": 0}),
+            json!({"threshold": 255}),
+            json!({"max_diff_pixels": 0}),
+            json!({"max_diff_pixels": u64::MAX}),
+            json!({"stable_ms": 1}),
+            json!({"timeout_ms": 1}),
+            json!({"mask": []}),
+        ] {
+            assert!(parse(shot(ok.clone())).is_ok(), "{ok}");
+        }
+        let rect = |x: Value, w: Value| json!({"x": x, "y": 0, "width": w, "height": 1});
+        for (bad, at) in [
+            (json!({"threshold": 256}), "threshold"),
+            (json!({"threshold": -1}), "threshold"),
+            (json!({"threshold": 1.5}), "threshold"),
+            (json!({"max_diff_pixels": -1}), "max_diff_pixels"),
+            (json!({"max_diff_pixels": "1"}), "max_diff_pixels"),
+            (json!({"stable_ms": 0}), "stable_ms"),
+            (json!({"timeout_ms": 0}), "timeout_ms"),
+            (json!({"timeout_ms": null}), "timeout_ms"),
+            (json!({"mask": {}}), "mask"),
+            (json!({"mask": [3]}), "mask/0"),
+            (
+                json!({"mask": [rect(json!(0), json!(1)), rect(json!(-1), json!(1))]}),
+                "mask/1",
+            ),
+            (json!({"mask": [rect(json!(0), json!(0))]}), "mask/0"),
+            (json!({"mask": [rect(json!(0.5), json!(1))]}), "mask/0"),
+            (json!({"mask": [{"x": 0, "y": 0, "width": 1}]}), "mask/0"),
+            (json!({"expect_screenshot": ""}), "expect_screenshot"),
+            (json!({"expect_screenshot": 3}), "expect_screenshot"),
+            (json!({"nope": 1}), "nope"),
+        ] {
+            assert_eq!(
+                pointer_of(shot(bad.clone())),
+                format!("/steps/1/{at}"),
+                "{bad}"
+            );
+        }
     }
 
     #[test]
