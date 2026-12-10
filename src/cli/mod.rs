@@ -328,7 +328,15 @@ pub fn run() -> i32 {
             clap_error_result(&e)
         }
     };
-    output::emit(result)
+    let interrupted = matches!(&result, Err(e) if e.code == error::ErrorCode::Interrupted);
+    let code = output::emit(result);
+    // `test` ends by the signal that interrupted it, once its result is out, so that a shell loop
+    // or a parent sees a signalled process (doc/phase4.md §7.1). The default action is restored
+    // first; if the process somehow survives, the exit code of the error stands.
+    if interrupted && let Some(sig) = runner::interrupted_signal() {
+        let _ = signal_hook::low_level::emulate_default_handler(sig);
+    }
+    code
 }
 
 #[cfg(test)]

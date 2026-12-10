@@ -217,7 +217,7 @@ fn start_supervisor(paths: &SessionPaths, cfg: &LaunchConfig) -> Result<Value, C
     }
     #[expect(
         clippy::disallowed_methods,
-        reason = "starts the detached supervisor from the single-threaded CLI"
+        reason = "starts the detached supervisor; the pre_exec closure only makes async-signal-safe calls (setsid, fcntl), so this is safe while `test` runs its signal watcher thread"
     )]
     let mut child = cmd.spawn().map_err(|e| {
         fail_cleanup(CliError::internal(format!(

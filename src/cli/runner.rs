@@ -1,4 +1,5 @@
-//! `scryport test`: run scenario files in-process (doc/phase3.md §6.4, §6.7, §6.8, §7.3, §7.4).
+//! `scryport test`: run scenario files in-process (doc/phase3.md §6.4, §6.7, §6.8, §7.3, §7.4;
+//! doc/phase4.md §7 for the interruption by a signal).
 //!
 //! Every scenario gets a session of its own, started with the test defaults ([`TEST_ENV`]) and
 //! always stopped again. Steps run through the same command dispatch as the CLI itself; no
@@ -17,6 +18,8 @@ use serde_json::{Map, Value, json};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 /// Environment every session of `test` starts with, placed before the scenario's own `--env`
@@ -51,6 +54,8 @@ struct RunEnv<'a> {
     /// The baselines that an update run has written or confirmed so far, by resolved path
     /// (doc/phase3.md §2.1 I-21). Always empty without `--update-baselines`.
     known: RefCell<HashMap<PathBuf, KnownBaseline>>,
+    /// SIGINT, SIGTERM and SIGHUP (doc/phase4.md §7.1).
+    intr: Interrupt,
 }
 
 /// A baseline that this run has already settled, and who settled it.
@@ -117,6 +122,183 @@ impl Deadline {
 
 fn millis(d: Duration) -> u64 {
     u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
+}
+
+/// The signals `test` handles (doc/phase4.md §7.1).
+const HANDLED_SIGNALS: [i32; 3] = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP];
+
+/// The signal that interrupted this process's run: set only when [`run`] returns the
+/// `interrupted` error, read by `cli::run` to end the process by that signal.
+static INTERRUPTED: AtomicI32 = AtomicI32::new(0);
+
+/// The signal that ended the run (see [`INTERRUPTED`]), if it ended by one.
+pub fn interrupted_signal() -> Option<i32> {
+    match INTERRUPTED.load(Ordering::SeqCst) {
+        0 => None,
+        sig => Some(sig),
+    }
+}
+
+fn signal_name(sig: i32) -> &'static str {
+    match sig {
+        libc::SIGINT => "SIGINT",
+        libc::SIGTERM => "SIGTERM",
+        libc::SIGHUP => "SIGHUP",
+        _ => "a signal",
+    }
+}
+
+/// The `interrupted` error: what a scenario's failure and the whole run report. `cut_short` is the
+/// error the step had when the signal cut it short, if it had one (doc/phase4.md §7.1).
+fn interrupted_error(sig: i32, cut_short: Option<Value>) -> CliError {
+    let name = signal_name(sig);
+    let mut details = Map::new();
+    details.insert("signal".into(), json!(name));
+    if let Some(cut) = cut_short {
+        details.insert("cut_short".into(), cut);
+    }
+    CliError::new(ErrorCode::Interrupted, format!("interrupted by {name}"))
+        .hint("the session of the scenario was stopped; run the scenarios again")
+        .details(Value::Object(details))
+}
+
+/// Whether `sig` was ignored (SIG_IGN) when `test` started: `nohup` and background jobs rely on
+/// the inherited setting, so such a signal is left alone.
+fn is_ignored(sig: i32) -> bool {
+    // SAFETY: `sigaction` with a null new action only reads the current action into `old`, a
+    // valid and writable struct (all zeroes is a valid `sigaction`).
+    unsafe {
+        let mut old: libc::sigaction = std::mem::zeroed();
+        libc::sigaction(sig, std::ptr::null(), &mut old) == 0 && old.sa_sigaction == libc::SIG_IGN
+    }
+}
+
+/// A session this run started and has not yet stopped, and the scenario's artifacts directory.
+struct Owned {
+    paths: SessionPaths,
+    dir: PathBuf,
+}
+
+/// What the main thread and the signal watcher share, under one lock so that they never stop the
+/// same session concurrently.
+#[derive(Default)]
+struct Slot {
+    /// The session of the scenario in progress, once `launch` has started it.
+    owned: Option<Owned>,
+    /// The watcher copied the logs of the session and stopped it.
+    stopped_by_watcher: bool,
+}
+
+/// The interruption of a run by SIGINT, SIGTERM or SIGHUP (doc/phase4.md §7.1).
+///
+/// The handlers only set atomics. A watcher thread wakes on the first signal and, when the main
+/// thread has registered a session, copies its logs and stops it, so that a step blocked in the
+/// supervisor ends at once. The main thread checks [`Interrupt::received`] between steps and
+/// scenarios and sleeps in short slices. A second signal of any of the three kinds runs the
+/// default action of that signal (the process dies by it).
+#[derive(Clone)]
+struct Interrupt {
+    /// Set when the first signal arrived (the condition of the second signal's default action).
+    first: Arc<AtomicBool>,
+    /// The number of the first signal; stored before `first` is set.
+    signal: Arc<AtomicUsize>,
+    slot: Arc<Mutex<Slot>>,
+}
+
+impl Interrupt {
+    /// No handler installed: a signal never arrives.
+    fn quiet() -> Interrupt {
+        Interrupt {
+            first: Arc::new(AtomicBool::new(false)),
+            signal: Arc::new(AtomicUsize::new(0)),
+            slot: Arc::new(Mutex::new(Slot::default())),
+        }
+    }
+
+    /// Install the handlers and the watcher thread. A signal that is ignored now stays ignored.
+    fn install() -> Interrupt {
+        let intr = Interrupt::quiet();
+        let mut handled = Vec::new();
+        for sig in HANDLED_SIGNALS {
+            if is_ignored(sig) {
+                continue;
+            }
+            // The conditional default must come first: on the first signal the flag is still
+            // false when it runs, and on the second it is true.
+            let registered =
+                signal_hook::flag::register_conditional_default(sig, intr.first.clone())
+                    .and_then(|_| {
+                        let value = usize::try_from(sig).unwrap_or(0);
+                        signal_hook::flag::register_usize(sig, intr.signal.clone(), value)
+                    })
+                    .and_then(|_| signal_hook::flag::register(sig, intr.first.clone()));
+            match registered {
+                Ok(_) => handled.push(sig),
+                Err(e) => output::verbose(format!("cannot handle signal {sig}: {e}")),
+            }
+        }
+        if handled.is_empty() {
+            return intr;
+        }
+        match signal_hook::iterator::Signals::new(&handled) {
+            Ok(mut signals) => {
+                let slot = intr.slot.clone();
+                let spawned = std::thread::Builder::new()
+                    .name("scryport-signals".into())
+                    .spawn(move || {
+                        if signals.forever().next().is_some() {
+                            Interrupt::stop_owned_session(&slot);
+                        }
+                    });
+                if let Err(e) = spawned {
+                    output::verbose(format!("cannot start the signal watcher: {e}"));
+                }
+            }
+            Err(e) => output::verbose(format!("cannot watch signals: {e}")),
+        }
+        intr
+    }
+
+    fn lock(slot: &Mutex<Slot>) -> MutexGuard<'_, Slot> {
+        slot.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The watcher's work: copy the logs of the registered session and stop it. The lock is held
+    /// throughout, so the main thread's own cleanup waits and then sees that it is done.
+    fn stop_owned_session(slot: &Mutex<Slot>) {
+        let mut g = Interrupt::lock(slot);
+        if let Some(o) = g.owned.take() {
+            copy_logs(&o.paths, &o.dir);
+            let _ = lifecycle::stop_session(&o.paths, STOP_TIMEOUT_MS);
+            g.stopped_by_watcher = true;
+        }
+    }
+
+    /// The number of the first signal received, if one has arrived.
+    fn received(&self) -> Option<i32> {
+        self.first
+            .load(Ordering::SeqCst)
+            .then(|| i32::try_from(self.signal.load(Ordering::SeqCst)).unwrap_or(0))
+    }
+
+    /// `Err(interrupted)` once a signal has arrived.
+    fn check(&self) -> Result<(), CliError> {
+        self.received()
+            .map_or(Ok(()), |sig| Err(interrupted_error(sig, None)))
+    }
+
+    /// The main thread's session is up: from now on the watcher may stop it.
+    fn register(&self, owned: Owned) {
+        Interrupt::lock(&self.slot).owned = Some(owned);
+    }
+
+    /// The main thread is about to clean up the session itself. Waits for a watcher that is
+    /// stopping it. `false`: the watcher has done it, so there is nothing left to do.
+    fn reclaim(&self) -> bool {
+        let mut g = Interrupt::lock(&self.slot);
+        g.owned = None;
+        !g.stopped_by_watcher
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -238,6 +420,8 @@ pub fn run(
     if let Some(s) = explicit_session {
         crate::session::validate_name(s)?;
     }
+    // From here to the end of the run (doc/phase4.md §7.1); only `test` handles these signals.
+    let intr = Interrupt::install();
     let scenarios = scenario::load_all(o.scenarios)?;
     let baselines = o.baselines.map(super::absolute).transpose()?;
     let artifacts = prepare_artifacts(o.artifacts, &scenarios, baselines.as_deref())?;
@@ -247,12 +431,17 @@ pub fn run(
         update: o.update,
         deadline,
         known: RefCell::new(HashMap::new()),
+        intr: intr.clone(),
     };
     let pid = std::process::id();
 
     let mut outcomes: Vec<Outcome> = Vec::with_capacity(scenarios.len());
     let mut timed_out = false;
     for (i, sc) in scenarios.iter().enumerate() {
+        if intr.received().is_some() {
+            outcomes.push(Outcome::skipped(sc, &artifacts));
+            continue;
+        }
         if timed_out || deadline.exhausted() {
             timed_out = true;
             outcomes.push(Outcome::skipped(sc, &artifacts));
@@ -291,36 +480,83 @@ pub fn run(
     );
     write_report(&report_path, &report)?;
 
-    let total = outcomes.len();
+    let tally = Tally {
+        failed,
+        errors,
+        skipped,
+        total: outcomes.len(),
+    };
     let hint = format!(
         "details are in {} and in the directories under {}",
         report_path.display(),
         artifacts.display()
     );
+    let signal = intr.received();
+    if let Some(sig) = signal {
+        INTERRUPTED.store(sig, Ordering::SeqCst);
+    }
+    let timeout_ms = timed_out.then_some(deadline.total_ms);
+    verdict(report, &tally, timeout_ms, signal, hint)
+}
+
+/// How many scenarios ended how.
+struct Tally {
+    failed: usize,
+    errors: usize,
+    skipped: usize,
+    total: usize,
+}
+
+/// The result of the run once the report is written. The order is: interrupted (a signal),
+/// timeout (`timeout_ms` is the whole run's limit when it was reached), test_error, test_failed,
+/// ok (doc/phase4.md §7.1; `usage` came before the run).
+fn verdict(
+    report: Map<String, Value>,
+    t: &Tally,
+    timeout_ms: Option<u64>,
+    signal: Option<i32>,
+    hint: String,
+) -> Result<Map<String, Value>, CliError> {
     let details = Value::Object(report.clone());
-    if timed_out {
+    if let Some(sig) = signal {
         return Err(CliError::new(
-            ErrorCode::Timeout,
+            ErrorCode::Interrupted,
             format!(
-                "the --timeout of {} ms for the whole run was reached ({skipped} of {total} scenarios were not run)",
-                deadline.total_ms
+                "interrupted by {} ({} of {} scenarios were not run)",
+                signal_name(sig),
+                t.skipped,
+                t.total
             ),
         )
         .hint(hint)
         .details(details));
     }
-    if errors > 0 {
+    if let Some(total_ms) = timeout_ms {
         return Err(CliError::new(
-            ErrorCode::TestError,
-            format!("{errors} of {total} scenarios could not be run to the end"),
+            ErrorCode::Timeout,
+            format!(
+                "the --timeout of {total_ms} ms for the whole run was reached ({} of {} scenarios were not run)",
+                t.skipped, t.total
+            ),
         )
         .hint(hint)
         .details(details));
     }
-    if failed > 0 {
+    if t.errors > 0 {
+        return Err(CliError::new(
+            ErrorCode::TestError,
+            format!(
+                "{} of {} scenarios could not be run to the end",
+                t.errors, t.total
+            ),
+        )
+        .hint(hint)
+        .details(details));
+    }
+    if t.failed > 0 {
         return Err(CliError::new(
             ErrorCode::TestFailed,
-            format!("{failed} of {total} scenarios failed"),
+            format!("{} of {} scenarios failed", t.failed, t.total),
         )
         .hint(hint)
         .details(details));
@@ -395,11 +631,36 @@ fn resolve_once(p: &Path) -> PathBuf {
     below(PathBuf::new(), &comps)
 }
 
+/// The working directory of the application of `sc`, and its program when that is a path (it
+/// contains '/'), resolved as `launch` resolves them: `--cwd` against the working directory of
+/// `test`, the program against the application's working directory. A bare program name is
+/// looked up in `PATH`, so it is not a place. `None` when the scenario's `launch` does not parse
+/// (a loaded scenario's always does).
+fn launch_places(sc: &Scenario) -> Result<Option<(PathBuf, Option<PathBuf>)>, CliError> {
+    let argv: Vec<String> = std::iter::once("launch".to_string())
+        .chain(sc.launch.iter().cloned())
+        .collect();
+    let Ok(Cli {
+        command: Command::Launch { cwd, command, .. },
+        ..
+    }) = parse_cli(&argv)
+    else {
+        return Ok(None);
+    };
+    let cwd = super::absolute(cwd.as_deref().unwrap_or(Path::new(".")))?;
+    let program = command
+        .first()
+        .filter(|c| c.contains('/'))
+        .map(|c| cwd.join(c));
+    Ok(Some((cwd, program)))
+}
+
 /// Make the artifacts directory ready (doc/phase3.md §6.7) and return its absolute path.
 ///
 /// Clearing must never delete something the run needs: this refuses (`usage`, nothing deleted or
 /// created) when the baselines directory or the location of any baseline is inside the
-/// artifacts directory, and when a scenario file is inside one that would be cleared.
+/// artifacts directory, when the working directory or the program path of an application is
+/// inside it, and when a scenario file is inside one that would be cleared.
 fn prepare_artifacts(
     dir: &Path,
     scenarios: &[Scenario],
@@ -433,6 +694,26 @@ fn prepare_artifacts(
                     dir.display()
                 ),
                 "keep the baselines outside --artifacts; nothing was deleted",
+            ));
+        }
+    }
+    // The application must not live where every run clears (doc/phase4.md §7.3), marker or not.
+    for sc in scenarios {
+        let Some((cwd, program)) = launch_places(sc)? else {
+            continue;
+        };
+        let offender = std::iter::once(("working directory", cwd))
+            .chain(program.map(|p| ("program", p)))
+            .find(|(_, p)| resolve_lenient(p).starts_with(&real_dir));
+        if let Some((what, place)) = offender {
+            return Err(usage(
+                format!(
+                    "the {what} {} of the application of scenario '{}' is inside the artifacts directory {}, which every run clears",
+                    place.display(),
+                    sc.name,
+                    dir.display()
+                ),
+                "move the artifacts directory or the application; nothing was deleted",
             ));
         }
     }
@@ -509,7 +790,8 @@ struct Setup<'a> {
 struct Work {
     p: Progress,
     /// This run started the session, so it must stop it and may copy its logs. False until
-    /// `launch` has succeeded (or panicked); a failed `launch` has cleaned up after itself.
+    /// `launch` has succeeded (or panicked in a session directory this process created, see
+    /// `owns_after_panic`); a failed `launch` has cleaned up after itself.
     owned: bool,
     updated: Vec<PathBuf>,
     /// The step and action that are being run: what a panic is blamed on.
@@ -596,8 +878,9 @@ fn run_scenario_with(
         }));
         p.status = Status::Error;
     }
-    // Never touch a session that this run did not start.
-    if owned {
+    // Never touch a session that this run did not start. When a signal arrived, the watcher may
+    // have copied the logs and stopped the session already (doc/phase4.md §7.1).
+    if owned && env.intr.reclaim() {
         if p.status != Status::Passed {
             copy_logs(paths, &dir);
         }
@@ -608,6 +891,17 @@ fn run_scenario_with(
             p.fail(None, "stop", e);
             copy_logs(paths, &dir);
         }
+    }
+    // A signal cut this scenario short (doc/phase4.md §7.1): unless it had passed, it is an
+    // `interrupted` error, and the error it had is kept as `cut_short`.
+    if let Some(sig) = env.intr.received()
+        && p.status != Status::Passed
+        && let Some(f) = p.failure.as_mut()
+        && f.error.code != ErrorCode::Interrupted
+    {
+        let cut = f.error.to_json()["error"].clone();
+        f.error = interrupted_error(sig, Some(cut));
+        p.status = Status::Error;
     }
     Outcome {
         name: sc.name.clone(),
@@ -643,18 +937,33 @@ fn scenario_work(s: &Setup, w: &mut Work) {
     // itself (doc/phase1.md; every failure path of src/cli/launch.rs removes the session), and
     // when it fails with `session_exists` the session of that name belongs to somebody else (a
     // race with the check above): neither stopping it nor copying its logs is ours to do. Only a
-    // panic inside `launch` can leave a half-started session of ours behind.
-    match launch(sc, session, deadline) {
-        Ok(()) => w.owned = true,
-        Err(f) => {
-            w.owned = f.panicked;
-            w.p.fail(None, "launch", f.error);
-            return;
-        }
+    // panic inside `launch` can leave a half-started session of ours behind, and then only if the
+    // directory is one this process created (doc/phase4.md §7.4): a panic before it was made,
+    // while somebody else made one of that name, leaves nothing of ours.
+    let launched = launch(sc, session, deadline);
+    w.owned = match &launched {
+        Ok(()) => true,
+        Err(f) => owns_after_panic(f, s.paths),
+    };
+    if w.owned {
+        // From now on a signal may stop the session while a step is blocked.
+        s.env.intr.register(Owned {
+            paths: s.paths.clone(),
+            dir: dir.to_path_buf(),
+        });
+    }
+    if let Err(f) = launched {
+        w.p.fail(None, "launch", f.error);
+        return;
     }
     for (i, step) in sc.steps.iter().enumerate() {
         let action = step.action.name();
         w.at = (Some(i), action);
+        // A signal that arrived during `launch` or the previous step.
+        if let Err(e) = s.env.intr.check() {
+            w.p.fail(Some(i), action, e);
+            return;
+        }
         if deadline.exhausted() {
             w.p.fail(Some(i), action, deadline.error());
             return;
@@ -671,6 +980,12 @@ fn scenario_work(s: &Setup, w: &mut Work) {
             return;
         }
     }
+}
+
+/// After a failed `launch`, the session is ours only if `launch` panicked and the session
+/// directory is one this process created (doc/phase4.md §7.4).
+fn owns_after_panic(f: &LaunchFailure, paths: &SessionPaths) -> bool {
+    f.panicked && paths.created_by_this_process()
 }
 
 /// Copy the `*.log` files of the session directory into `dir`.
@@ -776,7 +1091,16 @@ fn exec_step(
     match action {
         Action::Sleep { ms } => {
             let remaining = deadline.remaining_ms();
-            std::thread::sleep(Duration::from_millis((*ms).min(remaining)));
+            let end = Instant::now() + Duration::from_millis((*ms).min(remaining));
+            // In short slices, so that a signal ends the step at once (doc/phase4.md §7.1).
+            loop {
+                st.run.intr.check()?;
+                let left = end.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    break;
+                }
+                std::thread::sleep(left.min(Duration::from_millis(50)));
+            }
             if *ms > remaining {
                 return Err(deadline.error());
             }
@@ -1044,7 +1368,12 @@ fn expect_screenshot(
 
     let mut base: Option<Image> = None;
     let mut last: Option<(Image, Comparison)> = None;
-    while let Some(actual) = settle_and_capture()? {
+    loop {
+        // Between the attempts (doc/phase4.md §7.1).
+        st.run.intr.check()?;
+        let Some(actual) = settle_and_capture()? else {
+            break;
+        };
         if base.is_none() {
             if !paths.baseline.exists() {
                 let at = st
@@ -1477,11 +1806,21 @@ mod tests {
         deadline_ms: u64,
         work: impl FnOnce(&Setup, &mut Work),
     ) -> (Outcome, bool) {
+        run_with_intr(t, deadline_ms, Interrupt::quiet(), work)
+    }
+
+    fn run_with_intr(
+        t: &Path,
+        deadline_ms: u64,
+        intr: Interrupt,
+        work: impl FnOnce(&Setup, &mut Work),
+    ) -> (Outcome, bool) {
         let env = RunEnv {
             baselines: None,
             update: false,
             deadline: Deadline::after_ms(deadline_ms),
             known: RefCell::new(HashMap::new()),
+            intr,
         };
         let sc = scenario_in(t.join("s.json"));
         let paths = SessionPaths::new(&t.join("sessions"), "sess");
@@ -1621,5 +1960,199 @@ mod tests {
         assert_eq!(d["baseline"], "/b/shared.png");
         assert_eq!(d["diff_pixels"], 1);
         assert_eq!(d["actual"], "/art/s/3-shared.actual.png");
+    }
+
+    /// An `Interrupt` that has received `sig`, as the handlers would have left it.
+    fn signalled(sig: i32) -> Interrupt {
+        let i = Interrupt::quiet();
+        i.signal
+            .store(usize::try_from(sig).unwrap(), Ordering::SeqCst);
+        i.first.store(true, Ordering::SeqCst);
+        i
+    }
+
+    #[test]
+    fn a_scenario_cut_short_by_a_signal_is_an_interrupted_error() {
+        let t = tempfile::tempdir().unwrap();
+        // the step had an error of its own (the session went away under it): kept as cut_short
+        let gone = || CliError::new(ErrorCode::SessionNotFound, "no such session");
+        let (out, stopped) = run_with_intr(t.path(), 60_000, signalled(libc::SIGTERM), |_, w| {
+            w.owned = true;
+            w.p.steps = 2;
+            w.p.fail(Some(1), "wait", gone());
+        });
+        assert!(stopped, "nothing stopped it before, so this thread does");
+        assert_eq!(out.status, Status::Error);
+        let f = out.failure.as_ref().unwrap();
+        assert_eq!((f.step, f.action), (Some(1), "wait"));
+        assert_eq!(f.error.code, ErrorCode::Interrupted);
+        assert_eq!(f.error.message, "interrupted by SIGTERM");
+        let d = f.error.details.as_ref().unwrap();
+        assert_eq!(d["signal"], "SIGTERM");
+        assert_eq!(d["cut_short"]["code"], "session_not_found");
+        // a failed scenario becomes an error too, and the step's own error is not lost
+        let mismatch = CliError::new(ErrorCode::ExpectMismatch, "m");
+        let (out, _) = run_with_intr(t.path(), 60_000, signalled(libc::SIGINT), |_, w| {
+            w.p.fail(Some(0), "run", mismatch);
+        });
+        assert_eq!(out.status, Status::Error);
+        let d = out.failure.as_ref().unwrap().error.details.clone().unwrap();
+        assert_eq!(d["signal"], "SIGINT");
+        assert_eq!(d["cut_short"]["code"], "expect_mismatch");
+        // an interrupted step (no error of its own) is not wrapped again
+        let (out, _) = run_with_intr(t.path(), 60_000, signalled(libc::SIGHUP), |_, w| {
+            w.p.fail(Some(0), "sleep_ms", interrupted_error(libc::SIGHUP, None));
+        });
+        let d = out.failure.as_ref().unwrap().error.details.clone().unwrap();
+        assert_eq!(d, json!({"signal": "SIGHUP"}));
+        // a scenario that passed stays passed
+        let (out, _) = run_with_intr(t.path(), 60_000, signalled(libc::SIGINT), |_, _| {});
+        assert_eq!(out.status, Status::Passed);
+        assert!(out.failure.is_none());
+    }
+
+    #[test]
+    fn the_watcher_having_stopped_the_session_leaves_nothing_to_stop() {
+        let t = tempfile::tempdir().unwrap();
+        let intr = signalled(libc::SIGTERM);
+        intr.slot.lock().unwrap().stopped_by_watcher = true;
+        let (out, stopped) = run_with_intr(t.path(), 60_000, intr, |_, w| {
+            w.owned = true;
+            w.p.fail(Some(0), "wait", CliError::new(ErrorCode::Timeout, "t"));
+        });
+        assert!(!stopped);
+        assert_eq!(code_of(&out), ErrorCode::Interrupted);
+    }
+
+    #[test]
+    fn the_signal_is_checked_and_named() {
+        let quiet = Interrupt::quiet();
+        assert_eq!(quiet.received(), None);
+        assert!(quiet.check().is_ok());
+        let i = signalled(libc::SIGHUP);
+        assert_eq!(i.received(), Some(libc::SIGHUP));
+        let e = i.check().unwrap_err();
+        assert_eq!(e.code, ErrorCode::Interrupted);
+        assert_eq!(e.message, "interrupted by SIGHUP");
+        assert_eq!(signal_name(libc::SIGINT), "SIGINT");
+        assert_eq!(signal_name(libc::SIGTERM), "SIGTERM");
+    }
+
+    #[test]
+    fn the_top_level_order_is_interrupted_timeout_test_error_test_failed_ok() {
+        let tally = Tally {
+            failed: 1,
+            errors: 1,
+            skipped: 2,
+            total: 5,
+        };
+        let go =
+            |timeout, signal| verdict(Map::new(), &tally, timeout, signal, "h".into()).unwrap_err();
+        let e = go(Some(100), Some(libc::SIGTERM));
+        assert_eq!(e.code, ErrorCode::Interrupted);
+        assert_eq!(
+            e.message,
+            "interrupted by SIGTERM (2 of 5 scenarios were not run)"
+        );
+        assert_eq!(e.details, Some(json!({})));
+        assert_eq!(go(Some(100), None).code, ErrorCode::Timeout);
+        assert_eq!(go(None, None).code, ErrorCode::TestError);
+        let no_errors = Tally { errors: 0, ..tally };
+        let e = verdict(Map::new(), &no_errors, None, None, "h".into()).unwrap_err();
+        assert_eq!(e.code, ErrorCode::TestFailed);
+        let clean = Tally {
+            failed: 0,
+            errors: 0,
+            skipped: 0,
+            total: 5,
+        };
+        assert!(verdict(Map::new(), &clean, None, None, "h".into()).is_ok());
+        // even a clean run is interrupted by a signal that arrived before the result was made
+        let e = verdict(Map::new(), &clean, None, Some(libc::SIGINT), "h".into()).unwrap_err();
+        assert_eq!(e.code, ErrorCode::Interrupted);
+    }
+
+    /// A scenario that launches `program` (with `--cwd` when `cwd` is given).
+    fn scenario_launching(cwd: Option<&Path>, program: &str) -> Scenario {
+        let mut launch = Vec::new();
+        if let Some(c) = cwd {
+            launch.extend(["--cwd".to_string(), c.display().to_string()]);
+        }
+        launch.extend(["--".to_string(), program.to_string()]);
+        Scenario {
+            name: "app".into(),
+            file: PathBuf::from("/nowhere/app.json"),
+            launch,
+            steps: vec![],
+        }
+    }
+
+    #[test]
+    fn the_application_may_not_live_in_the_artifacts_directory() {
+        let t = tempfile::tempdir().unwrap();
+        let art = t.path().join("art");
+        prepare_artifacts(&art, &[], None).unwrap();
+        std::fs::write(art.join("stale.txt"), "x").unwrap();
+        std::fs::create_dir_all(art.join("sub")).unwrap();
+        let outside = t.path().join("elsewhere");
+        std::fs::create_dir(&outside).unwrap();
+        let refused = |sc: Scenario| {
+            let e = prepare_artifacts(&art, &[sc], None).unwrap_err();
+            assert_eq!(e.code, ErrorCode::Usage);
+            assert_eq!(e.details.as_ref().unwrap()["path"], json!(art));
+            assert!(e.message.contains("scenario 'app'"), "{}", e.message);
+            assert!(art.join("stale.txt").is_file(), "nothing is deleted");
+            assert!(art.join(MARKER).is_file());
+        };
+        // the working directory: inside, and the directory itself
+        refused(scenario_launching(Some(&art.join("sub")), "app"));
+        refused(scenario_launching(Some(&art), "app"));
+        // a spelling with `..`
+        refused(scenario_launching(Some(&outside.join("../art/sub")), "app"));
+        // the program path, resolved against the working directory
+        refused(scenario_launching(Some(&art), "./x/app"));
+        let abs = art.join("bin/app");
+        refused(scenario_launching(Some(&outside), abs.to_str().unwrap()));
+        refused(scenario_launching(Some(&outside), "../art/sub/app"));
+        // a bare name is looked up in PATH, whatever the directory holds
+        std::fs::write(art.join("app"), "x").unwrap();
+        prepare_artifacts(&art, &[scenario_launching(Some(&outside), "app")], None).unwrap();
+        // a program path and a working directory outside are fine; the stale file is cleared then
+        std::fs::write(art.join("stale.txt"), "x").unwrap();
+        let sc = scenario_launching(Some(&outside), "./app");
+        prepare_artifacts(&art, &[sc], None).unwrap();
+        assert!(!art.join("stale.txt").exists());
+        // a refusal creates nothing
+        let fresh = t.path().join("fresh");
+        let e = prepare_artifacts(&fresh, &[scenario_launching(Some(&fresh), "app")], None)
+            .unwrap_err();
+        assert_eq!(e.code, ErrorCode::Usage);
+        assert!(!fresh.exists());
+        // a scenario whose launch does not parse (the unit-test helpers') is not checked
+        prepare_artifacts(&art, &[scenario_in(outside.join("s.json"))], None).unwrap();
+    }
+
+    #[test]
+    fn a_session_after_a_launch_panic_is_ours_only_if_this_process_made_the_directory() {
+        let t = tempfile::tempdir().unwrap();
+        let panicked = LaunchFailure {
+            error: CliError::internal("internal panic"),
+            panicked: true,
+        };
+        let failed = LaunchFailure {
+            error: CliError::internal("x"),
+            panicked: false,
+        };
+        // somebody else's directory (or none yet): not ours
+        let theirs = SessionPaths::new(t.path(), "theirs");
+        assert!(!owns_after_panic(&panicked, &theirs));
+        std::fs::create_dir_all(&theirs.dir).unwrap();
+        assert!(!owns_after_panic(&panicked, &theirs));
+        // one that `launch` created before it panicked: ours
+        let mine = SessionPaths::new(t.path(), "mine");
+        mine.create_session_dir().unwrap();
+        assert!(owns_after_panic(&panicked, &mine));
+        // a launch that failed without panicking cleaned up after itself
+        assert!(!owns_after_panic(&failed, &mine));
     }
 }

@@ -29,6 +29,7 @@ pub enum ErrorCode {
     ExpectMismatch,
     TestFailed,
     TestError,
+    Interrupted,
 }
 
 impl ErrorCode {
@@ -39,7 +40,7 @@ impl ErrorCode {
             reason = "exhaustive list used by the §7.2 exit-code table test"
         )
     )]
-    pub const ALL: [ErrorCode; 24] = [
+    pub const ALL: [ErrorCode; 25] = [
         ErrorCode::DependencyMissing,
         ErrorCode::DisplayStartFailed,
         ErrorCode::DisplayLost,
@@ -64,6 +65,7 @@ impl ErrorCode {
         ErrorCode::ExpectMismatch,
         ErrorCode::TestFailed,
         ErrorCode::TestError,
+        ErrorCode::Interrupted,
     ];
 
     /// Process exit code (1 runtime, 2 usage, 3 session state, 4 timeout, 5 app not running,
@@ -73,7 +75,7 @@ impl ErrorCode {
         match self {
             DependencyMissing | DisplayStartFailed | DisplayLost | AppStartFailed
             | WindowNotFound | VersionMismatch | Internal | NodeNotFound | AdapterError
-            | TestError => 1,
+            | TestError | Interrupted => 1,
             Usage | OutOfBounds | UnknownKey | UnsupportedCharacter | MethodNotSupported => 2,
             SessionNotFound | SessionExists | AdapterNotConnected => 3,
             Timeout => 4,
@@ -108,6 +110,7 @@ impl ErrorCode {
             ErrorCode::ExpectMismatch => "expect_mismatch",
             ErrorCode::TestFailed => "test_failed",
             ErrorCode::TestError => "test_error",
+            ErrorCode::Interrupted => "interrupted",
         }
     }
 }
@@ -214,6 +217,7 @@ mod tests {
             (ExpectMismatch, 6),
             (TestFailed, 6),
             (TestError, 1),
+            (Interrupted, 1),
         ];
         assert_eq!(table.len(), ErrorCode::ALL.len());
         for (c, e) in table {
