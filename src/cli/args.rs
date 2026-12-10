@@ -226,6 +226,15 @@ pub enum Command {
         #[arg(long, value_name = "PATH")]
         diff: Option<PathBuf>,
     },
+    /// Run scenario files (regression tests)
+    Test {
+        /// Scenario files, or directories whose *.json files are run in name order
+        #[arg(required = true, value_name = "SCENARIO")]
+        scenarios: Vec<PathBuf>,
+        /// Directory for logs, screenshots and report.json
+        #[arg(long, value_name = "DIR", default_value = "scryport-artifacts")]
+        artifacts: PathBuf,
+    },
     /// Print the version
     Version,
     /// Internal: run the detached session supervisor
@@ -697,6 +706,38 @@ mod tests {
             }
             c => panic!("{c:?}"),
         }
+    }
+
+    #[test]
+    fn test_command_parses_scenarios_and_artifacts() {
+        match cmd(&["test", "a.json", "dir"]) {
+            Command::Test {
+                scenarios,
+                artifacts,
+            } => {
+                assert_eq!(scenarios, [PathBuf::from("a.json"), PathBuf::from("dir")]);
+                assert_eq!(artifacts, PathBuf::from("scryport-artifacts"));
+            }
+            c => panic!("{c:?}"),
+        }
+        match cmd(&["test", "--artifacts", "out", "a.json"]) {
+            Command::Test {
+                scenarios,
+                artifacts,
+            } => {
+                assert_eq!(scenarios, [PathBuf::from("a.json")]);
+                assert_eq!(artifacts, PathBuf::from("out"));
+            }
+            c => panic!("{c:?}"),
+        }
+        assert_eq!(kind(&["test"]), ErrorKind::MissingRequiredArgument);
+        assert_eq!(
+            kind(&["test", "--artifacts", "out"]),
+            ErrorKind::MissingRequiredArgument
+        );
+        // the global flags apply to `test`
+        let c = parse(&["test", "a.json", "--timeout", "9", "--session", "s"]).unwrap();
+        assert_eq!((c.timeout, c.session.as_deref()), (Some(9), Some("s")));
     }
 
     #[test]

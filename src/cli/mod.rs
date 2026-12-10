@@ -5,6 +5,8 @@ pub mod inspect;
 pub mod launch;
 pub mod lifecycle;
 pub mod output;
+pub mod runner;
+pub mod scenario;
 
 use crate::session::meta::SessionState;
 use crate::session::{self, protocol::PROTOCOL_VERSION, stale};
@@ -72,6 +74,7 @@ fn strip_ansi(s: &str) -> String {
 fn default_timeout_ms(cmd: &Command) -> u64 {
     match cmd {
         Command::Launch { .. } | Command::Wait { .. } => 10_000,
+        Command::Test { .. } => 600_000,
         _ => 5_000,
     }
 }
@@ -147,6 +150,17 @@ fn dispatch(cli: &Cli, ctx: &Ctx) -> Result<Map<String, Value>, CliError> {
             masks: mask,
             diff: diff.as_deref(),
         }),
+        Command::Test {
+            scenarios,
+            artifacts,
+        } => runner::run(
+            ctx,
+            cli.session.as_deref(),
+            &runner::Opts {
+                scenarios,
+                artifacts,
+            },
+        ),
         Command::Windows => lifecycle::call_session(ctx, "windows", json!({})),
         Command::Screenshot { output, window } => {
             let output = output.as_deref().map(absolute).transpose()?;
@@ -251,8 +265,12 @@ fn dispatch(cli: &Cli, ctx: &Ctx) -> Result<Map<String, Value>, CliError> {
 
 fn run_parsed(cli: Cli) -> Result<Map<String, Value>, CliError> {
     output::set_verbose(cli.verbose);
-    // `version` and `compare` use no session: the name is not taken from the environment.
-    let name = if matches!(cli.command, Command::Version | Command::Compare { .. }) {
+    // `version`, `compare` and `test` use no session of the environment: `test` starts sessions
+    // of its own (`--session` or `test-<pid>-<n>`), never `SCRYPORT_SESSION` or `default`.
+    let name = if matches!(
+        cli.command,
+        Command::Version | Command::Compare { .. } | Command::Test { .. }
+    ) {
         session::DEFAULT_SESSION.to_string()
     } else {
         session::resolve_name(cli.session.as_deref())?

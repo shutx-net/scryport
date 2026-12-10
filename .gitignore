@@ -1,4 +1,5 @@
 /target
 /result
 /result-*
+/scryport-artifacts
 /fixtures/raylib-odin/scryport-raylib-odin
