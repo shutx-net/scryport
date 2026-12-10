@@ -13,7 +13,8 @@ pub struct Cli {
     /// Session name (default: $SCRYPORT_SESSION or "default")
     #[arg(long, global = true)]
     pub session: Option<String>,
-    /// Command timeout in milliseconds (default: 10000 for launch/wait, 5000 otherwise)
+    /// Command timeout in milliseconds (default: 10000 for launch/wait, 600000 for test, 5000
+    /// otherwise)
     #[arg(long, global = true)]
     pub timeout: Option<u64>,
     /// Print diagnostics to stderr
