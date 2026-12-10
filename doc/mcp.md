@@ -314,4 +314,4 @@ The order matters: the version check runs before the method is looked up. So, wh
 - One process per call costs a few milliseconds, which is small compared with an operation. The server runs as many children at once as the client asks for.
 - Cancellation cannot undo what a command already did (a click that was sent stays sent), and a cancelled `launch` may leave a session (section 8).
 - The server is Linux-only like the CLI.
-- Real-client coverage is thin: only Claude Code 2.1.332 was connected, over 2026-07-28 and without a tool call (section 2.2). Everything else (the earlier handshake, tool calls, cancellation, shutdown) is exercised by the repository's integration tests with a client written for them (`tests/mcp.rs`).
+- Real-client coverage is thin: only Claude Code 2.1.332 was used, over 2026-07-28, for the connect check of section 2.2 and for one agent trial that drove the C fixture with nine tool calls ([phase4.md](./phase4.md) section 11.2, P4-A12). The earlier handshake, cancellation and shutdown have not been used by a real client; they are exercised by the repository's integration tests with a client written for them (`tests/mcp.rs`).
