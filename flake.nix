@@ -79,9 +79,30 @@
             pname = "scryport-raylib-odin-noadapter";
             odinFlags = [ "-define:SCRYPORT_ADAPTER=false" ];
           };
+          # The C adapter (adapters/c): libscryport.a and scryport.h. `make check` runs its C unit
+          # tests, the C++ program and the check of the compiled-out object in the build sandbox.
+          # The glibc locales let the test of number output under a decimal-comma locale run too.
+          c-adapter = pkgs.stdenv.mkDerivation {
+            pname = "scryport-c-adapter";
+            version = "0.1.0";
+            src = lib.fileset.toSource {
+              root = ./adapters/c;
+              fileset = ./adapters/c;
+            };
+            nativeCheckInputs = [ pkgs.glibcLocales ];
+            doCheck = true;
+            checkTarget = "check";
+            installFlags = [ "PREFIX=$(out)" ];
+            meta.description = "scryport Debug Adapter for C and C++ applications (libscryport.a and scryport.h)";
+          };
         in
         {
-          inherit scryport raylib-odin raylib-odin-noadapter;
+          inherit
+            scryport
+            raylib-odin
+            raylib-odin-noadapter
+            c-adapter
+            ;
           default = scryport;
         }
       );
@@ -123,6 +144,7 @@
       checks = forAll (
         system: pkgs: {
           scryport = self.packages.${system}.scryport;
+          c-adapter = self.packages.${system}.c-adapter;
           fmt =
             pkgs.runCommand "scryport-fmt"
               {

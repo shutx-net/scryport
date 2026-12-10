@@ -1,0 +1,2248 @@
+/*
+ * Unit tests of the scryport C adapter. The program is a fake supervisor: every test creates a
+ * temporary directory, listens on a Unix socket there, points SCRYPORT_DEBUG_SOCKET at it, calls
+ * scryport_init(), accepts the connection, writes request lines, calls scryport_poll() and reads the
+ * responses. It uses only the public API, sockets and libc, and runs in one thread: whenever a
+ * write would block, the test polls the adapter and drains its answers.
+ *
+ * Build: cc -std=c11 -Wall -Wextra -Wpedantic -Werror scryport_test.c scryport.c
+ * With -DSCRYPORT_TEST_DISABLED it checks the compiled-out adapter (scryport.c built with
+ * -DSCRYPORT_ADAPTER=0) instead.
+ */
+#define _POSIX_C_SOURCE 200809L
+
+/* See scryport.c: a hardened toolchain must not fail an unoptimised build. */
+#if defined(_FORTIFY_SOURCE) && !defined(__OPTIMIZE__)
+#undef _FORTIFY_SOURCE
+#endif
+
+#include "scryport.h"
+
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <locale.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <time.h>
+#include <unistd.h>
+
+#define ENV_SOCKET "SCRYPORT_DEBUG_SOCKET"
+#define MAX_LINE ((size_t)16 * 1024 * 1024)
+
+static int g_checks;
+static int g_failures;
+static const char *g_test = "";
+static int g_case; /* the index of the case of a table-driven test, for the failure message */
+
+static void fail_at(int line, const char *what)
+{
+    fprintf(stderr, "FAIL %s (case %d), line %d: %s\n", g_test, g_case, line, what);
+    g_failures++;
+}
+
+#define CHECK(cond)                                                                                \
+    do {                                                                                           \
+        g_checks++;                                                                                \
+        if (!(cond)) {                                                                             \
+            fail_at(__LINE__, #cond);                                                              \
+        }                                                                                          \
+    } while (0)
+
+#define REQUIRE(cond)                                                                              \
+    do {                                                                                           \
+        g_checks++;                                                                                \
+        if (!(cond)) {                                                                             \
+            fail_at(__LINE__, #cond);                                                              \
+            return;                                                                                \
+        }                                                                                          \
+    } while (0)
+
+static void check_has(int line, const char *got, const char *part)
+{
+    g_checks++;
+    if (strstr(got, part) == NULL) {
+        char msg[1200];
+        snprintf(msg, sizeof msg, "expected to contain: %s\n  got: %.600s", part, got);
+        fail_at(line, msg);
+    }
+}
+
+static void check_str(int line, const char *got, const char *want)
+{
+    g_checks++;
+    if (strcmp(got, want) != 0) {
+        char msg[1500];
+        snprintf(msg, sizeof msg, "expected: %.600s\n  got: %.600s", want, got);
+        fail_at(line, msg);
+    }
+}
+
+static void check_int(int line, long long got, long long want)
+{
+    g_checks++;
+    if (got != want) {
+        char msg[100];
+        snprintf(msg, sizeof msg, "expected %lld, got %lld", want, got);
+        fail_at(line, msg);
+    }
+}
+
+#define CHECK_HAS(got, part) check_has(__LINE__, (got), (part))
+#define CHECK_STR(got, want) check_str(__LINE__, (got), (want))
+#define CHECK_INT(got, want) check_int(__LINE__, (long long)(got), (long long)(want))
+
+static void sleep_ms(long ms)
+{
+    struct timespec t;
+    t.tv_sec = ms / 1000;
+    t.tv_nsec = (ms % 1000) * 1000000L;
+    nanosleep(&t, NULL);
+}
+
+#ifdef SCRYPORT_TEST_DISABLED
+
+/* ==== the compiled-out adapter ================================================================== */
+
+static int disabled_calls;
+
+static int disabled_state(scryport_json *out, void *user)
+{
+    (void)out;
+    (void)user;
+    disabled_calls++;
+    return 0;
+}
+
+int main(void)
+{
+    char dir[160];
+    char path[200];
+    struct sockaddr_un addr;
+    int lfd, fd;
+    scryport_config config;
+    const char *tmp = getenv("TMPDIR");
+
+    snprintf(dir, sizeof dir, "%s/scryport-off-XXXXXX", tmp != NULL && tmp[0] != '\0' ? tmp : "/tmp");
+    if (mkdtemp(dir) == NULL) {
+        perror("mkdtemp");
+        return 1;
+    }
+    snprintf(path, sizeof path, "%s/d.sock", dir);
+    memset(&addr, 0, sizeof addr);
+    addr.sun_family = AF_UNIX;
+    if (strlen(path) >= sizeof addr.sun_path) {
+        fprintf(stderr, "the temporary path is too long for a socket: %s\n", path);
+        return 1;
+    }
+    memcpy(addr.sun_path, path, strlen(path));
+    lfd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (lfd == -1 || bind(lfd, (struct sockaddr *)&addr, sizeof addr) != 0 || listen(lfd, 4) != 0) {
+        perror("listen");
+        return 1;
+    }
+    fcntl(lfd, F_SETFL, O_NONBLOCK);
+    setenv(ENV_SOCKET, path, 1);
+
+    memset(&config, 0, sizeof config);
+    config.app_name = "off";
+    config.state = disabled_state;
+    scryport_init(&config);
+    scryport_poll();
+    scryport_poll();
+    CHECK(scryport_node(NULL, "a", "t", NULL, 1, NULL, -1) == 0);
+    CHECK(scryport_skip_children(NULL) == 1);
+    CHECK(scryport_node_props(NULL) == NULL);
+    scryport_begin_children(NULL);
+    scryport_end_children(NULL);
+    scryport_json_object_begin(NULL);
+    scryport_json_raw(NULL, "1", 1);
+    sleep_ms(2);
+    fd = accept(lfd, NULL, NULL);
+    CHECK_INT(fd, -1); /* the compiled-out adapter never connects */
+    CHECK_INT(disabled_calls, 0);
+    CHECK_HAS(path, "d.sock");
+    CHECK_STR(config.app_name, "off");
+    scryport_shutdown();
+
+    if (fd != -1) {
+        close(fd);
+    }
+    close(lfd);
+    unlink(path);
+    rmdir(dir);
+    unsetenv(ENV_SOCKET);
+    if (g_failures != 0) {
+        fprintf(stderr, "scryport_off_test: %d of %d checks failed\n", g_failures, g_checks);
+        return 1;
+    }
+    printf("scryport_off_test: ok (%d checks)\n", g_checks);
+    return 0;
+}
+
+#else /* !SCRYPORT_TEST_DISABLED */
+
+/* ==== the fake supervisor ======================================================================= */
+
+typedef struct Rig {
+    char dir[160];
+    char path[200];
+    int lfd; /* the listening socket */
+    int cfd; /* the accepted connection: the adapter's peer */
+    char *in; /* bytes received from the adapter and not yet taken as a line */
+    size_t in_len, in_cap;
+    int eof; /* the adapter closed the connection */
+    char *line; /* the last line taken */
+    int next_id;
+} Rig;
+
+static int in_reserve(Rig *r, size_t extra)
+{
+    if (r->in_len + extra > r->in_cap) {
+        size_t cap = r->in_cap != 0 ? r->in_cap : 4096;
+        char *p;
+        while (cap < r->in_len + extra) {
+            cap *= 2;
+        }
+        p = realloc(r->in, cap);
+        if (p == NULL) {
+            return 0;
+        }
+        r->in = p;
+        r->in_cap = cap;
+    }
+    return 1;
+}
+
+/* Reads what the adapter has sent so far. */
+static void drain(Rig *r)
+{
+    if (r->cfd == -1) {
+        return;
+    }
+    for (;;) {
+        ssize_t n;
+        if (!in_reserve(r, 65536)) {
+            return;
+        }
+        n = recv(r->cfd, r->in + r->in_len, 65536, 0);
+        if (n > 0) {
+            r->in_len += (size_t)n;
+            continue;
+        }
+        if (n == 0 || errno == ECONNRESET) {
+            r->eof = 1;
+        }
+        return;
+    }
+}
+
+static void step(Rig *r)
+{
+    scryport_poll();
+    drain(r);
+}
+
+/* Takes the first complete line (without its line feed) into r->line. */
+static int pop_line(Rig *r)
+{
+    char *nl = r->in_len > 0 ? memchr(r->in, '\n', r->in_len) : NULL;
+    size_t n;
+
+    if (nl == NULL) {
+        return 0;
+    }
+    n = (size_t)(nl - r->in);
+    free(r->line);
+    r->line = malloc(n + 1);
+    if (r->line == NULL) {
+        return 0;
+    }
+    memcpy(r->line, r->in, n);
+    r->line[n] = '\0';
+    memmove(r->in, nl + 1, r->in_len - n - 1);
+    r->in_len -= n + 1;
+    return 1;
+}
+
+static int lines_waiting(const Rig *r)
+{
+    size_t i;
+    int n = 0;
+    for (i = 0; i < r->in_len; i++) {
+        if (r->in[i] == '\n') {
+            n++;
+        }
+    }
+    return n;
+}
+
+/* Polls until a line has arrived (a big response takes many polls). */
+static int wait_line(Rig *r, int max_polls)
+{
+    int i;
+    for (i = 0; i <= max_polls; i++) {
+        if (pop_line(r)) {
+            return 1;
+        }
+        if (r->eof) {
+            return 0;
+        }
+        step(r);
+    }
+    return 0;
+}
+
+/* Writes all of data. When the socket is full the adapter is polled, so it reads and answers. */
+static int send_raw(Rig *r, const char *data, size_t n)
+{
+    size_t off = 0;
+    long spins = 0;
+
+    while (off < n) {
+        ssize_t w = send(r->cfd, data + off, n - off, MSG_NOSIGNAL);
+        if (w > 0) {
+            off += (size_t)w;
+            continue;
+        }
+        if (w < 0 && errno == EINTR) {
+            continue;
+        }
+        if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            step(r);
+            if (++spins > 2000000) {
+                return 0;
+            }
+            continue;
+        }
+        return 0; /* the adapter closed the connection */
+    }
+    return 1;
+}
+
+static void send_line(Rig *r, const char *text)
+{
+    CHECK(send_raw(r, text, strlen(text)));
+    CHECK(send_raw(r, "\n", 1));
+}
+
+#define SEND_LIT(r, lit) send_raw((r), (lit), sizeof(lit) - 1)
+#define RAW(w, lit) scryport_json_raw((w), (lit), sizeof(lit) - 1)
+
+/* Accepts the adapter's connection (a non-blocking connect to a listening socket completes at once). */
+static int accept_adapter(Rig *r)
+{
+    int i;
+    for (i = 0; i < 200; i++) {
+        int fd = accept(r->lfd, NULL, NULL);
+        if (fd != -1) {
+            fcntl(fd, F_SETFL, O_NONBLOCK);
+            return fd;
+        }
+        sleep_ms(1);
+    }
+    return -1;
+}
+
+/* Creates the directory and the listening socket; the adapter is not started. */
+static int rig_listen(Rig *r)
+{
+    struct sockaddr_un addr;
+    const char *tmp = getenv("TMPDIR");
+
+    memset(r, 0, sizeof *r);
+    r->lfd = r->cfd = -1;
+    snprintf(r->dir, sizeof r->dir, "%s/scryport-test-XXXXXX", tmp != NULL && tmp[0] != '\0' ? tmp : "/tmp");
+    if (mkdtemp(r->dir) == NULL) {
+        perror("mkdtemp");
+        return 0;
+    }
+    snprintf(r->path, sizeof r->path, "%s/d.sock", r->dir);
+    memset(&addr, 0, sizeof addr);
+    addr.sun_family = AF_UNIX;
+    if (strlen(r->path) >= sizeof addr.sun_path) {
+        fprintf(stderr, "the temporary path is too long for a socket: %s\n", r->path);
+        return 0;
+    }
+    memcpy(addr.sun_path, r->path, strlen(r->path));
+    r->lfd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (r->lfd == -1 || bind(r->lfd, (struct sockaddr *)&addr, sizeof addr) != 0 ||
+        listen(r->lfd, 4) != 0) {
+        perror("listen");
+        return 0;
+    }
+    fcntl(r->lfd, F_SETFL, O_NONBLOCK);
+    return 1;
+}
+
+static int rig_start(Rig *r, const scryport_config *config)
+{
+    if (!rig_listen(r)) {
+        return 0;
+    }
+    setenv(ENV_SOCKET, r->path, 1);
+    scryport_init(config);
+    r->cfd = accept_adapter(r);
+    if (r->cfd == -1) {
+        fprintf(stderr, "the adapter did not connect to %s\n", r->path);
+        return 0;
+    }
+    return 1;
+}
+
+static void rig_stop(Rig *r)
+{
+    scryport_shutdown();
+    if (r->cfd != -1) {
+        close(r->cfd);
+    }
+    if (r->lfd != -1) {
+        close(r->lfd);
+    }
+    if (r->path[0] != '\0') {
+        unlink(r->path);
+    }
+    if (r->dir[0] != '\0') {
+        rmdir(r->dir);
+    }
+    free(r->in);
+    free(r->line);
+    unsetenv(ENV_SOCKET);
+    memset(r, 0, sizeof *r);
+    r->lfd = r->cfd = -1;
+}
+
+/* One request, one poll, one response line (checked to carry the id). */
+static const char *call(Rig *r, const char *method, const char *params)
+{
+    char prefix[64];
+    size_t cap = strlen(method) + (params != NULL ? strlen(params) : 0) + 160;
+    char *req = malloc(cap);
+
+    r->next_id++;
+    if (req == NULL) {
+        return "";
+    }
+    snprintf(req, cap, "{\"jsonrpc\":\"2.0\",\"id\":%d,\"method\":\"%s\"%s%s}", r->next_id, method,
+             params != NULL ? ",\"params\":" : "", params != NULL ? params : "");
+    send_line(r, req);
+    free(req);
+    step(r);
+    if (!pop_line(r)) {
+        fail_at(__LINE__, "no response line arrived");
+        return "";
+    }
+    snprintf(prefix, sizeof prefix, "{\"jsonrpc\":\"2.0\",\"id\":%d,", r->next_id);
+    CHECK(strncmp(r->line, prefix, strlen(prefix)) == 0);
+    CHECK(lines_waiting(r) == 0);
+    return r->line;
+}
+
+/* The line a raw request line produces. */
+static const char *request(Rig *r, const char *text)
+{
+    send_line(r, text);
+    step(r);
+    if (!pop_line(r)) {
+        fail_at(__LINE__, "no response line arrived");
+        return "";
+    }
+    return r->line;
+}
+
+static int count_of(const char *s, const char *part)
+{
+    int n = 0;
+    size_t len = strlen(part);
+    const char *p = s;
+    while ((p = strstr(p, part)) != NULL) {
+        n++;
+        p += len;
+    }
+    return n;
+}
+
+/* "a,b,c": the ids of the nodes of a Scene.getTree response, in order. */
+static const char *ids_of(const char *resp)
+{
+    static char out[8192];
+    const char *p = resp;
+    size_t n = 0;
+
+    out[0] = '\0';
+    while ((p = strstr(p, "{\"id\":\"")) != NULL) {
+        const char *end;
+        p += 7;
+        end = strchr(p, '"');
+        if (end == NULL) {
+            break;
+        }
+        if (n > 0 && n < sizeof out - 1) {
+            out[n++] = ',';
+        }
+        while (p < end && n < sizeof out - 1) {
+            out[n++] = *p++;
+        }
+        out[n] = '\0';
+    }
+    return out;
+}
+
+static void check_error(int line, const char *resp, int code, const char *message)
+{
+    char want[300];
+    snprintf(want, sizeof want, "\"error\":{\"code\":%d,\"message\":\"%s\"}", code, message);
+    check_has(line, resp, want);
+}
+
+#define CHECK_ERROR(resp, code, message) check_error(__LINE__, (resp), (code), (message))
+
+/* ==== the application under test ================================================================ */
+
+enum {
+    ST_OK,
+    ST_KEY_OUTSIDE,
+    ST_VALUE_NO_KEY,
+    ST_KEY_KEY,
+    ST_MISMATCH_ARRAY,
+    ST_MISMATCH_OBJECT,
+    ST_SECOND_TOP,
+    ST_NAN,
+    ST_INFINITY,
+    ST_RAW_SYNTAX,
+    ST_RAW_UTF8,
+    ST_RAW_TRAILING,
+    ST_RAW_EMPTY,
+    ST_RAW_TOO_DEEP,
+    ST_RAW_DEEP_OK,
+    ST_TOO_DEEP,
+    ST_UNCLOSED,
+    ST_DANGLING_KEY,
+    ST_KEY_AT_END,
+    ST_NOT_OBJECT_INT,
+    ST_NOT_OBJECT_ARRAY,
+    ST_NOTHING,
+    ST_RETURNS_ERROR,
+    ST_AFTER_FAILURE,
+    ST_DEEP_OK,
+    ST_RAW_OK,
+    ST_RAW_TOP,
+    ST_UTF8,
+    ST_CONTROL,
+    ST_NUMBERS,
+    ST_BIG,
+    ST_REENTRANT,
+    ST_NULL_STRING
+};
+
+enum { MT_OK, MT_VALUE_NO_KEY, MT_CLOSE_EXTRA, MT_UNCLOSED, MT_KEY_KEY, MT_RETURNS_ERROR, MT_NESTED, MT_NAN };
+
+enum { PR_OK, PR_NOT_OBJECT, PR_UNCLOSED, PR_TWO, PR_NOTHING, PR_KEY_OUTSIDE, PR_NO_KEY, PR_ARRAY };
+
+static int g_state_mode;
+static int g_metrics_mode;
+static int g_props_mode;
+static const char *g_selected; /* NULL: null */
+static char *g_big;
+static int g_state_calls, g_scene_calls, g_metrics_calls;
+static int g_node_calls, g_props_calls, g_stop;
+
+static void write_nested_arrays(scryport_json *w, int n)
+{
+    int i;
+    for (i = 0; i < n; i++) {
+        scryport_json_array_begin(w);
+    }
+    for (i = 0; i < n; i++) {
+        scryport_json_array_end(w);
+    }
+}
+
+static int state_cb(scryport_json *w, void *user)
+{
+    (void)user;
+    g_state_calls++;
+    switch (g_state_mode) {
+    case ST_OK:
+        scryport_json_object_begin(w);
+        scryport_json_key(w, "camera");
+        scryport_json_object_begin(w);
+        scryport_json_key(w, "yaw");
+        scryport_json_double(w, 0.5);
+        scryport_json_key(w, "pitch");
+        scryport_json_double(w, 0.25);
+        scryport_json_key(w, "distance");
+        scryport_json_double(w, 10);
+        scryport_json_object_end(w);
+        scryport_json_key(w, "selected");
+        scryport_json_string(w, g_selected);
+        scryport_json_object_end(w);
+        return 0;
+    case ST_KEY_OUTSIDE:
+        scryport_json_key(w, "a");
+        scryport_json_object_begin(w);
+        scryport_json_object_end(w);
+        return 0;
+    case ST_VALUE_NO_KEY:
+        scryport_json_object_begin(w);
+        scryport_json_int(w, 1);
+        scryport_json_object_end(w);
+        return 0;
+    case ST_KEY_KEY:
+        scryport_json_object_begin(w);
+        scryport_json_key(w, "a");
+        scryport_json_key(w, "b");
+        scryport_json_int(w, 1);
+        scryport_json_object_end(w);
+        return 0;
+    case ST_MISMATCH_ARRAY:
+        scryport_json_object_begin(w);
+        scryport_json_array_end(w);
+        scryport_json_object_end(w);
+        return 0;
+    case ST_MISMATCH_OBJECT:
+        scryport_json_object_begin(w);
+        scryport_json_key(w, "a");
+        scryport_json_array_begin(w);
+        scryport_json_object_end(w);
+        scryport_json_array_end(w);
+        scryport_json_object_end(w);
+        return 0;
+    case ST_SECOND_TOP:
+        scryport_json_object_begin(w);
+        scryport_json_object_end(w);
+        scryport_json_object_begin(w);
+        scryport_json_object_end(w);
+        return 0;
+    case ST_NAN:
+        scryport_json_object_begin(w);
+        scryport_json_key(w, "a");
+        scryport_json_double(w, NAN);
+        scryport_json_object_end(w);
+        return 0;
+    case ST_INFINITY:
+        scryport_json_object_begin(w);
+        scryport_json_key(w, "a");
+        scryport_json_double(w, -INFINITY);
+        scryport_json_object_end(w);
+        return 0;
+    case ST_RAW_SYNTAX:
+        scryport_json_object_begin(w);
+        scryport_json_key(w, "a");
+        RAW(w, "{\"a\":}");
+        scryport_json_object_end(w);
+        return 0;
+    case ST_RAW_UTF8:
+        scryport_json_object_begin(w);
+        scryport_json_key(w, "a");
+        RAW(w, "\"bad \xff byte\"");
+        scryport_json_object_end(w);
+        return 0;
+    case ST_RAW_TRAILING:
+        scryport_json_object_begin(w);
+        scryport_json_key(w, "a");
+        RAW(w, "1 2");
+        scryport_json_object_end(w);
+        return 0;
+    case ST_RAW_EMPTY:
+        scryport_json_object_begin(w);
+        scryport_json_key(w, "a");
+        RAW(w, "");
+        scryport_json_object_end(w);
+        return 0;
+    case ST_RAW_TOO_DEEP:
+    case ST_RAW_DEEP_OK: {
+        /* the open object is 1 level; 63 levels of raw arrays still fit, 64 do not */
+        char deep[160];
+        int levels = g_state_mode == ST_RAW_DEEP_OK ? 63 : 64;
+        int i;
+        for (i = 0; i < levels; i++) {
+            deep[i] = '[';
+            deep[levels + 1 + i] = ']';
+        }
+        deep[levels] = '1';
+        deep[2 * levels + 1] = '\0';
+        scryport_json_object_begin(w);
+        scryport_json_key(w, "a");
+        scryport_json_raw(w, deep, strlen(deep));
+        scryport_json_object_end(w);
+        return 0;
+    }
+    case ST_TOO_DEEP:
+        scryport_json_object_begin(w);
+        write_nested_arrays(w, 64);
+        return 0;
+    case ST_UNCLOSED:
+        scryport_json_object_begin(w);
+        scryport_json_key(w, "a");
+        scryport_json_array_begin(w);
+        return 0;
+    case ST_DANGLING_KEY:
+        scryport_json_object_begin(w);
+        scryport_json_key(w, "a");
+        scryport_json_object_end(w);
+        return 0;
+    case ST_KEY_AT_END:
+        scryport_json_object_begin(w);
+        scryport_json_key(w, "a");
+        return 0;
+    case ST_NOT_OBJECT_INT:
+        scryport_json_int(w, 5);
+        return 0;
+    case ST_NOT_OBJECT_ARRAY:
+        scryport_json_array_begin(w);
+        scryport_json_array_end(w);
+        return 0;
+    case ST_NOTHING:
+        return 0;
+    case ST_RETURNS_ERROR:
+        scryport_json_object_begin(w);
+        scryport_json_object_end(w);
+        return 3;
+    case ST_AFTER_FAILURE:
+        scryport_json_object_begin(w);
+        scryport_json_key(w, "a");
+        scryport_json_key(w, "b"); /* fails here */
+        scryport_json_int(w, 1);
+        scryport_json_object_end(w);
+        scryport_json_string(w, "ignored");
+        scryport_json_raw(w, "1", 1);
+        scryport_json_double(w, 1.0);
+        return 0;
+    case ST_DEEP_OK:
+        scryport_json_object_begin(w);
+        scryport_json_key(w, "a");
+        write_nested_arrays(w, 63); /* 64 levels with the object: the limit */
+        scryport_json_object_end(w);
+        return 0;
+    case ST_RAW_OK:
+        scryport_json_object_begin(w);
+        scryport_json_key(w, "a");
+        RAW(w, " {\n \"x\" : [1, 2.50, \"a b\\n\" ] ,\r\n\t\"y\":null }\n");
+        scryport_json_key(w, "b");
+        RAW(w, "\"\\u00e9 \\\" \xc3\xa9 \" ");
+        scryport_json_key(w, "c");
+        RAW(w, "-1.5e3");
+        scryport_json_key(w, "d");
+        RAW(w, "[ ]");
+        scryport_json_object_end(w);
+        return 0;
+    case ST_RAW_TOP:
+        RAW(w, "\n {\"k\" : 1}\n");
+        return 0;
+    case ST_UTF8:
+        scryport_json_object_begin(w);
+        scryport_json_key(w, "k\xff");
+        scryport_json_string(w, "bad \xff\xfe ok \xc3\xa9 "
+                                "\xed\xa0\x80 \xf0\x9f\x98\x80 \xc0\xaf");
+        scryport_json_object_end(w);
+        return 0;
+    case ST_CONTROL:
+        scryport_json_object_begin(w);
+        scryport_json_key(w, "s");
+        scryport_json_string(w, "\x01\x7f\"\\\n\r\t\b/");
+        scryport_json_object_end(w);
+        return 0;
+    case ST_NUMBERS:
+        scryport_json_object_begin(w);
+        scryport_json_key(w, "a");
+        scryport_json_double(w, 1.5);
+        scryport_json_key(w, "b");
+        scryport_json_double(w, -0.25);
+        scryport_json_key(w, "c");
+        scryport_json_double(w, 0.1);
+        scryport_json_key(w, "d");
+        scryport_json_double(w, 1e22);
+        scryport_json_key(w, "e");
+        scryport_json_double(w, 100);
+        scryport_json_key(w, "f");
+        scryport_json_int(w, INT64_MIN);
+        scryport_json_key(w, "g");
+        scryport_json_uint(w, UINT64_MAX);
+        scryport_json_key(w, "h");
+        scryport_json_bool(w, 7);
+        scryport_json_key(w, "i");
+        scryport_json_bool(w, 0);
+        scryport_json_key(w, "j");
+        scryport_json_null(w);
+        scryport_json_object_end(w);
+        return 0;
+    case ST_BIG:
+        scryport_json_object_begin(w);
+        scryport_json_key(w, "s");
+        scryport_json_string(w, g_big);
+        scryport_json_object_end(w);
+        return 0;
+    case ST_REENTRANT:
+        scryport_poll();
+        scryport_shutdown();
+        scryport_init(NULL);
+        scryport_json_object_begin(w);
+        scryport_json_object_end(w);
+        return 0;
+    case ST_NULL_STRING:
+        scryport_json_object_begin(w);
+        scryport_json_key(w, "s");
+        scryport_json_string(w, NULL);
+        scryport_json_object_end(w);
+        return 0;
+    default:
+        return 1;
+    }
+}
+
+static int metrics_cb(scryport_json *extra, void *user)
+{
+    (void)user;
+    g_metrics_calls++;
+    switch (g_metrics_mode) {
+    case MT_OK:
+        scryport_json_key(extra, "draw_calls");
+        scryport_json_int(extra, 42);
+        scryport_json_key(extra, "name");
+        scryport_json_string(extra, "x");
+        return 0;
+    case MT_VALUE_NO_KEY:
+        scryport_json_int(extra, 1);
+        return 0;
+    case MT_CLOSE_EXTRA:
+        scryport_json_key(extra, "a");
+        scryport_json_int(extra, 1);
+        scryport_json_object_end(extra);
+        return 0;
+    case MT_UNCLOSED:
+        scryport_json_key(extra, "a");
+        scryport_json_array_begin(extra);
+        return 0;
+    case MT_KEY_KEY:
+        scryport_json_key(extra, "a");
+        scryport_json_key(extra, "b");
+        return 0;
+    case MT_RETURNS_ERROR:
+        return 2;
+    case MT_NESTED:
+        scryport_json_key(extra, "a");
+        scryport_json_object_begin(extra);
+        scryport_json_key(extra, "b");
+        scryport_json_array_begin(extra);
+        scryport_json_double(extra, 1.25);
+        scryport_json_array_end(extra);
+        scryport_json_object_end(extra);
+        scryport_json_key(extra, "c");
+        RAW(extra, "[true, false]");
+        return 0;
+    case MT_NAN:
+        scryport_json_key(extra, "a");
+        scryport_json_double(extra, NAN);
+        return 0;
+    default:
+        return 1;
+    }
+}
+
+/* Writes the props of the node emitted last, if it is part of the result. */
+static void write_props(scryport_scene *s, int index)
+{
+    scryport_json *p = scryport_node_props(s);
+
+    if (p == NULL) {
+        return;
+    }
+    g_props_calls++;
+    switch (g_props_mode) {
+    case PR_OK:
+        scryport_json_object_begin(p);
+        scryport_json_key(p, "index");
+        scryport_json_int(p, index);
+        scryport_json_object_end(p);
+        break;
+    case PR_NOT_OBJECT:
+        scryport_json_int(p, index);
+        break;
+    case PR_UNCLOSED:
+        scryport_json_object_begin(p);
+        scryport_json_key(p, "index");
+        scryport_json_int(p, index);
+        break;
+    case PR_TWO:
+        scryport_json_object_begin(p);
+        scryport_json_object_end(p);
+        scryport_json_object_begin(p);
+        scryport_json_object_end(p);
+        break;
+    case PR_NOTHING:
+        break;
+    case PR_KEY_OUTSIDE:
+        scryport_json_key(p, "index");
+        break;
+    case PR_NO_KEY:
+        scryport_json_object_begin(p);
+        scryport_json_int(p, index);
+        scryport_json_object_end(p);
+        break;
+    case PR_ARRAY:
+        scryport_json_array_begin(p);
+        scryport_json_array_end(p);
+        break;
+    default:
+        break;
+    }
+}
+
+/* An application that stops once the request is answered (`scryport_node` returned 0). */
+static int emit(scryport_scene *s, int index, const char *id, const char *type, const char *label)
+{
+    scryport_rect bounds = {1, 2, 3, 4};
+    int more;
+
+    if (g_stop) {
+        return 0;
+    }
+    g_node_calls++;
+    more = scryport_node(s, id, type, label, 1, &bounds, -1);
+    write_props(s, index);
+    if (!more) {
+        g_stop = 1;
+    }
+    return more;
+}
+
+/* window > (a > (a1, a2), b > b1), written the way an application would with skip_children. */
+static void sample_scene(scryport_scene *s, void *user)
+{
+    (void)user;
+    g_scene_calls++;
+    g_node_calls = 0;
+    g_props_calls = 0;
+    g_stop = 0;
+    emit(s, 0, "window", "window", "Win");
+    if (scryport_skip_children(s)) {
+        return;
+    }
+    scryport_begin_children(s);
+    emit(s, 1, "a", "item", "alpha");
+    if (!scryport_skip_children(s)) {
+        scryport_begin_children(s);
+        emit(s, 2, "a1", "leaf", "alpha one");
+        emit(s, 3, "a2", "leaf", "beta");
+        scryport_end_children(s);
+    }
+    emit(s, 4, "b", "item", "bravo");
+    if (!scryport_skip_children(s)) {
+        scryport_begin_children(s);
+        emit(s, 5, "b1", "leaf", "alpha b1");
+        scryport_end_children(s);
+    }
+    scryport_end_children(s);
+}
+
+/* An endless row of top-level nodes; stops when `scryport_node` says the request is answered. */
+static void row_scene(scryport_scene *s, void *user)
+{
+    int i;
+    (void)user;
+    g_node_calls = 0;
+    for (i = 0; i < 100000; i++) {
+        g_node_calls++;
+        if (!scryport_node(s, "n", "item", "x", 1, NULL, 0)) {
+            break;
+        }
+    }
+}
+
+static void tricky_scene(scryport_scene *s, void *user)
+{
+    scryport_json *p;
+    char id[8];
+    (void)user;
+    /* The application's strings are copied, so a buffer that is reused is fine. */
+    memcpy(id, "t\"1", 4);
+    scryport_node(s, id, "x\\y", "label \xc3\xa9\xe3\x81\x82 \xfe", 0, NULL, -1);
+    memcpy(id, "zzz", 4);
+    p = scryport_node_props(s);
+    if (p != NULL) {
+        scryport_json_object_begin(p);
+        scryport_json_key(p, "index");
+        scryport_json_int(p, 7);
+        scryport_json_key(p, "note");
+        scryport_json_string(p, "he said \"hi\"\n\ttab \x01 \xff end");
+        scryport_json_object_end(p);
+    }
+}
+
+/* A scene whose parents' ids live in a buffer that the application overwrites. */
+static void reused_id_scene(scryport_scene *s, void *user)
+{
+    char id[16];
+    (void)user;
+    strcpy(id, "parent");
+    scryport_node(s, id, "p", NULL, 1, NULL, -1);
+    scryport_begin_children(s);
+    strcpy(id, "child1");
+    scryport_node(s, id, "c", NULL, 1, NULL, -1);
+    strcpy(id, "child2");
+    scryport_node(s, id, "c", NULL, 1, NULL, -1);
+    scryport_end_children(s);
+}
+
+static void count_scene(scryport_scene *s, void *user)
+{
+    (void)s;
+    (void)user;
+    g_scene_calls++;
+}
+
+static scryport_config full_config(void)
+{
+    scryport_config c;
+    memset(&c, 0, sizeof c);
+    c.app_name = "demo";
+    c.app_version = "1.2.3";
+    c.state = state_cb;
+    c.scene = sample_scene;
+    c.metrics = metrics_cb;
+    return c;
+}
+
+static void reset_app(void)
+{
+    g_state_mode = ST_OK;
+    g_metrics_mode = MT_OK;
+    g_props_mode = PR_OK;
+    g_selected = NULL;
+    g_state_calls = g_scene_calls = g_metrics_calls = 0;
+    g_node_calls = g_props_calls = g_stop = 0;
+}
+
+/* The adapter's end of the connection: the socket whose peer is the listening path. */
+static int find_adapter_fd(const Rig *r)
+{
+    DIR *d = opendir("/proc/self/fd");
+    struct dirent *e;
+    int found = -1;
+
+    if (d == NULL) {
+        return -2;
+    }
+    while ((e = readdir(d)) != NULL) {
+        struct sockaddr_un a;
+        socklen_t len = sizeof a;
+        int fd;
+
+        if (e->d_name[0] == '.') {
+            continue;
+        }
+        fd = atoi(e->d_name);
+        if (fd == dirfd(d) || fd == r->cfd || fd == r->lfd) {
+            continue;
+        }
+        memset(&a, 0, sizeof a);
+        if (getpeername(fd, (struct sockaddr *)&a, &len) == 0 && a.sun_family == AF_UNIX &&
+            strcmp(a.sun_path, r->path) == 0) {
+            found = fd;
+        }
+    }
+    closedir(d);
+    return found;
+}
+
+/* ==== the tests ================================================================================= */
+
+static void test_handshake_lists_the_implemented_methods(void)
+{
+    Rig r;
+    scryport_config bare;
+    const char *line;
+    static const char *const hidden[] = {"Runtime.getState", "Scene.getTree", "Scene.getNode", "Scene.nope"};
+    unsigned i;
+
+    reset_app();
+    {
+        scryport_config c = full_config();
+        REQUIRE(rig_start(&r, &c));
+    }
+    line = call(&r, "Application.getInfo", "{\"protocol\":1,\"session\":\"t\"}");
+    CHECK_STR(line,
+              "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocol\":1,\"adapter\":{\"name\":\"scryport-c\","
+              "\"version\":\"0.1.0\"},\"app\":{\"name\":\"demo\",\"version\":\"1.2.3\"},\"methods\":["
+              "\"Application.getInfo\",\"Runtime.getState\",\"Scene.getTree\",\"Scene.getNode\","
+              "\"Renderer.getMetrics\",\"Renderer.waitFrames\"]}}");
+    CHECK(strstr(line, "\"frame\"") == NULL);
+    CHECK_INT(g_state_calls + g_scene_calls + g_metrics_calls, 0);
+    rig_stop(&r);
+
+    /* Without state and scene only the methods the adapter implements itself are offered. */
+    memset(&bare, 0, sizeof bare);
+    bare.app_name = "bare";
+    REQUIRE(rig_start(&r, &bare));
+    line = call(&r, "Application.getInfo", NULL);
+    CHECK_STR(line,
+              "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocol\":1,\"adapter\":{\"name\":\"scryport-c\","
+              "\"version\":\"0.1.0\"},\"app\":{\"name\":\"bare\",\"version\":\"\"},\"methods\":["
+              "\"Application.getInfo\",\"Renderer.getMetrics\",\"Renderer.waitFrames\"]}}");
+    for (i = 0; i < sizeof hidden / sizeof hidden[0]; i++) {
+        char msg[80];
+        g_case = (int)i;
+        snprintf(msg, sizeof msg, "method not found: %s", hidden[i]);
+        CHECK_ERROR(call(&r, hidden[i], NULL), -32601, msg);
+    }
+    g_case = 0;
+    line = call(&r, "Renderer.getMetrics", NULL);
+    CHECK_HAS(line, "\"extra\":{}}}");
+    rig_stop(&r);
+
+    /* The strings of the config are copied. */
+    {
+        char name[16];
+        scryport_config c;
+        strcpy(name, "copied");
+        memset(&c, 0, sizeof c);
+        c.app_name = name;
+        REQUIRE(rig_start(&r, &c));
+        strcpy(name, "XXXXXX");
+        CHECK_HAS(call(&r, "Application.getInfo", NULL), "\"app\":{\"name\":\"copied\",\"version\":\"\"}");
+        rig_stop(&r);
+    }
+}
+
+static void test_tree_without_filters_is_preorder_with_parents(void)
+{
+    Rig r;
+    const char *line;
+    scryport_config c = full_config();
+
+    reset_app();
+    REQUIRE(rig_start(&r, &c));
+    line = call(&r, "Scene.getTree", NULL);
+    CHECK_STR(ids_of(line), "window,a,a1,a2,b,b1");
+    CHECK_HAS(line, "\"truncated\":false}}");
+    CHECK_HAS(line, "\"result\":{\"frame\":1,\"nodes\":[");
+    CHECK_HAS(line,
+              "{\"id\":\"window\",\"type\":\"window\",\"parent\":null,\"label\":\"Win\",\"visible\":true,"
+              "\"bounds\":{\"x\":1,\"y\":2,\"width\":3,\"height\":4},\"props\":{\"index\":0}}");
+    CHECK_HAS(line, "{\"id\":\"a2\",\"type\":\"leaf\",\"parent\":\"a\",\"label\":\"beta\"");
+    CHECK_HAS(line, "\"props\":{\"index\":3}");
+    CHECK_INT(count_of(line, "child_count"), 0);
+    CHECK_INT(g_props_calls, 6);
+    rig_stop(&r);
+}
+
+static void test_tree_depth_without_root_counts_top_level_as_one(void)
+{
+    Rig r;
+    const char *line;
+    scryport_config c = full_config();
+
+    reset_app();
+    REQUIRE(rig_start(&r, &c));
+    line = call(&r, "Scene.getTree", "{\"depth\":1}");
+    CHECK_STR(ids_of(line), "window");
+    CHECK_HAS(line, "\"child_count\":2,\"props\"");
+
+    line = call(&r, "Scene.getTree", "{\"depth\":2}");
+    CHECK_STR(ids_of(line), "window,a,b");
+    CHECK_INT(count_of(line, "child_count"), 2);
+    CHECK_HAS(line, "\"id\":\"a\",\"type\":\"item\",\"parent\":\"window\",\"label\":\"alpha\",\"visible\":true,"
+                    "\"bounds\":{\"x\":1,\"y\":2,\"width\":3,\"height\":4},\"child_count\":2,");
+    CHECK_HAS(line, "\"id\":\"b\",\"type\":\"item\",\"parent\":\"window\",\"label\":\"bravo\",\"visible\":true,"
+                    "\"bounds\":{\"x\":1,\"y\":2,\"width\":3,\"height\":4},\"child_count\":1,");
+
+    line = call(&r, "Scene.getTree", "{\"depth\":3}");
+    CHECK_STR(ids_of(line), "window,a,a1,a2,b,b1");
+    CHECK_INT(count_of(line, "child_count"), 0);
+    rig_stop(&r);
+}
+
+static void test_tree_root_is_included_at_depth_zero(void)
+{
+    Rig r;
+    const char *line;
+    scryport_config c = full_config();
+
+    reset_app();
+    REQUIRE(rig_start(&r, &c));
+    line = call(&r, "Scene.getTree", "{\"root\":\"a\"}");
+    CHECK_STR(ids_of(line), "a,a1,a2");
+    CHECK_HAS(line, "{\"id\":\"a\",\"type\":\"item\",\"parent\":\"window\""); /* the original parent */
+
+    line = call(&r, "Scene.getTree", "{\"root\":\"window\",\"depth\":1}");
+    CHECK_STR(ids_of(line), "window,a,b");
+    CHECK_INT(count_of(line, "child_count"), 2); /* a and b; the root itself has none */
+
+    /* A leaf root with a depth: nothing was cut off, so there is no child_count. */
+    line = call(&r, "Scene.getTree", "{\"root\":\"a1\",\"depth\":1}");
+    CHECK_STR(ids_of(line), "a1");
+    CHECK_INT(count_of(line, "child_count"), 0);
+
+    CHECK_STR(ids_of(call(&r, "Scene.getTree", "{\"root\":\"b\"}")), "b,b1");
+    rig_stop(&r);
+}
+
+static void test_tree_filters_do_not_prune_and_keep_original_parents(void)
+{
+    Rig r;
+    const char *line;
+    scryport_config c = full_config();
+
+    reset_app();
+    REQUIRE(rig_start(&r, &c));
+    line = call(&r, "Scene.getTree", "{\"type\":\"leaf\"}");
+    CHECK_STR(ids_of(line), "a1,a2,b1");
+    CHECK_HAS(line, "{\"id\":\"b1\",\"type\":\"leaf\",\"parent\":\"b\""); /* b itself is not in the result */
+
+    CHECK_STR(ids_of(call(&r, "Scene.getTree", "{\"label\":\"alpha\"}")), "a,a1,b1");
+    CHECK_STR(ids_of(call(&r, "Scene.getTree", "{\"label\":\"Alpha\"}")), ""); /* case-sensitive */
+    CHECK_STR(ids_of(call(&r, "Scene.getTree", "{\"label\":\"alpha\",\"type\":\"leaf\"}")), "a1,b1");
+    CHECK_STR(ids_of(call(&r, "Scene.getTree", "{\"root\":\"a\",\"type\":\"item\"}")), "a");
+    CHECK_STR(ids_of(call(&r, "Scene.getTree", "{\"label\":\"\"}")), "window,a,a1,a2,b,b1");
+
+    /* The depth limit applies below a filtered-out node too, and a filtered-out node at the limit
+     * gets no child_count because it is not returned. */
+    line = call(&r, "Scene.getTree", "{\"depth\":2,\"type\":\"item\"}");
+    CHECK_STR(ids_of(line), "a,b");
+    CHECK_HAS(line, "\"child_count\":2");
+    CHECK_STR(ids_of(call(&r, "Scene.getTree", "{\"depth\":1,\"type\":\"item\"}")), "");
+    rig_stop(&r);
+}
+
+static void test_tree_limit_truncates_after_filtering(void)
+{
+    static const struct {
+        const char *params;
+        const char *ids;
+        int truncated;
+    } cases[] = {
+        {"{\"limit\":2}", "window,a", 1},
+        {"{\"limit\":6}", "window,a,a1,a2,b,b1", 0}, /* no further node existed */
+        {"{\"limit\":5}", "window,a,a1,a2,b", 1},
+        {"{\"type\":\"leaf\",\"limit\":3}", "a1,a2,b1", 0},
+        {"{\"type\":\"leaf\",\"limit\":2}", "a1,a2", 1},
+        {"{\"depth\":2,\"limit\":1}", "window", 1},
+    };
+    Rig r;
+    scryport_config c = full_config();
+    unsigned i;
+
+    reset_app();
+    REQUIRE(rig_start(&r, &c));
+    for (i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        const char *line = call(&r, "Scene.getTree", cases[i].params);
+        g_case = (int)i;
+        CHECK_STR(ids_of(line), cases[i].ids);
+        CHECK_HAS(line, cases[i].truncated ? "\"truncated\":true}}" : "\"truncated\":false}}");
+    }
+    g_case = 0;
+    rig_stop(&r);
+}
+
+static void test_tree_param_errors(void)
+{
+    static const char *const bad[] = {
+        "{\"depth\":0}",
+        "{\"limit\":0}",
+        "{\"limit\":\"x\"}",
+        "{\"depth\":1.5}",
+        "{\"depth\":2.0}",
+        "{\"depth\":1e2}",
+        "{\"depth\":-1}",
+        "{\"limit\":-0}",
+        "{\"depth\":99999999999999999999999999999999999999999999}",
+        "{\"limit\":2147483649}",
+        "{\"root\":3}",
+        "{\"type\":[]}",
+        "{\"label\":null}",
+        "{\"depth\":true}",
+        "[]",
+        "3",
+        "\"x\"",
+        "true",
+    };
+    Rig r;
+    scryport_config c = full_config();
+    unsigned i;
+
+    reset_app();
+    REQUIRE(rig_start(&r, &c));
+    CHECK_ERROR(call(&r, "Scene.getTree", "{\"root\":\"nope\"}"), -32001, "no node 'nope'");
+    for (i = 0; i < sizeof bad / sizeof bad[0]; i++) {
+        g_case = (int)i;
+        CHECK_HAS(call(&r, "Scene.getTree", bad[i]), "\"error\":{\"code\":-32602,");
+    }
+    g_case = 0;
+    CHECK_ERROR(call(&r, "Scene.getTree", "[]"), -32602, "params must be an object");
+    CHECK_ERROR(call(&r, "Scene.getTree", "{\"depth\":0}"), -32602, "'depth' must be a positive integer");
+    CHECK_ERROR(call(&r, "Scene.getTree", "{\"limit\":0}"), -32602, "'limit' must be a positive integer");
+    CHECK_ERROR(call(&r, "Scene.getTree", "{\"root\":3}"), -32602, "'root' must be a string");
+    CHECK_ERROR(call(&r, "Scene.getTree", "{\"type\":3}"), -32602, "'type' must be a string");
+    CHECK_ERROR(call(&r, "Scene.getTree", "{\"label\":3}"), -32602, "'label' must be a string");
+    CHECK_STR(ids_of(call(&r, "Scene.getTree", "null")), "window,a,a1,a2,b,b1");
+    CHECK_STR(ids_of(call(&r, "Scene.getTree", "{\"depth\":2147483648}")), "window,a,a1,a2,b,b1");
+    CHECK_STR(ids_of(call(&r, "Scene.getTree", "{\"unknown\":[1,{\"x\":2}]}")), "window,a,a1,a2,b,b1");
+    rig_stop(&r);
+}
+
+static void test_node_lookup(void)
+{
+    Rig r;
+    const char *line;
+    scryport_config c = full_config();
+
+    reset_app();
+    REQUIRE(rig_start(&r, &c));
+    line = call(&r, "Scene.getNode", "{\"id\":\"a1\"}");
+    CHECK_HAS(line, "\"result\":{\"frame\":1,\"node\":{\"id\":\"a1\",\"type\":\"leaf\",\"parent\":\"a\",");
+    CHECK_HAS(line, "\"props\":{\"index\":2}}}}");
+    CHECK_INT(count_of(line, "child_count"), 0);
+    CHECK_INT(g_node_calls, 3); /* window, a, a1: the walk stops at the node */
+    CHECK_INT(g_props_calls, 1); /* props for the node asked for, although node() returned 0 */
+
+    CHECK_HAS(call(&r, "Scene.getNode", "{\"id\":\"window\"}"), "\"node\":{\"id\":\"window\",\"type\":\"window\",\"parent\":null,");
+    CHECK_ERROR(call(&r, "Scene.getNode", "{\"id\":\"nope\"}"), -32001, "no node 'nope'");
+    CHECK_ERROR(call(&r, "Scene.getNode", "{}"), -32602, "'id' must be a string");
+    CHECK_ERROR(call(&r, "Scene.getNode", "{\"id\":3}"), -32602, "'id' must be a string");
+    CHECK_ERROR(call(&r, "Scene.getNode", NULL), -32602, "'id' must be a string");
+    rig_stop(&r);
+}
+
+static void test_scene_walk_is_cut_short(void)
+{
+    Rig r;
+    scryport_config c = full_config();
+    scryport_config rows;
+    const char *line;
+
+    reset_app();
+    REQUIRE(rig_start(&r, &c));
+    /* depth 1: window is returned (its children are only counted), a and b are counted, and the
+     * grandchildren are skipped. */
+    call(&r, "Scene.getTree", "{\"depth\":1}");
+    CHECK_INT(g_node_calls, 3);
+    /* A filtered-out node at the limit needs no children at all. */
+    call(&r, "Scene.getTree", "{\"depth\":1,\"type\":\"item\"}");
+    CHECK_INT(g_node_calls, 1);
+    /* root: the walk ends when the subtree of the root has been left. */
+    call(&r, "Scene.getTree", "{\"root\":\"a\"}");
+    CHECK_INT(g_node_calls, 5); /* window, a, a1, a2 and then b ends it */
+    /* limit: the walk stops at the first node that does not fit. */
+    call(&r, "Scene.getTree", "{\"limit\":2}");
+    CHECK_INT(g_node_calls, 3);
+    rig_stop(&r);
+
+    memset(&rows, 0, sizeof rows);
+    rows.app_name = "rows";
+    rows.scene = row_scene;
+    REQUIRE(rig_start(&r, &rows));
+    line = call(&r, "Scene.getTree", "{\"limit\":200}");
+    CHECK_INT(count_of(line, "{\"id\":\"n\""), 200);
+    CHECK_HAS(line, "\"truncated\":true}}");
+    CHECK_INT(g_node_calls, 201);
+    rig_stop(&r);
+}
+
+static void test_props_are_written_only_for_returned_nodes(void)
+{
+    Rig r;
+    scryport_config c = full_config();
+
+    reset_app();
+    REQUIRE(rig_start(&r, &c));
+    call(&r, "Scene.getTree", "{\"limit\":2}");
+    CHECK_INT(g_props_calls, 2); /* the node that did not fit got NULL */
+    call(&r, "Scene.getTree", "{\"type\":\"leaf\"}");
+    CHECK_INT(g_props_calls, 3); /* window, a, b are filtered out */
+    call(&r, "Scene.getTree", "{\"depth\":2}");
+    CHECK_INT(g_props_calls, 3); /* a1, a2, b1 are too deep */
+    call(&r, "Scene.getTree", "{\"root\":\"b\"}");
+    CHECK_INT(g_props_calls, 2);
+    call(&r, "Scene.getNode", "{\"id\":\"b1\"}");
+    CHECK_INT(g_props_calls, 1);
+    CHECK_HAS(call(&r, "Scene.getTree", "{\"label\":\"zzz\"}"), "\"nodes\":[]");
+    CHECK_INT(g_props_calls, 0);
+    rig_stop(&r);
+}
+
+static void test_props_misuse_fails_the_request(void)
+{
+    static const int modes[] = {PR_NOT_OBJECT, PR_UNCLOSED, PR_TWO, PR_KEY_OUTSIDE, PR_NO_KEY, PR_ARRAY};
+    Rig r;
+    scryport_config c = full_config();
+    unsigned i;
+
+    reset_app();
+    REQUIRE(rig_start(&r, &c));
+    for (i = 0; i < sizeof modes / sizeof modes[0]; i++) {
+        g_case = (int)i;
+        g_props_mode = modes[i];
+        CHECK_ERROR(call(&r, "Scene.getTree", NULL), -32000, "the props of a scene node could not be encoded");
+        CHECK_ERROR(call(&r, "Scene.getNode", "{\"id\":\"a\"}"), -32000,
+                    "the props of a scene node could not be encoded");
+        g_props_mode = PR_OK;
+        CHECK_STR(ids_of(call(&r, "Scene.getTree", NULL)), "window,a,a1,a2,b,b1");
+    }
+    g_case = 0;
+    /* Taking the writer and writing nothing gives a node without props. */
+    g_props_mode = PR_NOTHING;
+    CHECK_INT(count_of(call(&r, "Scene.getTree", NULL), "\"props\""), 0);
+    g_props_mode = PR_OK;
+    rig_stop(&r);
+}
+
+static void test_node_values_are_encoded_when_node_is_called(void)
+{
+    Rig r;
+    scryport_config c;
+    const char *line;
+
+    reset_app();
+    memset(&c, 0, sizeof c);
+    c.app_name = "t";
+    c.scene = tricky_scene;
+    REQUIRE(rig_start(&r, &c));
+    line = call(&r, "Scene.getTree", NULL);
+    CHECK_STR(line,
+              "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"frame\":1,\"nodes\":[{\"id\":\"t\\\"1\","
+              "\"type\":\"x\\\\y\",\"parent\":null,\"label\":\"label \xc3\xa9\xe3\x81\x82 \xEF\xBF\xBD\","
+              "\"visible\":false,\"props\":{\"index\":7,\"note\":\"he said \\\"hi\\\"\\n\\ttab \\u0001 "
+              "\xEF\xBF\xBD end\"}}],\"truncated\":false}}");
+    rig_stop(&r);
+
+    c.scene = reused_id_scene;
+    REQUIRE(rig_start(&r, &c));
+    line = call(&r, "Scene.getTree", NULL);
+    CHECK_HAS(line, "{\"id\":\"child1\",\"type\":\"c\",\"parent\":\"parent\"");
+    CHECK_HAS(line, "{\"id\":\"child2\",\"type\":\"c\",\"parent\":\"parent\"");
+    /* Not a returned node: its id must still reach its children as their parent. */
+    line = call(&r, "Scene.getTree", "{\"type\":\"c\"}");
+    CHECK_STR(ids_of(line), "child1,child2");
+    CHECK_HAS(line, "\"parent\":\"parent\"");
+    rig_stop(&r);
+}
+
+/* The number after `"key":` in the response, read in the "C" locale. */
+static double number_after(const char *line, const char *key)
+{
+    const char *p = strstr(line, key);
+    return p != NULL ? strtod(p + strlen(key), NULL) : -1;
+}
+
+/* digits '.' digit digit, not followed by another digit. */
+static int is_fixed2(const char *p)
+{
+    if (*p < '0' || *p > '9') {
+        return 0;
+    }
+    while (*p >= '0' && *p <= '9') {
+        p++;
+    }
+    return p[0] == '.' && p[1] >= '0' && p[1] <= '9' && p[2] >= '0' && p[2] <= '9' &&
+           !(p[3] >= '0' && p[3] <= '9');
+}
+
+static void test_state_and_metrics(void)
+{
+    Rig r;
+    scryport_config c = full_config();
+    const char *line;
+    double fps, last, avg, peak;
+
+    reset_app();
+    REQUIRE(rig_start(&r, &c));
+    line = call(&r, "Runtime.getState", NULL);
+    CHECK_STR(line,
+              "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"frame\":1,\"state\":{\"camera\":{\"yaw\":0.5,"
+              "\"pitch\":0.25,\"distance\":10},\"selected\":null}}}");
+    g_selected = "cube-0";
+    CHECK_HAS(call(&r, "Runtime.getState", NULL), "\"selected\":\"cube-0\"}}}");
+    CHECK_INT(g_state_calls, 2);
+
+    sleep_ms(4);
+    line = call(&r, "Renderer.getMetrics", NULL); /* the third poll: two intervals, both short */
+    CHECK_HAS(line, "\"result\":{\"frame\":3,\"fps\":");
+    CHECK_HAS(line, "\"extra\":{\"draw_calls\":42,\"name\":\"x\"}}}");
+    CHECK(is_fixed2(strstr(line, "\"fps\":") + 6));
+    CHECK(is_fixed2(strstr(line, "\"last\":") + 7));
+    CHECK(is_fixed2(strstr(line, "\"avg\":") + 6));
+    CHECK(is_fixed2(strstr(line, "\"max\":") + 6));
+    fps = number_after(line, "\"fps\":");
+    last = number_after(line, "\"last\":");
+    avg = number_after(line, "\"avg\":");
+    peak = number_after(line, "\"max\":");
+    CHECK(last >= 3.5 && last < 2000);
+    CHECK(peak >= last - 0.01 && peak >= avg - 0.01);
+    CHECK(avg >= 1.5 && avg <= peak + 0.01);
+    CHECK(fabs(fps * avg - 1000.0) < 15.0); /* fps = 1000 / avg, within the rounding of 2 decimals */
+    CHECK_INT(g_metrics_calls, 1);
+    rig_stop(&r);
+
+    /* No metrics callback: extra is {}. A state-less config does not call state. */
+    {
+        scryport_config bare;
+        memset(&bare, 0, sizeof bare);
+        REQUIRE(rig_start(&r, &bare));
+        CHECK_HAS(call(&r, "Renderer.getMetrics", NULL), "\"extra\":{}}}");
+        rig_stop(&r);
+    }
+
+    /* Nested values and raw JSON inside extra. */
+    reset_app();
+    g_metrics_mode = MT_NESTED;
+    REQUIRE(rig_start(&r, &c));
+    CHECK_HAS(call(&r, "Renderer.getMetrics", NULL), "\"extra\":{\"a\":{\"b\":[1.25]},\"c\":[true,false]}}}");
+    rig_stop(&r);
+}
+
+static void test_metrics_before_two_polls_are_zero(void)
+{
+    Rig r;
+    scryport_config c = full_config();
+
+    reset_app();
+    REQUIRE(rig_start(&r, &c));
+    CHECK_STR(call(&r, "Renderer.getMetrics", NULL),
+              "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"frame\":1,\"fps\":0.00,\"frame_time_ms\":"
+              "{\"last\":0.00,\"avg\":0.00,\"max\":0.00},\"extra\":{\"draw_calls\":42,\"name\":\"x\"}}}");
+    rig_stop(&r);
+}
+
+static void test_wait_frames_counts_polls_after_the_reading_poll(void)
+{
+    Rig r;
+    scryport_config c = full_config();
+
+    reset_app();
+    REQUIRE(rig_start(&r, &c));
+    call(&r, "Application.getInfo", NULL); /* frame 1 */
+    send_line(&r, "{\"jsonrpc\":\"2.0\",\"id\":100,\"method\":\"Renderer.waitFrames\",\"params\":{\"count\":3}}");
+    step(&r); /* frame 2 reads the request, k = 2 */
+    CHECK_INT(lines_waiting(&r), 0);
+    step(&r); /* 3 */
+    CHECK_INT(lines_waiting(&r), 0);
+    step(&r); /* 4 */
+    CHECK_INT(lines_waiting(&r), 0);
+    step(&r); /* 5 = k + count */
+    REQUIRE(pop_line(&r));
+    CHECK_STR(r.line, "{\"jsonrpc\":\"2.0\",\"id\":100,\"result\":{\"frame\":5}}");
+    step(&r);
+    CHECK_INT(lines_waiting(&r), 0); /* answered once */
+    rig_stop(&r);
+}
+
+static void test_wait_frames_may_answer_after_later_requests(void)
+{
+    Rig r;
+    scryport_config c = full_config();
+
+    reset_app();
+    REQUIRE(rig_start(&r, &c));
+    call(&r, "Application.getInfo", NULL);
+    send_line(&r, "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"Renderer.waitFrames\",\"params\":{\"count\":1}}");
+    send_line(&r, "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"Runtime.getState\"}");
+    step(&r);
+    CHECK_INT(lines_waiting(&r), 1);
+    REQUIRE(pop_line(&r));
+    CHECK_HAS(r.line, "\"id\":11,");
+    step(&r);
+    REQUIRE(pop_line(&r));
+    CHECK_STR(r.line, "{\"jsonrpc\":\"2.0\",\"id\":10,\"result\":{\"frame\":3}}");
+    rig_stop(&r);
+}
+
+static void test_wait_frames_bounds(void)
+{
+    static const char *const bad[] = {"{\"count\":0}", "{\"count\":601}", "{\"count\":-1}", "{\"count\":1.5}",
+                                      "{\"count\":\"2\"}", "{\"count\":2e0}", "{\"count\":99999999999999999999999}",
+                                      "{}", "null", NULL};
+    Rig r;
+    scryport_config c = full_config();
+    unsigned i;
+
+    reset_app();
+    REQUIRE(rig_start(&r, &c));
+    for (i = 0; i < sizeof bad / sizeof bad[0]; i++) {
+        g_case = (int)i;
+        CHECK_ERROR(call(&r, "Renderer.waitFrames", bad[i]), -32602, "'count' must be an integer from 1 to 600");
+    }
+    g_case = 0;
+    send_line(&r, "{\"jsonrpc\":\"2.0\",\"id\":50,\"method\":\"Renderer.waitFrames\",\"params\":{\"count\":1}}");
+    send_line(&r, "{\"jsonrpc\":\"2.0\",\"id\":51,\"method\":\"Renderer.waitFrames\",\"params\":{\"count\":600}}");
+    step(&r);
+    CHECK_INT(lines_waiting(&r), 0);
+    step(&r);
+    REQUIRE(pop_line(&r));
+    CHECK_HAS(r.line, "\"id\":50,");
+    CHECK_INT(lines_waiting(&r), 0);
+    rig_stop(&r);
+}
+
+static void test_malformed_lines_get_standard_errors(void)
+{
+    Rig r;
+    scryport_config c = full_config();
+    char deep[400];
+    size_t i;
+
+    reset_app();
+    REQUIRE(rig_start(&r, &c));
+    send_line(&r, "garbage");
+    send_line(&r, "[]");
+    send_line(&r, "{\"jsonrpc\":\"2.0\",\"id\":9}");
+    send_line(&r, "");
+    send_line(&r, "{\"jsonrpc\":\"2.0\",\"method\":\"Runtime.getState\"}");
+    send_line(&r, "{\"jsonrpc\":\"2.0\",\"id\":[1],\"method\":\"Runtime.getState\"}");
+    send_line(&r, "{\"jsonrpc\":\"1.0\",\"id\":3,\"method\":\"Runtime.getState\"}");
+    send_line(&r, "{\"foo\":1}");
+    send_line(&r, "{\"jsonrpc\":\"2.0\",\"id\":{},\"method\":1}");
+    step(&r);
+    CHECK_INT(lines_waiting(&r), 7); /* the notification gets no response */
+    REQUIRE(pop_line(&r));
+    CHECK_STR(r.line, "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"parse error\"}}");
+    REQUIRE(pop_line(&r));
+    CHECK_STR(r.line, "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,\"message\":\"invalid request\"}}");
+    REQUIRE(pop_line(&r));
+    CHECK_STR(r.line, "{\"jsonrpc\":\"2.0\",\"id\":9,\"error\":{\"code\":-32600,\"message\":\"invalid request\"}}");
+    REQUIRE(pop_line(&r));
+    CHECK_STR(r.line, "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,\"message\":\"invalid request\"}}");
+    REQUIRE(pop_line(&r));
+    CHECK_STR(r.line, "{\"jsonrpc\":\"2.0\",\"id\":3,\"error\":{\"code\":-32600,\"message\":\"invalid request\"}}");
+    REQUIRE(pop_line(&r));
+    CHECK_STR(r.line, "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,\"message\":\"invalid request\"}}");
+    REQUIRE(pop_line(&r));
+    CHECK_STR(r.line, "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,\"message\":\"invalid request\"}}");
+
+    /* ids are echoed as they came: numbers keep their text, strings are written again */
+    CHECK_HAS(request(&r, "{\"jsonrpc\":\"2.0\",\"id\":\"abc\",\"method\":\"Runtime.getState\",\"extra\":1}"), "\"id\":\"abc\",\"result\"");
+    CHECK_HAS(request(&r, "{\"jsonrpc\":\"2.0\",\"id\":4503599627370497,\"method\":\"Runtime.getState\"}"),
+              "\"id\":4503599627370497,\"result\"");
+    CHECK_HAS(request(&r, "{\"jsonrpc\":\"2.0\",\"id\":1.50,\"method\":\"Runtime.getState\"}"), "\"id\":1.50,\"result\"");
+    CHECK_HAS(request(&r, "{\"jsonrpc\":\"2.0\",\"id\":-0,\"method\":\"Runtime.getState\"}"), "\"id\":-0,\"result\"");
+    CHECK_HAS(request(&r, "{\"jsonrpc\":\"2.0\",\"id\":12345678901234567890123,\"method\":\"Runtime.getState\"}"),
+              "\"id\":12345678901234567890123,\"result\"");
+    CHECK_HAS(request(&r, "{\"jsonrpc\":\"2.0\",\"id\":\"a\\\"b\\u00e9\\n\",\"method\":\"Runtime.getState\"}"),
+              "\"id\":\"a\\\"b\xc3\xa9\\n\",\"result\"");
+    CHECK_HAS(request(&r, "{\"jsonrpc\":\"2.0\",\"id\":null,\"method\":\"Runtime.getState\"}"), "\"id\":null,\"result\"");
+    CHECK_HAS(request(&r, " {\"id\" : 5 ,\r \"method\":\"Runtime.getState\" , \"jsonrpc\":\"2.0\" , \"params\" : null } "),
+              "\"id\":5,\"result\"");
+    CHECK_HAS(request(&r, "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"Runtime.getState\",\"x\":\"\\ud83d\\ude00\"}"),
+              "\"id\":6,\"result\"");
+    /* the last duplicate member wins */
+    CHECK_HAS(request(&r, "{\"jsonrpc\":\"2.0\",\"id\":7,\"id\":8,\"method\":\"Runtime.getState\"}"), "\"id\":8,\"result\"");
+
+    /* Strict JSON: each of these is a parse error with a null id. */
+    {
+        static const char *const bad[] = {
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"Runtime.getState\"} x",
+            "{\"jsonrpc\":\"2.0\",\"id\":01,\"method\":\"Runtime.getState\"}",
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"a\xff\"}",
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"\\ud800\"}",
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"\\udc00\"}",
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"a\tb\"}",
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"\\x\"}",
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"\\u12\"}",
+            "{\"jsonrpc\":\"2.0\",\"id\":1.,\"method\":\"x\"}",
+            "{\"jsonrpc\":\"2.0\",\"id\":1e,\"method\":\"x\"}",
+            "{\"jsonrpc\":\"2.0\",\"id\":+1,\"method\":\"x\"}",
+            "{\"jsonrpc\":\"2.0\",\"id\":tru,\"method\":\"x\"}",
+            "{\"jsonrpc\"",
+            "{'a':1}",
+            "{\"a\":1,}",
+            "[1,]",
+            "{\"jsonrpc\" \"2.0\"}",
+            "  ",
+        };
+        for (i = 0; i < sizeof bad / sizeof bad[0]; i++) {
+            g_case = (int)i;
+            CHECK_STR(request(&r, bad[i]),
+                      "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"parse error\"}}");
+        }
+        g_case = 0;
+    }
+
+    /* Nesting: 64 levels are fine, the 65th is an invalid request with a null id. */
+    {
+        const char *head = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"Runtime.getState\",\"params\":{\"a\":";
+        const char *line;
+        int levels;
+        for (levels = 62; levels <= 63; levels++) {
+            size_t n = strlen(head);
+            memcpy(deep, head, n);
+            for (i = 0; i < (size_t)levels; i++) {
+                deep[n++] = '[';
+            }
+            for (i = 0; i < (size_t)levels; i++) {
+                deep[n++] = ']';
+            }
+            deep[n++] = '}';
+            deep[n++] = '}';
+            deep[n] = '\0';
+            line = request(&r, deep);
+            g_case = levels;
+            if (levels == 62) {
+                CHECK_HAS(line, "\"id\":1,\"result\"");
+            } else {
+                CHECK_STR(line, "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,\"message\":\"invalid request\"}}");
+            }
+        }
+        g_case = 0;
+    }
+
+    /* Methods: unknown ones, with characters that need escaping */
+    CHECK_ERROR(request(&r, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"Foo\\\"bar\\u0000\"}"), -32601,
+                "method not found: Foo\\\"bar\\u0000");
+    CHECK_ERROR(request(&r, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"Runtime.getState\\u0000x\"}"), -32601,
+                "method not found: Runtime.getState\\u0000x");
+    CHECK_ERROR(request(&r, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"\"}"), -32601, "method not found: ");
+    CHECK_ERROR(request(&r, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"nope\",\"params\":5}"), -32602,
+                "params must be an object");
+    send_line(&r, "{\"jsonrpc\":\"2.0\",\"method\":\"nope\"}"); /* a notification, even for an unknown method */
+    step(&r);
+    CHECK_INT(lines_waiting(&r), 0);
+    rig_stop(&r);
+}
+
+static void test_lines_are_reassembled_across_reads(void)
+{
+    Rig r;
+    scryport_config c = full_config();
+
+    reset_app();
+    REQUIRE(rig_start(&r, &c));
+    CHECK(SEND_LIT(&r, "{\"jsonrpc\":\"2.0\",\"id\":5,"));
+    step(&r);
+    CHECK_INT(lines_waiting(&r), 0);
+    CHECK(SEND_LIT(&r, "\"method\":\"Runtime.getState\"}"));
+    step(&r);
+    CHECK_INT(lines_waiting(&r), 0); /* no line feed yet */
+    send_line(&r, "");
+    send_line(&r, "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"Runtime.getState\"}");
+    CHECK(SEND_LIT(&r, "{\"jsonrpc\":\"2.0\",\"id\":7,"));
+    step(&r);
+    CHECK_INT(lines_waiting(&r), 2);
+    REQUIRE(pop_line(&r));
+    CHECK_HAS(r.line, "\"id\":5,");
+    REQUIRE(pop_line(&r));
+    CHECK_HAS(r.line, "\"id\":6,");
+    CHECK(SEND_LIT(&r, "\"method\":\"Runtime.getState\"}\n"));
+    step(&r);
+    REQUIRE(pop_line(&r));
+    CHECK_HAS(r.line, "\"id\":7,");
+    rig_stop(&r);
+}
+
+/* Sends n bytes of 'x' (the adapter is polled whenever the socket is full). */
+static int send_filler(Rig *r, size_t n)
+{
+    char chunk[65536];
+    memset(chunk, 'x', sizeof chunk);
+    while (n > 0) {
+        size_t k = n < sizeof chunk ? n : sizeof chunk;
+        if (!send_raw(r, chunk, k)) {
+            return 0;
+        }
+        n -= k;
+    }
+    return 1;
+}
+
+/* Polls until the adapter closed the connection. */
+static int wait_eof(Rig *r)
+{
+    int i;
+    for (i = 0; i < 300 && !r->eof; i++) {
+        step(r);
+    }
+    return r->eof;
+}
+
+static void test_a_line_over_the_cap_ends_the_connection(void)
+{
+    Rig r;
+    scryport_config c = full_config();
+
+    reset_app();
+
+    /* An unterminated line: exactly at the cap it is still a partial line ... */
+    REQUIRE(rig_start(&r, &c));
+    CHECK(send_filler(&r, MAX_LINE));
+    {
+        int i;
+        for (i = 0; i < 40; i++) {
+            step(&r);
+        }
+    }
+    CHECK(!r.eof);
+    CHECK(find_adapter_fd(&r) >= 0);
+    /* ... and a line of exactly the cap length is parsed (and is not JSON here). */
+    send_line(&r, "");
+    REQUIRE(wait_line(&r, 40));
+    CHECK_HAS(r.line, "\"code\":-32700");
+    CHECK(!r.eof);
+    CHECK_HAS(call(&r, "Application.getInfo", NULL), "\"result\"");
+    rig_stop(&r);
+
+    /* one byte more, unterminated */
+    REQUIRE(rig_start(&r, &c));
+    send_filler(&r, MAX_LINE + 1);
+    CHECK(wait_eof(&r));
+    CHECK_INT(find_adapter_fd(&r), -1);
+    {
+        int calls = g_state_calls, i;
+        for (i = 0; i < 5; i++) {
+            scryport_poll(); /* the adapter is inert: it does nothing */
+        }
+        CHECK_INT(g_state_calls, calls);
+    }
+    /* it does not reconnect */
+    CHECK(accept(r.lfd, NULL, NULL) == -1);
+    rig_stop(&r);
+
+    /* a terminated line over the cap */
+    REQUIRE(rig_start(&r, &c));
+    send_filler(&r, MAX_LINE + 1);
+    send_raw(&r, "\n", 1);
+    CHECK(wait_eof(&r));
+    CHECK_INT(find_adapter_fd(&r), -1);
+    rig_stop(&r);
+}
+
+static void test_a_response_over_the_cap_becomes_an_error_and_keeps_the_connection(void)
+{
+    Rig r;
+    scryport_config c = full_config();
+    size_t base, fill;
+    const char *line;
+
+    reset_app();
+    g_big = malloc(MAX_LINE + 16);
+    REQUIRE(g_big != NULL);
+    g_state_mode = ST_BIG;
+    REQUIRE(rig_start(&r, &c));
+
+    /* The line, line feed included, may be exactly MAX_LINE bytes long. */
+    g_big[0] = '\0';
+    line = call(&r, "Runtime.getState", NULL);
+    base = strlen(line);
+    fill = MAX_LINE - 1 - base;
+    memset(g_big, 'x', fill);
+    g_big[fill] = '\0';
+    send_line(&r, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"Runtime.getState\"}");
+    REQUIRE(wait_line(&r, 20000));
+    CHECK_INT(strlen(r.line), MAX_LINE - 1);
+    CHECK_HAS(r.line, "\"id\":2,\"result\":{\"frame\":");
+
+    /* One byte more does not fit: an error with the same id, and the connection stays. */
+    g_big[fill] = 'x';
+    g_big[fill + 1] = '\0';
+    send_line(&r, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"Runtime.getState\"}");
+    REQUIRE(wait_line(&r, 20000));
+    CHECK_STR(r.line, "{\"jsonrpc\":\"2.0\",\"id\":3,\"error\":{\"code\":-32000,\"message\":"
+                      "\"result exceeds the 16 MiB message limit\"}}");
+    CHECK(!r.eof);
+    g_state_mode = ST_OK;
+    r.next_id = 3;
+    CHECK_HAS(call(&r, "Runtime.getState", NULL), "\"result\"");
+
+    /* A whole 16 MiB string is over the cap by far. */
+    g_state_mode = ST_BIG;
+    memset(g_big, 'x', MAX_LINE + 8);
+    g_big[MAX_LINE + 8] = '\0';
+    send_line(&r, "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"Runtime.getState\"}");
+    REQUIRE(wait_line(&r, 20000));
+    CHECK_HAS(r.line, "\"id\":9,\"error\":{\"code\":-32000,");
+    g_state_mode = ST_OK;
+    r.next_id = 9;
+    CHECK_HAS(call(&r, "Application.getInfo", NULL), "\"result\"");
+    rig_stop(&r);
+    free(g_big);
+    g_big = NULL;
+}
+
+static void test_connection_loss_makes_the_adapter_inert(void)
+{
+    Rig r;
+    scryport_config c = full_config();
+    int calls, i;
+
+    reset_app();
+    REQUIRE(rig_start(&r, &c));
+    send_line(&r, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"Renderer.waitFrames\",\"params\":{\"count\":5}}");
+    step(&r);
+    CHECK(find_adapter_fd(&r) >= 0);
+    close(r.cfd);
+    r.cfd = -1;
+    scryport_poll(); /* end of file: the adapter closes its socket and drops what it holds */
+    CHECK_INT(find_adapter_fd(&r), -1);
+    calls = g_state_calls + g_scene_calls + g_metrics_calls;
+    for (i = 0; i < 10; i++) {
+        scryport_poll();
+    }
+    CHECK_INT(g_state_calls + g_scene_calls + g_metrics_calls, calls);
+    CHECK(accept(r.lfd, NULL, NULL) == -1); /* no reconnect */
+    scryport_shutdown();
+    scryport_shutdown();
+    rig_stop(&r);
+}
+
+static void test_the_adapter_stays_off_without_the_environment_variable(void)
+{
+    Rig r;
+    scryport_config c = full_config();
+    char longpath[300];
+    int i;
+
+    reset_app();
+    c.state = state_cb;
+    c.scene = count_scene;
+    REQUIRE(rig_listen(&r));
+
+    unsetenv(ENV_SOCKET);
+    scryport_init(&c);
+    for (i = 0; i < 3; i++) {
+        scryport_poll();
+    }
+    CHECK(accept(r.lfd, NULL, NULL) == -1);
+
+    setenv(ENV_SOCKET, "", 1);
+    scryport_init(&c);
+    scryport_poll();
+    CHECK(accept(r.lfd, NULL, NULL) == -1);
+
+    setenv(ENV_SOCKET, "/nonexistent/dir/debug.sock", 1);
+    scryport_init(&c);
+    scryport_poll();
+    CHECK(accept(r.lfd, NULL, NULL) == -1);
+
+    memset(longpath, 'x', sizeof longpath - 1);
+    longpath[sizeof longpath - 1] = '\0';
+    longpath[0] = '/';
+    setenv(ENV_SOCKET, longpath, 1);
+    scryport_init(&c);
+    scryport_poll();
+    CHECK(accept(r.lfd, NULL, NULL) == -1);
+
+    scryport_init(NULL);
+    scryport_poll();
+    scryport_shutdown();
+    CHECK_INT(g_state_calls + g_scene_calls + g_metrics_calls, 0);
+    rig_stop(&r);
+}
+
+static void test_init_twice_and_shutdown_are_safe(void)
+{
+    Rig r;
+    scryport_config c = full_config();
+    int second;
+    char probe;
+
+    reset_app();
+    scryport_poll(); /* before init */
+    scryport_shutdown();
+    scryport_shutdown();
+    REQUIRE(rig_start(&r, &c));
+    CHECK_HAS(call(&r, "Application.getInfo", NULL), "\"result\"");
+    CHECK_HAS(call(&r, "Application.getInfo", NULL), "\"result\"");
+
+    /* A second init closes the first connection and starts over (the frame counter too). */
+    scryport_init(&c);
+    second = accept_adapter(&r);
+    REQUIRE(second != -1);
+    CHECK_INT(recv(r.cfd, &probe, 1, 0), 0); /* the first connection was closed */
+    close(r.cfd);
+    r.cfd = second;
+    r.next_id = 0;
+    CHECK_HAS(call(&r, "Runtime.getState", NULL), "\"result\":{\"frame\":1,");
+    rig_stop(&r);
+    scryport_poll(); /* after shutdown */
+}
+
+static void test_callbacks_cannot_reenter_the_adapter(void)
+{
+    Rig r;
+    scryport_config c = full_config();
+
+    reset_app();
+    g_state_mode = ST_REENTRANT;
+    REQUIRE(rig_start(&r, &c));
+    CHECK_HAS(call(&r, "Runtime.getState", NULL), "\"state\":{}}}");
+    g_state_mode = ST_OK;
+    CHECK_HAS(call(&r, "Runtime.getState", NULL), "\"result\":{\"frame\":2,");
+    rig_stop(&r);
+}
+
+static void test_unsent_bytes_are_kept_for_the_next_poll(void)
+{
+    Rig r;
+    scryport_config rows;
+    int fd, bufsize = 4096, polls = 0;
+    const char *request_line = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"Scene.getTree\",\"params\":{\"limit\":20000}}";
+    size_t len;
+
+    reset_app();
+    memset(&rows, 0, sizeof rows);
+    rows.app_name = "big";
+    rows.scene = row_scene;
+    REQUIRE(rig_start(&r, &rows));
+    fd = find_adapter_fd(&r);
+    REQUIRE(fd >= 0);
+    /* Small buffers on both ends, so the response of about 1 MB cannot be sent in one poll. */
+    CHECK(setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &bufsize, sizeof bufsize) == 0);
+    CHECK(setsockopt(r.cfd, SOL_SOCKET, SO_RCVBUF, &bufsize, sizeof bufsize) == 0);
+
+    send_line(&r, request_line);
+    step(&r);
+    CHECK(r.in_len > 0 && memchr(r.in, '\n', r.in_len) == NULL); /* a part of it, no complete line */
+    while (!pop_line(&r) && polls < 1000000 && !r.eof) {
+        step(&r);
+        polls++;
+    }
+    REQUIRE(r.line != NULL);
+    len = strlen(r.line);
+    CHECK(polls > 10);
+    CHECK(len > 500000);
+    {
+        const char *prefix = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"frame\":1,\"nodes\":[{\"id\":\"n\"";
+        CHECK(strncmp(r.line, prefix, strlen(prefix)) == 0);
+    }
+    CHECK_INT(count_of(r.line, "{\"id\":\"n\""), 20000);
+    CHECK_STR(r.line + len - 19, ",\"truncated\":true}}");
+    CHECK(strchr(r.line, '\n') == NULL);
+
+    /* End of file from the peer: the adapter closes and goes inert. */
+    shutdown(r.cfd, SHUT_RDWR);
+    scryport_poll();
+    CHECK_INT(find_adapter_fd(&r), -1);
+    rig_stop(&r);
+}
+
+static void test_the_socket_is_non_blocking_and_close_on_exec(void)
+{
+    Rig r;
+    scryport_config c = full_config();
+    int fd;
+
+    reset_app();
+    REQUIRE(rig_start(&r, &c));
+    fd = find_adapter_fd(&r);
+    REQUIRE(fd >= 0);
+    CHECK((fcntl(fd, F_GETFD) & FD_CLOEXEC) != 0);
+    CHECK((fcntl(fd, F_GETFL) & O_NONBLOCK) != 0);
+    rig_stop(&r);
+}
+
+static void test_writer_misuse_fails_the_request(void)
+{
+    static const int modes[] = {ST_KEY_OUTSIDE,   ST_VALUE_NO_KEY,  ST_KEY_KEY,         ST_MISMATCH_ARRAY,
+                                ST_MISMATCH_OBJECT, ST_SECOND_TOP,  ST_NAN,             ST_INFINITY,
+                                ST_RAW_SYNTAX,    ST_RAW_UTF8,      ST_RAW_TRAILING,    ST_RAW_EMPTY,
+                                ST_RAW_TOO_DEEP,  ST_TOO_DEEP,      ST_UNCLOSED,        ST_DANGLING_KEY,
+                                ST_KEY_AT_END,    ST_NOT_OBJECT_INT, ST_NOT_OBJECT_ARRAY, ST_NOTHING,
+                                ST_AFTER_FAILURE};
+    static const int metric_modes[] = {MT_VALUE_NO_KEY, MT_CLOSE_EXTRA, MT_UNCLOSED, MT_KEY_KEY, MT_NAN};
+    Rig r;
+    scryport_config c = full_config();
+    unsigned i;
+
+    reset_app();
+    REQUIRE(rig_start(&r, &c));
+    for (i = 0; i < sizeof modes / sizeof modes[0]; i++) {
+        g_case = (int)i;
+        g_state_mode = modes[i];
+        CHECK_ERROR(call(&r, "Runtime.getState", NULL), -32000, "the application state could not be encoded");
+        g_state_mode = ST_OK;
+        CHECK_HAS(call(&r, "Runtime.getState", NULL), "\"state\":{\"camera\":");
+    }
+    g_state_mode = ST_RETURNS_ERROR;
+    CHECK_ERROR(call(&r, "Runtime.getState", NULL), -32000, "the application failed to produce its state");
+    g_state_mode = ST_OK;
+
+    for (i = 0; i < sizeof metric_modes / sizeof metric_modes[0]; i++) {
+        g_case = (int)i;
+        g_metrics_mode = metric_modes[i];
+        CHECK_ERROR(call(&r, "Renderer.getMetrics", NULL), -32000, "an extra metric could not be encoded");
+        g_metrics_mode = MT_OK;
+        CHECK_HAS(call(&r, "Renderer.getMetrics", NULL), "\"extra\":{\"draw_calls\":42,");
+    }
+    g_metrics_mode = MT_RETURNS_ERROR;
+    CHECK_ERROR(call(&r, "Renderer.getMetrics", NULL), -32000, "the application failed to produce its metrics");
+    g_metrics_mode = MT_OK;
+    g_case = 0;
+    CHECK_HAS(call(&r, "Application.getInfo", NULL), "\"result\"");
+
+    /* The functions tolerate NULL (what scryport_node_props returns for a node that is not part
+     * of the result). */
+    scryport_json_object_begin(NULL);
+    scryport_json_object_end(NULL);
+    scryport_json_array_begin(NULL);
+    scryport_json_array_end(NULL);
+    scryport_json_key(NULL, "k");
+    scryport_json_string(NULL, "v");
+    scryport_json_int(NULL, 1);
+    scryport_json_uint(NULL, 1);
+    scryport_json_double(NULL, 1);
+    scryport_json_bool(NULL, 1);
+    scryport_json_null(NULL);
+    scryport_json_raw(NULL, "1", 1);
+    CHECK(scryport_node(NULL, "a", "b", NULL, 1, NULL, -1) == 0);
+    CHECK(scryport_node_props(NULL) == NULL);
+    scryport_begin_children(NULL);
+    scryport_end_children(NULL);
+    CHECK(scryport_skip_children(NULL) == 1);
+    rig_stop(&r);
+}
+
+static void test_the_writer_accepts_valid_use(void)
+{
+    Rig r;
+    scryport_config c = full_config();
+
+    reset_app();
+    REQUIRE(rig_start(&r, &c));
+
+    g_state_mode = ST_DEEP_OK;
+    {
+        const char *line = call(&r, "Runtime.getState", NULL);
+        CHECK_HAS(line, "\"state\":{\"a\":[[[[");
+        CHECK_INT(count_of(line, "["), 63);
+    }
+    g_state_mode = ST_RAW_DEEP_OK;
+    CHECK_INT(count_of(call(&r, "Runtime.getState", NULL), "["), 63);
+
+    /* scryport_json_raw: validated, white space outside strings dropped, strings kept as they are */
+    g_state_mode = ST_RAW_OK;
+    {
+        const char *line = call(&r, "Runtime.getState", NULL);
+        CHECK_HAS(line, "\"state\":{\"a\":{\"x\":[1,2.50,\"a b\\n\"],\"y\":null},\"b\":\"\\u00e9 \\\" \xc3\xa9 \","
+                        "\"c\":-1.5e3,\"d\":[]}}}");
+        CHECK(strchr(line, '\n') == NULL);
+    }
+    g_state_mode = ST_RAW_TOP;
+    CHECK_HAS(call(&r, "Runtime.getState", NULL), "\"state\":{\"k\":1}}}");
+
+    /* Invalid UTF-8 comes out as U+FFFD, byte by byte. */
+    g_state_mode = ST_UTF8;
+    CHECK_HAS(call(&r, "Runtime.getState", NULL),
+              "\"state\":{\"k\xEF\xBF\xBD\":\"bad \xEF\xBF\xBD\xEF\xBF\xBD ok \xc3\xa9 "
+              "\xEF\xBF\xBD\xEF\xBF\xBD\xEF\xBF\xBD \xf0\x9f\x98\x80 \xEF\xBF\xBD\xEF\xBF\xBD\"}}}");
+
+    g_state_mode = ST_CONTROL;
+    CHECK_HAS(call(&r, "Runtime.getState", NULL),
+              "\"state\":{\"s\":\"\\u0001\\u007f\\\"\\\\\\n\\r\\t\\u0008/\"}}}");
+
+    g_state_mode = ST_NULL_STRING;
+    CHECK_HAS(call(&r, "Runtime.getState", NULL), "\"state\":{\"s\":null}}}");
+
+    g_state_mode = ST_NUMBERS;
+    CHECK_HAS(call(&r, "Runtime.getState", NULL),
+              "\"state\":{\"a\":1.5,\"b\":-0.25,\"c\":0.10000000000000001,\"d\":1e+22,\"e\":100,"
+              "\"f\":-9223372036854775808,\"g\":18446744073709551615,\"h\":true,\"i\":false,\"j\":null}}}");
+    rig_stop(&r);
+}
+
+static void test_numbers_do_not_depend_on_the_locale(void)
+{
+    static const char *const names[] = {"de_DE.UTF-8", "de_DE.utf8", "fr_FR.UTF-8", "fr_FR.utf8",
+                                        "de_DE",        "fr_FR",       "nl_NL.UTF-8", "ru_RU.UTF-8", NULL};
+    Rig r;
+    scryport_config c = full_config();
+    const char *line;
+    int i, found = 0;
+
+    reset_app();
+    for (i = 0; names[i] != NULL && !found; i++) {
+        if (setlocale(LC_NUMERIC, names[i]) != NULL) {
+            const struct lconv *lc = localeconv();
+            found = lc != NULL && lc->decimal_point != NULL && strcmp(lc->decimal_point, ".") != 0;
+            if (!found) {
+                setlocale(LC_NUMERIC, "C");
+            }
+        }
+    }
+    if (!found) {
+        printf("scryport_test: skipping the locale assertions: no locale with a decimal comma is installed\n");
+        return;
+    }
+    {
+        char probe[32];
+        snprintf(probe, sizeof probe, "%.1f", 1.5);
+        CHECK(strchr(probe, ',') != NULL || strchr(probe, '.') == NULL); /* the locale is in effect */
+    }
+    REQUIRE(rig_start(&r, &c));
+    g_state_mode = ST_NUMBERS;
+    line = call(&r, "Runtime.getState", NULL);
+    CHECK_HAS(line, "\"a\":1.5,\"b\":-0.25,\"c\":0.10000000000000001,\"d\":1e+22,\"e\":100,");
+    sleep_ms(3);
+    g_state_mode = ST_OK;
+    line = call(&r, "Renderer.getMetrics", NULL);
+    CHECK(is_fixed2(strstr(line, "\"fps\":") + 6));
+    CHECK(is_fixed2(strstr(line, "\"avg\":") + 6));
+    g_state_mode = ST_OK;
+    CHECK_HAS(call(&r, "Runtime.getState", NULL), "\"yaw\":0.5,\"pitch\":0.25,\"distance\":10}");
+    rig_stop(&r);
+    setlocale(LC_NUMERIC, "C");
+}
+
+typedef struct Test {
+    const char *name;
+    void (*fn)(void);
+} Test;
+
+#define TEST(f) {#f, f}
+
+int main(void)
+{
+    static const Test tests[] = {
+        TEST(test_handshake_lists_the_implemented_methods),
+        TEST(test_tree_without_filters_is_preorder_with_parents),
+        TEST(test_tree_depth_without_root_counts_top_level_as_one),
+        TEST(test_tree_root_is_included_at_depth_zero),
+        TEST(test_tree_filters_do_not_prune_and_keep_original_parents),
+        TEST(test_tree_limit_truncates_after_filtering),
+        TEST(test_tree_param_errors),
+        TEST(test_node_lookup),
+        TEST(test_scene_walk_is_cut_short),
+        TEST(test_props_are_written_only_for_returned_nodes),
+        TEST(test_props_misuse_fails_the_request),
+        TEST(test_node_values_are_encoded_when_node_is_called),
+        TEST(test_state_and_metrics),
+        TEST(test_metrics_before_two_polls_are_zero),
+        TEST(test_wait_frames_counts_polls_after_the_reading_poll),
+        TEST(test_wait_frames_may_answer_after_later_requests),
+        TEST(test_wait_frames_bounds),
+        TEST(test_malformed_lines_get_standard_errors),
+        TEST(test_lines_are_reassembled_across_reads),
+        TEST(test_a_line_over_the_cap_ends_the_connection),
+        TEST(test_a_response_over_the_cap_becomes_an_error_and_keeps_the_connection),
+        TEST(test_connection_loss_makes_the_adapter_inert),
+        TEST(test_the_adapter_stays_off_without_the_environment_variable),
+        TEST(test_init_twice_and_shutdown_are_safe),
+        TEST(test_callbacks_cannot_reenter_the_adapter),
+        TEST(test_unsent_bytes_are_kept_for_the_next_poll),
+        TEST(test_the_socket_is_non_blocking_and_close_on_exec),
+        TEST(test_writer_misuse_fails_the_request),
+        TEST(test_the_writer_accepts_valid_use),
+        TEST(test_numbers_do_not_depend_on_the_locale),
+    };
+    unsigned i;
+    int before;
+
+    for (i = 0; i < sizeof tests / sizeof tests[0]; i++) {
+        g_test = tests[i].name;
+        g_case = 0;
+        before = g_failures;
+        tests[i].fn();
+        if (g_failures != before) {
+            fprintf(stderr, "  %s failed\n", tests[i].name);
+        }
+    }
+    if (g_failures != 0) {
+        fprintf(stderr, "scryport_test: %d of %d checks failed\n", g_failures, g_checks);
+        return 1;
+    }
+    printf("scryport_test: %u tests passed (%d checks)\n", (unsigned)(sizeof tests / sizeof tests[0]), g_checks);
+    return 0;
+}
+
+#endif /* SCRYPORT_TEST_DISABLED */
