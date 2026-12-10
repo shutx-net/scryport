@@ -264,6 +264,7 @@ fn dispatch(cli: &Cli, ctx: &Ctx) -> Result<Map<String, Value>, CliError> {
             lifecycle::call_session(ctx, "type", json!({"text": text}))
         }
         Command::Supervisor { .. } => Err(CliError::internal("unexpected __supervisor command")),
+        Command::Mcp => Err(CliError::internal("unexpected mcp command")),
     }
 }
 
@@ -320,6 +321,18 @@ pub fn run() -> i32 {
                 crate::supervisor::diag(format_args!("panic: {info}"));
             }));
             return crate::supervisor::run(dir, ready_fd);
+        }
+        Ok(cli) if matches!(cli.command, Command::Mcp) => {
+            output::set_verbose(cli.verbose);
+            if cli.session.is_some() || cli.timeout.is_some() {
+                // The server keeps no session or deadline of its own (doc/phase4.md §5.1).
+                Err(
+                    CliError::usage("--session and --timeout cannot be used with mcp")
+                        .hint("pass `session` and `timeout_ms` as tool arguments"),
+                )
+            } else {
+                return crate::mcp::serve();
+            }
         }
         Ok(cli) => run_parsed(cli),
         Err(e) => {

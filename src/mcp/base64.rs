@@ -1,12 +1,5 @@
 //! Base64 (RFC 4648 §4, the standard alphabet with `=` padding and no line breaks) for the
 //! screenshot an MCP tool result carries (doc/phase4.md P4-D2).
-#![cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "used by the MCP server, added in the next phase (doc/phase4.md M3)"
-    )
-)]
 
 const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 

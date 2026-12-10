@@ -12,10 +12,12 @@
 use crate::common::Run;
 use crate::p3_support;
 use serde_json::Value;
-use std::io::Read;
+use std::collections::VecDeque;
+use std::io::{BufRead, Read, Write};
 use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -247,4 +249,261 @@ impl Drop for StopAll {
             .env_remove("SCRYPORT_SESSION")
             .output();
     }
+}
+
+/// The MCP revision whose requests carry their own `_meta` (doc/phase4.md §5.3).
+pub const MODERN_VERSION: &str = "2026-07-28";
+
+/// `scryport [extra_args] mcp` as a child process that a test talks to over stdio.
+///
+/// Every read has a deadline. A reader thread forwards the raw lines of stdout; they are checked
+/// (one JSON object with `"jsonrpc": "2.0"` per line) on the test thread, so that a malformed
+/// line fails the test instead of looking like a timeout. The process is killed when the value
+/// is dropped (its children then get SIGTERM from the parent-death signal).
+pub struct McpClient {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    lines: Receiver<String>,
+    /// Messages that arrived while the test waited for another one.
+    inbox: VecDeque<Value>,
+    err: Option<JoinHandle<String>>,
+    stderr: Option<String>,
+    status: Option<ExitStatus>,
+}
+
+impl McpClient {
+    /// Start `scryport <extra_args> mcp` with `XDG_RUNTIME_DIR` set to `rt` and no
+    /// `SCRYPORT_SESSION`.
+    pub fn start(rt: &Path, extra_args: &[&str]) -> McpClient {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_scryport"));
+        c.args(extra_args)
+            .arg("mcp")
+            .env("XDG_RUNTIME_DIR", rt)
+            .env_remove("SCRYPORT_SESSION")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the test talks to the server over its stdin and stdout, which `output()` cannot do"
+        )]
+        let mut child = c.spawn().unwrap();
+        let stdin = child.stdin.take();
+        let out = child.stdout.take().unwrap();
+        let err = drain(child.stderr.take().unwrap());
+        let (tx, lines) = channel();
+        std::thread::spawn(move || {
+            for line in std::io::BufReader::new(out).split(b'\n') {
+                let Ok(line) = line else { break };
+                if tx
+                    .send(String::from_utf8_lossy(&line).into_owned())
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        McpClient {
+            child,
+            stdin,
+            lines,
+            inbox: VecDeque::new(),
+            err: Some(err),
+            stderr: None,
+            status: None,
+        }
+    }
+
+    pub fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
+    /// Write one raw line (a newline is added).
+    pub fn send_raw(&mut self, line: &str) {
+        let stdin = self.stdin.as_mut().expect("stdin is closed");
+        stdin.write_all(line.as_bytes()).unwrap();
+        stdin.write_all(b"\n").unwrap();
+        stdin.flush().unwrap();
+    }
+
+    pub fn send(&mut self, message: &Value) {
+        self.send_raw(&message.to_string());
+    }
+
+    pub fn notify(&mut self, method: &str, params: Value) {
+        self.send(&serde_json::json!({"jsonrpc": "2.0", "method": method, "params": params}));
+    }
+
+    pub fn request(&mut self, id: impl Into<Value>, method: &str, params: Value) {
+        self.send(
+            &serde_json::json!({"jsonrpc": "2.0", "id": id.into(), "method": method, "params": params}),
+        );
+    }
+
+    /// A request of revision 2026-07-28: `params._meta` gets the version and empty capabilities.
+    pub fn request_modern(&mut self, id: impl Into<Value>, method: &str, params: Value) {
+        let mut params = params;
+        params["_meta"] = serde_json::json!({
+            "io.modelcontextprotocol/protocolVersion": MODERN_VERSION,
+            "io.modelcontextprotocol/clientCapabilities": {},
+        });
+        self.request(id, method, params);
+    }
+
+    /// `tools/call` of revision 2026-07-28.
+    pub fn call(&mut self, id: impl Into<Value>, tool: &str, arguments: Value) {
+        self.request_modern(
+            id,
+            "tools/call",
+            serde_json::json!({"name": tool, "arguments": arguments}),
+        );
+    }
+
+    fn parse(line: &str) -> Value {
+        let v: Value = serde_json::from_str(line)
+            .unwrap_or_else(|e| panic!("stdout line is not JSON ({e}): {line:?}"));
+        assert!(v.is_object(), "stdout line is not an object: {line:?}");
+        assert_eq!(v["jsonrpc"], "2.0", "stdout line: {line:?}");
+        v
+    }
+
+    /// The next message, from the ones that were set aside first; `None` after `timeout` or when
+    /// the server's stdout is closed.
+    pub fn recv(&mut self, timeout: Duration) -> Option<Value> {
+        if let Some(v) = self.inbox.pop_front() {
+            return Some(v);
+        }
+        match self.lines.recv_timeout(timeout) {
+            Ok(line) => Some(Self::parse(&line)),
+            Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => None,
+        }
+    }
+
+    /// The message with this `id`; the others that arrive meanwhile are kept for later. `None`
+    /// after `timeout`.
+    pub fn try_response(&mut self, id: impl Into<Value>, timeout: Duration) -> Option<Value> {
+        let id = id.into();
+        if let Some(i) = self.inbox.iter().position(|m| m["id"] == id) {
+            return self.inbox.remove(i);
+        }
+        let deadline = Instant::now() + timeout;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match self.lines.recv_timeout(left) {
+                Ok(line) => {
+                    let v = Self::parse(&line);
+                    if v["id"] == id {
+                        return Some(v);
+                    }
+                    self.inbox.push_back(v);
+                }
+                Err(_) => return None,
+            }
+        }
+    }
+
+    /// Like [`McpClient::try_response`], but a missing response fails the test.
+    pub fn response(&mut self, id: impl Into<Value>, timeout: Duration) -> Value {
+        let id = id.into();
+        self.try_response(id.clone(), timeout)
+            .unwrap_or_else(|| panic!("no response to id {id} within {timeout:?}"))
+    }
+
+    /// The messages that were set aside while waiting for others.
+    pub fn pending(&self) -> Vec<Value> {
+        self.inbox.iter().cloned().collect()
+    }
+
+    pub fn close_stdin(&mut self) {
+        self.stdin = None;
+    }
+
+    /// Wait for the server to end; `None` if it is still running after `timeout`.
+    pub fn wait_exit(&mut self, timeout: Duration) -> Option<ExitStatus> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(s) = self.child.try_wait().unwrap() {
+                self.status = Some(s);
+                return Some(s);
+            }
+            if Instant::now() >= deadline {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Everything the server wrote to stderr; only after it ended.
+    pub fn stderr(&mut self) -> String {
+        assert!(self.status.is_some(), "stderr() needs wait_exit() first");
+        if let Some(t) = self.err.take() {
+            self.stderr = Some(t.join().unwrap());
+        }
+        self.stderr.clone().unwrap_or_default()
+    }
+
+    /// The messages the server wrote after the last one the test took; only after it ended.
+    pub fn leftover(&mut self) -> Vec<Value> {
+        assert!(self.status.is_some(), "leftover() needs wait_exit() first");
+        let mut v: Vec<Value> = self.inbox.drain(..).collect();
+        while let Ok(line) = self.lines.recv_timeout(Duration::from_secs(2)) {
+            v.push(Self::parse(&line));
+        }
+        v
+    }
+}
+
+impl Drop for McpClient {
+    fn drop(&mut self) {
+        // A test that failed half-way must not leave the server (or, through its parent-death
+        // signal, its children) behind.
+        self.stdin = None;
+        if self.child.try_wait().ok().flatten().is_none() {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
+/// Run `scryport args...` (no `--session`; `XDG_RUNTIME_DIR` is `rt`) and return its one line of
+/// stdout without the newline, and that line parsed. The exit code is not checked.
+pub fn run_cli(rt: &Path, args: &[&str]) -> (String, Value) {
+    let out = Command::new(env!("CARGO_BIN_EXE_scryport"))
+        .args(args)
+        .env("XDG_RUNTIME_DIR", rt)
+        .env_remove("SCRYPORT_SESSION")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let line = stdout
+        .strip_suffix('\n')
+        .unwrap_or_else(|| panic!("stdout has no final newline: {stdout:?}"));
+    assert!(!line.contains('\n'), "stdout: {stdout:?}");
+    let json = serde_json::from_str(line).unwrap_or_else(|e| panic!("not JSON ({e}): {line:?}"));
+    (line.to_string(), json)
+}
+
+/// Decode standard base64 with padding (the image of a `screenshot` result).
+pub fn base64_decode(s: &str) -> Vec<u8> {
+    let value = |c: u8| match c {
+        b'A'..=b'Z' => c - b'A',
+        b'a'..=b'z' => c - b'a' + 26,
+        b'0'..=b'9' => c - b'0' + 52,
+        b'+' => 62,
+        b'/' => 63,
+        _ => panic!("not a base64 character: {:?}", c as char),
+    };
+    assert_eq!(s.len() % 4, 0, "base64 length");
+    let mut out = Vec::with_capacity(s.len() / 4 * 3);
+    for quad in s.as_bytes().chunks(4) {
+        let pad = quad.iter().rev().take_while(|c| **c == b'=').count();
+        assert!(pad <= 2, "base64 padding");
+        let mut n = 0u32;
+        for c in &quad[..4 - pad] {
+            n = (n << 6) | u32::from(value(*c));
+        }
+        n <<= 6 * pad as u32;
+        out.extend_from_slice(&n.to_be_bytes()[1..4 - pad]);
+    }
+    out
 }

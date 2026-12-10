@@ -156,6 +156,7 @@ fn disallowed_name(c: &Command) -> Option<&'static str> {
         Command::Compare { .. } => Some("compare"),
         Command::Test { .. } => Some("test"),
         Command::Version => Some("version"),
+        Command::Mcp => Some("mcp"),
         Command::Supervisor { .. } => Some("__supervisor"),
         _ => None,
     }
@@ -927,6 +928,7 @@ mod tests {
             json!(["compare", "a.png", "b.png"]),
             json!(["test", "x.json"]),
             json!(["version"]),
+            json!(["mcp"]),
             json!(["--session", "x", "status"]),
             json!(["status", "--session", "x"]),
             json!(["--verbose", "status"]),

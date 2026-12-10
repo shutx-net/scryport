@@ -8,13 +8,6 @@
 //! `call_result()` turn the child's stdout into the result. The catalogue adds no capability,
 //! argument or default the CLI lacks (P4-D3); value ranges and enum values are checked by the
 //! CLI itself (§5.6), only the JSON types are checked here.
-#![cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "used by the MCP server, added in the next phase (doc/phase4.md M3)"
-    )
-)]
 
 use super::base64;
 use crate::cli::error::CliError;
@@ -620,6 +613,7 @@ static CATALOGUE: [Tool; 26] = [
 ];
 
 /// The 26 tools in the order of doc/phase4.md §5.5.
+#[cfg(test)]
 pub fn catalogue() -> &'static [Tool] {
     &CATALOGUE
 }
