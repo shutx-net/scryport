@@ -1,0 +1,463 @@
+# scryport Phase 3 — Visual Testing 仕様
+
+> Status: Draft
+>
+> [init-plan.md](./init-plan.md) の Phase 3（画像差分、操作シーケンス、回帰テスト、CI 連携）を実装可能な粒度まで具体化する。
+> [phase1.md](./phase1.md) と [phase2.md](./phase2.md) の仕様と規約（出力形式、終了コード、期限、後始末、静的検査）を前提とし、本書で変更しない事項はそれらに従う。既存の仕様を変えるのは、終了コード 6 の追加（§7.4）と、`wait stable` へのマスクの追加（§7.1）だけである。
+> 「暫定」と記した値は M0 の事前検証（§13）の結果で確定する。
+> 決定事項・受け入れ基準・事前検証の番号は、Phase 1、Phase 2 と区別するため `P3-` を付ける。
+
+## 1. 到達目標
+
+AI コーディングエージェントと CI が、CLI だけで次の作業を完了できること。
+
+1. 2 枚のスクリーンショットを比べ、違いの有無、異なる画素の数、異なる範囲を JSON で得る。画像を開いて見比べる必要はない。
+2. 起動、入力、待機、検査、期待する画面の確認からなる操作シーケンスをファイル（シナリオ）に書き、1 回のコマンドで再生する。
+3. 期待する画面（ベースライン）をシナリオから作成・更新し、以後の再生で画面の回帰を検出する。不一致のときは、実際の画面、期待する画面、差分画像が残る。
+4. CI で回帰テストとして実行し、「期待と一致しない（回帰）」と「検証を実行できなかった（環境、ツール、アプリの異常）」を終了コードで区別する。
+
+あわせて次を満たすこと。
+
+- 同じ環境で同じシナリオを何度再生しても、同じ判定になる。環境をまたいで一致する範囲は M0 で測り、§10 と §13 に記す。
+- 対象アプリの変更を必要としない。Debug Adapter を組み込んだアプリでは、内部状態もシナリオで確かめられる。
+- 既存のコマンドの出力と終了コードは変えない。
+
+## 2. 決定事項
+
+| # | 項目 | 決定 |
+| --- | --- | --- |
+| P3-D1 | 範囲 | ロードマップの 4 項目（画像差分、操作シーケンス、回帰テスト、CI 連携）に限る。Phase 2 §13 で「Phase 3 以降」とした `click --node`、`Input.dispatchEvent`、`Renderer.captureFrame`、`Log.subscribe` は扱わない（§3.2） |
+| P3-D2 | 実装の場所と依存 | 画像の比較とシナリオの実行は CLI のプロセスで行う。supervisor に加えるのは `wait stable` のマスクだけである。新しい crate は加えない。PNG の読み書きは既存の `png`、シナリオは既存の `serde_json` で扱うので、`Cargo.lock` と `flake.nix` は変わらない |
+| P3-D3 | 比較の方式 | 両方の画像を RGBA8 に変換し、画素ごとに 4 チャネルの差の絶対値の最大値（delta）を求める。delta が `threshold` を超える画素を「異なる画素」とし、その数が `max_diff_pixels` 以下なら一致とする。寸法が違えば常に不一致とする。知覚的な色差やアンチエイリアスの検出は行わない。判定を説明しやすく、同一環境で画素が完全に一致するなら（P3-S1）不要だからである |
+| P3-D4 | マスク | 比較から除く矩形。座標は画像の左上を原点とする画素単位で、書式は `inspect` の `screen_bounds` と同じ `{x, y, width, height}` である（CLI では `X,Y,W,H`）。`compare`、シナリオの `expect_screenshot`、`wait stable` で共通に使う |
+| P3-D5 | 不一致の報告と終了コード | 不一致は `ok: false` のエラー（`image_mismatch` など）として返し、新しい終了コード 6 を割り当てる（§7.4）。Phase 1 §7.2 の「終了コードは増やさない」を、この 1 つに限って改める |
+| P3-D6 | シナリオの形式 | JSON（UTF-8）のファイルとし、`"scenario": 1` で形式の版を示す。操作は既存の CLI の引数列をそのまま書く（`"run": ["click", "100", "100"]`）。新しい操作の文法を作らず、CLI と同じ引数解析を使う。YAML や TOML は新しい crate が要るので使わない |
+| P3-D7 | シナリオとセッション | シナリオごとに専用のセッションを起動し、結果に関わらず最後に必ず停止する。既存のセッションには触れない。ステップは CLI のプロセスの中で順に実行し、ステップごとに `scryport` を起動しない |
+| P3-D8 | 画面の確認 | `expect_screenshot` は、マスクの外が `stable_ms` の間変化しなくなるのを待ってから撮影し、ベースラインと比べる。一致しなければ、期限までこれを繰り返す。入力への反応が遅れて描かれる場合に、誤って不一致と判定しないためである |
+| P3-D9 | ベースライン | PNG のファイルとし、シナリオと一緒にリポジトリへコミットすることを想定する。作成と更新は `--update-baselines` を付けたときだけ行う。ベースラインがなければ不一致とし、黙って作らない |
+| P3-D10 | 実行環境の固定 | `test` が起動するアプリには、既定で `LC_ALL=C.UTF-8` と `TZ=UTC` を渡す（シナリオの `--env` で上書きできる）。`launch` の振る舞いは変えない（Phase 1 §6.2 のとおり親の値を引き継ぐ）。時刻、乱数、アニメーションはアプリが制御する。Mesa の設定は既定では変えない（暫定: P3-S2、P3-S5） |
+| P3-D11 | 文書 | `agent-guide.md` には `compare`、`test`、`wait stable --mask` の使い方を短く加える。シナリオ形式の全体と CI の手順は、英語の `doc/visual-testing.md` に書く。手順書を読むトークンを増やしすぎないためである（Phase 2 §11、P2-A9 の所見） |
+| P3-D12 | 内部プロトコル | CLI ↔ supervisor の `PROTOCOL_VERSION` は 1 のまま上げない（`version` の `protocol` は 1 のまま）。`wait_stable` への `masks` 引数の追加は、省略すれば従来どおりに動く拡張である。パッケージの版も変えないので、Phase 2 のバイナリで起動したセッションにも新しい CLI は接続できる。その古い supervisor は `masks` を無視し、マスクなしの（より厳しい）判定をする。安定していないのに成功を返すことはなく、`timeout` になるだけである。`test` は常に自分で supervisor を起動するので、この影響を受けない |
+
+### 2.1 実装中に確定した事項
+
+（実装の後に記入する）
+
+## 3. スコープ
+
+### 3.1 含むもの
+
+- `compare`: PNG 2 枚の比較（閾値、許容する画素数、マスク、差分画像）
+- `wait stable --mask`
+- `test`: シナリオの検証と実行、ステップ（`run` と `expect`、`expect_screenshot`、`sleep_ms`）、ベースラインの作成と更新、アーティファクト（実際の画面、期待する画面、差分画像、ログ、`report.json`）
+- 終了コード 6 と新しいエラーコード（§7.4）
+- 本リポジトリの CI: echo の回帰テストを必須ジョブで、raylib の回帰テストを任意ジョブで実行し、失敗したときにアーティファクトを保存する（§10）
+- `agent-guide.md` への追記と `doc/visual-testing.md`
+
+### 3.2 含まないもの
+
+| 項目 | 理由 |
+| --- | --- |
+| ノードを指定した入力（`click --node`） | シナリオは固定の画面サイズで再生するので、座標を書けば足りる。P2-A9 でも、エージェントは `screen_bounds` から迷わずクリックできた |
+| `Input.dispatchEvent` | XTEST の入力で足りる。アプリの中で入力を注入すると、外部からの操作と同じ経路を通らなくなる |
+| `Renderer.captureFrame` | 常にアニメーションするアプリの特定のフレームを取り出せても、アニメーション自体がフレーム数で決まらなければ再現しない。変化する領域はマスク（P3-D4）で除き、アニメーションを止める切り替えはアプリに設ける。M0 で静止画面の撮影が再現しなかった場合に限り再検討する |
+| `Log.subscribe` | 回帰テストに要るログは `logs` と `expect` で確かめられる |
+| 操作の記録（対話的な操作からシナリオを作る機能） | 4 項目の外である。シナリオはエージェントか人が書く |
+| シナリオ内の変数、条件分岐、繰り返し、前のステップの結果の参照、エラーを期待するステップ | 形式を小さく保つ |
+| シナリオの並列実行 | 順に実行する。並列にしたければ、セッション名とアーティファクトのディレクトリを変えて `test` を複数起動する |
+| JUnit XML など他の形式のレポート | JSON の結果と `report.json` で足りる |
+| 知覚的な比較、アンチエイリアスの検出、領域を切り出した比較 | P3-D3。画面全体を比べ、マスクで除く |
+| 時刻と乱数の制御（faketime など）、フォント環境の固定 | アプリと実行環境（Nix など）の責務とする（§9） |
+| MCP、Wayland、他の OS、GPU、録画 | Phase 4 以降 |
+
+## 4. アーキテクチャ
+
+```mermaid
+flowchart LR
+    Agent[AI Agent / CI] -->|exec| CLI[scryport CLI]
+    CLI -->|読み書き| Files[(シナリオ / ベースライン / アーティファクト)]
+    CLI -->|JSON / ctl.sock| Sup[supervisor]
+    Sup -->|X11| Xvfb
+    Sup --- App[Target App]
+    App -->|X11 / GLX| Xvfb
+```
+
+- `compare` はセッションを使わない。2 つの PNG を読んで比べ、差分画像を書く。
+- `test` は CLI のプロセスの中で、シナリオのステップを Phase 1、Phase 2 のコマンドと同じ処理に渡す。各ステップの結果は stdout に出さず、最後に 1 つの JSON にまとめる（Phase 1 §7.1）。
+- `expect_screenshot` は、supervisor の `wait_stable`（マスク付き）と `screenshot` を呼び、得た PNG を CLI で比べる。supervisor に比較の機能は加えない。
+
+### 4.1 リポジトリ構成の追加
+
+```
+src/visual/image.rs       PNG の読み込み（RGBA8 への変換と画素数の上限）
+src/visual/diff.rs        比較、マスク、差分画像
+src/cli/compare.rs        compare
+src/cli/scenario.rs       シナリオの読み込みと検証（CLI の引数解析を使う）
+src/cli/runner.rs         test（シナリオの実行、ベースライン、アーティファクト）
+tests/p3_support/         Phase 3 のエラーコードを扱う結合テストの補助
+tests/visual/             本リポジトリの回帰テストのシナリオとベースライン
+doc/visual-testing.md     シナリオ形式と CI の手順（英語）
+```
+
+## 5. 画像比較
+
+### 5.1 入力
+
+- PNG だけを受け付ける。カラータイプとビット深度を問わず RGBA8 に変換してから比べる。グレースケールは R=G=B とし、アルファのない画像は不透明とする。scryport のスクリーンショットは RGBA8 である。
+- 画素数は 2^26（RGBA8 で 256 MiB）以下とする。これを超える画像は読まない（§11）。
+
+### 5.2 判定
+
+- 画素ごとに delta = max(|R1−R2|, |G1−G2|, |B1−B2|, |A1−A2|) を求める。
+- マスクに含まれる画素は比べない。画像からはみ出したマスクは、画像の内側の部分だけが効く。
+- `diff_pixels` は、マスクの外で delta が `threshold` を超える画素の数である。`max_delta` は、マスクの外の delta の最大値である。
+- 寸法が同じで、`diff_pixels` が `max_diff_pixels` 以下なら一致とする。
+- 既定値は `threshold` が 0、`max_diff_pixels` が 0（完全一致）とする（暫定: P3-S1、P3-S2）。
+
+### 5.3 結果
+
+| フィールド | 意味 |
+| --- | --- |
+| `width`, `height` | 画像の寸法 |
+| `diff_pixels` | 異なる画素の数 |
+| `max_delta` | delta の最大値（0〜255） |
+| `bbox` | 異なる画素を囲む最小の矩形 `{x, y, width, height}`。異なる画素がなければ `null` |
+| `threshold`, `max_diff_pixels` | 判定に使った値 |
+| `diff` | 書いた差分画像の絶対パス。書かなかった場合は `null` |
+
+### 5.4 差分画像
+
+寸法が同じで、マスクの外に delta が 0 でない画素が 1 つ以上あるときに書く。期待する画像と同じ寸法の RGBA8 の PNG で、各画素を次の色で塗る。
+
+| 画素 | 色 |
+| --- | --- |
+| delta > `threshold` | 赤 (255, 0, 0) |
+| 0 < delta ≤ `threshold`（許容した差） | 黄 (255, 200, 0) |
+| マスクの中 | 青 (0, 0, 160) |
+| 一致 | 灰色 (g, g, g)。g = 192 + L / 4（L は期待する画像の輝度 (299R + 587G + 114B) / 1000、整数除算） |
+
+## 6. シナリオ
+
+### 6.1 例
+
+```json
+{
+  "scenario": 1,
+  "name": "echo-click",
+  "description": "the marker follows a click and a key changes the background",
+  "launch": ["--width", "800", "--height", "600", "--", "scryport-echo"],
+  "steps": [
+    {"expect_screenshot": "echo-click/initial.png"},
+    {"run": ["click", "100", "100"]},
+    {"expect_screenshot": "echo-click/clicked.png"},
+    {"run": ["windows"], "expect": {"/windows/0/width": 640}},
+    {"run": ["key", "a"]},
+    {"expect_screenshot": "echo-click/key.png", "mask": [{"x": 0, "y": 0, "width": 10, "height": 10}]}
+  ]
+}
+```
+
+### 6.2 最上位のフィールド
+
+| フィールド | 必須 | 意味 |
+| --- | --- | --- |
+| `scenario` | ○ | 形式の版。`1` だけを受け付ける |
+| `name` | | シナリオの名前。セッション名と同じ文字種（`[A-Za-z0-9][A-Za-z0-9_.-]{0,63}`）。省略するとファイル名から拡張子を除いたもの（文字種に合わなければ誤り）。アーティファクトのディレクトリ名に使うので、1 回の `test` の中で重複してはならない |
+| `description` | | 説明。実行には使わない |
+| `launch` | ○ | `launch` の引数列。`--` とアプリのコマンドを含む。`--session`、`--replace`、`--verbose` は書けない |
+| `steps` | ○ | ステップの配列。空でもよい |
+
+### 6.3 ステップ
+
+各ステップは、次の表の最初の列のキーをちょうど 1 つ持つオブジェクトである。表にないキーは誤りとする（打ち間違いを黙って無視しないため）。どのステップも、説明用の `note`（文字列）を持てる。
+
+| キー | 併せて書けるキー | 動作 |
+| --- | --- | --- |
+| `run` | `expect` | CLI の引数列を 1 つのコマンドとして実行する。使えるコマンドは `status`、`logs`、`windows`、`resize`、`screenshot`、`move`、`click`、`drag`、`scroll`、`key`、`type`、`wait`（すべての種類）、`inspect`（すべての種類）である。`--timeout` でそのステップの期限を指定できる。`--session` と `--verbose` は書けない |
+| `expect_screenshot` | `mask`、`threshold`、`max_diff_pixels`、`stable_ms`、`timeout_ms` | 画面全体を撮影し、値に書いたパスのベースラインと比べる（§6.5） |
+| `sleep_ms` | — | 指定したミリ秒（0〜60000）だけ待つ。Adapter がなく、常にアニメーションするアプリのためにある（agent-guide §7 の 3） |
+
+`expect` は、JSON Pointer（RFC 6901）から期待する値への対応である。コマンドが成功したときに stdout に出すはずの JSON（`ok` を含む）で、各 Pointer が指す値が期待する値と等しければ一致とする。等しさは JSON の値として判定する。オブジェクトのキーの順序は問わず、数値は値で比べる（`1` と `1.0` は等しい）。Pointer が指す値がなければ不一致とする。
+
+`run` のコマンドがエラーを返したら、そのステップはエラーとする（§6.4）。
+
+`expect_screenshot` の値の範囲: `threshold` は 0〜255、`max_diff_pixels` は 0 以上、`stable_ms` と `timeout_ms` は 1 以上。`mask` は矩形の配列で、各矩形の `x` と `y` は 0 以上、`width` と `height` は 1 以上の整数である。
+
+### 6.4 実行
+
+`scryport test` は次の順に処理する。
+
+1. 指定されたすべてのシナリオを読み、検証する。1 つでも誤りがあれば、何も実行せずに `usage` を返す。`details` にはファイルのパスと、誤りの位置を JSON Pointer で入れる。
+2. アーティファクトのディレクトリを用意する（§6.7）。
+3. シナリオを指定された順に 1 つずつ実行する。
+   1. セッションを起動する。セッション名は、`--session` があればそれを、なければ `test-<pid>-<n>`（`n` はシナリオの番号）を使う。`SCRYPORT_SESSION` と `default` は使わない。`launch` の引数列の前に `--env LC_ALL=C.UTF-8 --env TZ=UTC` を置くので、シナリオの `--env` が優先する。
+   2. ステップを順に実行する。ステップが不一致かエラーになったら、残りのステップは実行しない。
+   3. 合格しなかった場合は、セッションディレクトリのログ（`*.log`）をアーティファクトにコピーする。
+   4. セッションを停止する。合否、エラー、期限切れに関わらず停止する。
+4. 結果を `report.json` に書き、stdout に出す。
+
+シナリオの結果は次のいずれかである。
+
+| `status` | 意味 |
+| --- | --- |
+| `passed` | すべてのステップが合格した |
+| `failed` | `expect` か `expect_screenshot` が一致しなかった（`expect_mismatch`、`image_mismatch`） |
+| `error` | 起動、ステップ、停止のいずれかがエラーを返した（`timeout`、`app_exited`、`app_start_failed` など）。アプリのクラッシュもここに入る |
+| `skipped` | 全体の期限が過ぎたので実行しなかった |
+
+### 6.5 `expect_screenshot`
+
+通常の実行:
+
+1. マスクの外が `stable_ms`（既定 300。暫定: P3-S4）の間変化しなくなるのを待つ（マスク付きの `wait stable` と同じ処理）。
+2. 画面全体を撮影し、ベースラインと比べる（§5。マスク、`threshold`、`max_diff_pixels` はステップの値を使う）。
+3. 一致すれば合格とする。一致しなければ 1 に戻る。
+4. `timeout_ms`（既定 5000。暫定: P3-S4）を過ぎたら、最後の撮影の結果で不一致（`image_mismatch`）とする。一度も安定しなかった場合は `timeout`（エラー）とし、変化し続ける領域をマスクで除くようヒントで促す。
+
+- ベースラインのファイルがなければ、1 回目の撮影の後で不一致とする（`image_mismatch`、`details.reason` は `baseline_missing`）。ヒントで `--update-baselines` を促す。
+- 不一致のときは、実際の画面、ベースラインの写し、差分画像をアーティファクトに残す（§6.7）。
+
+`--update-baselines` を付けた実行:
+
+- 1 の後に撮影する。ベースラインがないか、比べて一致しない場合だけ、その撮影をベースラインとして書く（ディレクトリがなければ作る）。書いたパスは結果の `updated` に入る。一致したベースラインは書き換えない。
+- 安定しなかった場合は `timeout`（エラー）とする。
+
+### 6.6 パスの解決
+
+| パス | 相対パスの基準 |
+| --- | --- |
+| `launch` のアプリのコマンド | `launch` と同じ。`--cwd` があればそれ、なければ `test` を実行したディレクトリ。`/` を含まない名前は `PATH` から探す |
+| `expect_screenshot` のベースライン | `--baselines DIR` があればそれ、なければシナリオファイルのあるディレクトリ |
+| `run` の `screenshot --output`、`inspect ... --output` | そのシナリオのアーティファクトのディレクトリ（`<DIR>/<name>/`） |
+
+### 6.7 アーティファクト
+
+- `--artifacts DIR`（既定は `test` を実行したディレクトリの `scryport-artifacts`）に書く。ディレクトリがなければ作り、目印のファイル `.scryport-artifacts` を置く。
+- 実行の始めに、目印のあるディレクトリは中身（目印を除く）を消してから使う。空のディレクトリには目印を置いて使う。目印がなく空でないディレクトリは使わず、何も消さずに `usage` を返す（利用者のファイルを消さないため）。
+- 構成（`i` はステップの添字、`stem` はベースラインのファイル名から拡張子を除いたもの）:
+
+```
+<DIR>/report.json                     結果（stdout の結果と同じ内容）
+<DIR>/<name>/                         シナリオごとのディレクトリ
+<DIR>/<name>/<i>-<stem>.actual.png    一致しなかった撮影
+<DIR>/<name>/<i>-<stem>.expected.png  ベースラインの写し
+<DIR>/<name>/<i>-<stem>.diff.png      差分画像（寸法が同じとき）
+<DIR>/<name>/*.log                    合格しなかったときのセッションのログ
+```
+
+### 6.8 期限
+
+- `test` の `--timeout`（既定 600000）は全体の期限である。各ステップの期限は、そのステップの期限（`run` はそのコマンドの既定値か `--timeout`、`expect_screenshot` は `timeout_ms`）と、全体の残り時間の短い方とする。
+- 全体の期限が過ぎたら、実行中のシナリオをエラー（`timeout`）とし、残りのシナリオを `skipped` にして、`timeout` を返す。
+- セッションの停止は期限の後でも行う。このため `test` は、停止にかかる時間（最大 5 秒）だけ `--timeout` を超えることがある。
+
+## 7. CLI 仕様
+
+Phase 1 §7 の共通規約に従う。
+
+### 7.1 追加するコマンドとフラグ
+
+| コマンド | 機能 |
+| --- | --- |
+| `compare <EXPECTED> <ACTUAL> [--threshold N] [--max-diff-pixels N] [--mask X,Y,W,H]... [--diff PATH]` | 2 つの PNG を比べる。セッションを使わない |
+| `test <SCENARIO>... [--baselines DIR] [--artifacts DIR] [--update-baselines]` | シナリオを実行する。`SCENARIO` にディレクトリを渡すと、直下の `*.json` を名前順に実行する |
+| `wait stable [--quiet-ms N] [--window ID] [--mask X,Y,W,H]...` | マスクの外だけで画面の変化を判定する。`--window` と併せた場合、マスクの座標はそのウィンドウの切り出しの左上を原点とする |
+
+- `compare` の `EXPECTED` は基準の画像（ベースライン、または操作の前のスクリーンショット）、`ACTUAL` は比べる画像である。
+- `compare` で、ファイルがない、PNG として読めない、画素数の上限を超える場合は `usage` とする（`details.path`、`details.reason`）。`--diff` の親ディレクトリがない場合も `usage` とする。
+- `--threshold` は 0〜255、`--max-diff-pixels` は 0 以上。`--mask` の `X` と `Y` は 0 以上、`W` と `H` は 1 以上。
+- `--diff` は、差分画像を書く条件（§5.4）を満たしたときだけ書く。書かなかった場合、そのパスにある既存のファイルには触れない。
+- `compare` と `test` は、セッション名を `SCRYPORT_SESSION` や `default` から決めない。`compare` はセッションを使わず、`test` は §6.4 の名前を使う。
+- `test` で、シナリオのファイルがない場合、ディレクトリに `*.json` がない場合は `usage` とする。
+
+### 7.2 `compare` の出力
+
+一致:
+
+```json
+{"ok":true,"expected":"/work/base.png","actual":"/work/now.png","width":800,"height":600,"diff_pixels":0,"max_delta":0,"bbox":null,"threshold":0,"max_diff_pixels":0,"diff":null}
+```
+
+不一致:
+
+```json
+{"ok":false,"error":{"code":"image_mismatch","message":"81 pixels differ (at most 0 allowed)","hint":"see where in the diff image: /work/diff.png","details":{"reason":"pixels","expected":"/work/base.png","actual":"/work/now.png","width":800,"height":600,"diff_pixels":81,"max_delta":226,"bbox":{"x":96,"y":96,"width":9,"height":9},"threshold":0,"max_diff_pixels":0,"diff":"/work/diff.png"}}}
+```
+
+寸法が違う場合は、`details.reason` を `size` とし、`expected_size` と `actual_size`（`{width, height}`）を入れる。差分画像は書かない。
+
+### 7.3 `test` の出力
+
+すべて合格した場合:
+
+```json
+{"ok":true,"passed":1,"failed":0,"errors":0,"skipped":0,"updated":0,"elapsed_ms":4210,"artifacts":"/work/scryport-artifacts","report":"/work/scryport-artifacts/report.json","scenarios":[{"name":"echo-click","file":"/work/tests/visual/echo-click.json","status":"passed","steps":6,"elapsed_ms":4105,"updated":[],"artifacts":"/work/scryport-artifacts/echo-click","failure":null}]}
+```
+
+合格しなかったシナリオがある場合は、同じ内容を `error.details` に入れる。
+
+```json
+{"ok":false,"error":{"code":"test_failed","message":"1 of 1 scenarios failed","hint":"compare the images under /work/scryport-artifacts/echo-click; if the change is intended, run again with --update-baselines","details":{"passed":0,"failed":1,"errors":0,"skipped":0,"updated":0,"elapsed_ms":9120,"artifacts":"/work/scryport-artifacts","report":"/work/scryport-artifacts/report.json","scenarios":[{"name":"echo-click","file":"/work/tests/visual/echo-click.json","status":"failed","steps":6,"elapsed_ms":9010,"updated":[],"artifacts":"/work/scryport-artifacts/echo-click","failure":{"step":2,"action":"expect_screenshot","error":{"code":"image_mismatch","message":"81 pixels differ (at most 0 allowed)","details":{"reason":"pixels","baseline":"/work/tests/visual/echo-click/clicked.png","actual":"/work/scryport-artifacts/echo-click/2-clicked.actual.png","expected":"/work/scryport-artifacts/echo-click/2-clicked.expected.png","diff":"/work/scryport-artifacts/echo-click/2-clicked.diff.png","width":800,"height":600,"diff_pixels":81,"max_delta":226,"bbox":{"x":96,"y":96,"width":9,"height":9},"threshold":0,"max_diff_pixels":0}}}}]}}}
+```
+
+- `steps` は実行したステップの数である。`updated` は、最上位では書いたベースラインの数、シナリオごとでは書いたベースラインの絶対パスの配列である。
+- `failure.step` は `steps` の添字（0 始まり）である。起動と停止の失敗では `null` とし、`action` を `launch` か `stop` にする。`action` はステップでは `run`、`expect_screenshot`、`sleep_ms` のいずれかである。
+- `expect` の不一致は `expect_mismatch` とし、`details.mismatches` に `{pointer, expected, actual}` の配列を入れる。値がない場合は `actual` を `null`、`missing` を `true` にする。
+
+### 7.4 終了コードとエラーコード
+
+Phase 1 §7.2 の表に 6 を加える。既存のエラーコードの終了コードは変えず、既存のコマンドが 6 を返すことはない。
+
+| コード | 意味 | 対応する `error.code` |
+| --- | --- | --- |
+| 0 | 成功 | — |
+| 1 | 実行時エラー | Phase 1、Phase 2 のもの、`test_error` |
+| 2 | 使い方の誤り | Phase 1、Phase 2 のもの |
+| 3 | セッション状態の不整合 | Phase 1、Phase 2 のもの |
+| 4 | タイムアウト | `timeout` |
+| 5 | アプリが動いていない | `app_exited`、`app_not_running` |
+| 6 | 検証の不一致 | `image_mismatch`、`expect_mismatch`、`test_failed` |
+
+追加するエラーコード:
+
+| `error.code` | 終了コード | 意味 |
+| --- | --- | --- |
+| `image_mismatch` | 6 | 画像が一致しない。`compare` が返す。シナリオでは `expect_screenshot` の不一致の理由として `failure.error` に現れる |
+| `expect_mismatch` | 6 | `expect` が一致しない。シナリオの `failure.error` にだけ現れる |
+| `test_failed` | 6 | 1 つ以上のシナリオが `failed` で、`error` のシナリオはない |
+| `test_error` | 1 | 1 つ以上のシナリオが `error` になった |
+
+終了コードを増やす理由:
+
+- CI とエージェントにとって、「アプリの出力が期待と違う」と「検証を実行できなかった」は、次にとる行動が違う。前者ではアプリを直すか、意図した変更ならベースラインを更新する。後者では環境、ツール、アプリの異常を調べ、再実行するかを決める。CI のスクリプトは終了コードで分岐することが多い。
+- 既存の 1〜5 は、コマンドが目的を果たせなかった理由の分類であり、検証の不一致はそのどれにも当たらない。実行時エラーの 1 に入れると、`compare` で画像が違うことと PNG を読めないことを、終了コードで区別できない。
+- `diff`、`cmp`、`git diff --exit-code` が、差異と障害を別の終了コードで返すのと同じ考え方である。
+- 互換性: 既存のエラーコードの終了コードは変わらず、既存のコマンドは 6 を返さない。細かい分岐を `error.code` で行うという規約（Phase 1 §7.2）もそのままである。
+
+`test` の判定は次の順に行う: シナリオの誤り（`usage`）→ 全体の期限切れ（`timeout`）→ `error` のシナリオがある（`test_error`）→ `failed` のシナリオがある（`test_failed`）→ 成功。
+
+## 8. supervisor の変更
+
+- `wait_stable` に省略できる引数 `masks`（矩形の配列）を加える。画面のハッシュを、マスクの外の画素だけから計算する。省略した場合は従来と同じハッシュになる。
+- ほかに変更はない。
+
+## 9. 再現性
+
+- 画面の寸法、色深度、DPI、キーボード配列は `launch` で固定される（Phase 1 §6.1）。シナリオでは `--width` と `--height` を明示することを勧める。
+- `test` はロケールとタイムゾーンを固定する（P3-D10）。Phase 1 §15 で Phase 3 に送った「ロケールの固定」は、これで扱う。対話的に使う `launch` は従来どおり親の値を引き継ぐ。
+- 時刻、乱数、アニメーションは scryport からは制御しない。アプリに決定的に動く切り替え（乱数のシード、アニメーションの停止など）を設け、シナリオの `launch` で指定する。変化し続ける領域はマスクで除く。
+- フォントや描画ライブラリは実行環境で決まる。ベースラインは、作った環境と同じ環境（同じ Nix flake、同じコンテナイメージ）で比べる。環境ごとにベースラインを分ける場合は `--baselines` で切り替える。
+- 環境をまたいで一致する範囲は M0 で測る（P3-S2）。結果は §10 と §13 に記す。
+- 本リポジトリのベースラインは x86_64 で作り、x86_64 の CI でだけ確かめる。aarch64 では確かめない。
+
+## 10. 検証用アプリと本リポジトリの CI
+
+### 10.1 検証用アプリ
+
+`fixtures/echo` と `fixtures/raylib-odin` は変更せずに使う。テストは次の振る舞いを前提にする。
+
+- echo: 背景は既定で 0x1E1E1E。最後にクリックした位置を中心に 9×9 の黄色のマーカーを描き、キー入力のたびに背景色を切り替える。`--animate` はウィンドウ全体の背景を 50 ms ごとに 2 色で切り替え、`--delay-ms` はウィンドウの表示を遅らせ、`--print-env` は環境変数を 1 行の JSON で stdout に出す。描画は X11 のコア描画だけで、フォントを使わない。
+- raylib: ラベル付きの立方体 5 つを描き、クリックした立方体を選択して色を変える。Adapter で状態（`/selected`）とノードの位置を公開する。`--animate` はカメラをフレームごとに一定量だけ回す（回転量は時刻ではなくフレーム数で決まる）。文字は raylib に組み込まれたフォントで描き、システムのフォントを使わない。描画は Mesa のソフトウェアレンダラ（llvmpipe）による。
+
+### 10.2 CI
+
+- `tests/visual/` に echo のシナリオとベースラインを置き、`tests/visual_regression.rs` が `scryport test` で実行する。これは必須ジョブ（`test` と `container`）で動く。echo は X11 のコア描画だけを使うので、環境に依らず一致すると見込む（M0 で確かめる。P3-S2）。
+- raylib のシナリオは任意ジョブ（`raylib-odin`）で実行する。ベースラインをコミットして比べるか、同じジョブの中で作って比べるかは M0 の結果で決める（暫定: P3-S2、P3-S5）。
+- テストは、環境変数 `SCRYPORT_TEST_ARTIFACTS` があれば、その下にアーティファクトを書く。CI はこれをワークスペースの下に設定し、ジョブが失敗したときにアップロードする。
+- 結合テストは Phase 2 と同じく、Phase 3 のエラーコードを `tests/p3_support` で扱う。Phase 1、Phase 2 のテストファイルは変えない。
+
+## 11. セキュリティ
+
+- シナリオはアプリを起動する。スクリプトと同じく、信頼できるシナリオだけを実行する。
+- スクリーンショット、ベースライン、アーティファクト、コピーしたログには、画面とアプリの出力がそのまま含まれる。ベースラインをコミットする前に、機密情報が写っていないことを確かめる（手順書に明記する）。
+- PNG の読み込みには画素数の上限（§5.1）を設け、巨大な画像でメモリを使い尽くさないようにする。
+- `test` が消すのは、目印のあるアーティファクトのディレクトリの中身だけである（§6.7）。書くのは、アーティファクトのディレクトリと、`--update-baselines` を付けたときのベースラインだけである。
+
+## 12. 受け入れ基準
+
+| # | 基準 | 確認方法 |
+| --- | --- | --- |
+| P3-A1 | `compare` が、同じ画像を一致、違う画像を不一致と判定し、`diff_pixels`、`max_delta`、`bbox`、差分画像が §5 のとおりになる。`threshold`、`max_diff_pixels`、マスク、寸法の違い、読めないファイルを §7 のとおりに扱う。echo のクリックの前後のスクリーンショットでは、`bbox` がマーカーの矩形と一致する | 単体テスト、結合テスト |
+| P3-A2 | 不一致は終了コード 6（`image_mismatch`、`test_failed`）、実行できなかったシナリオは 1（`test_error`）、全体の期限切れは 4、シナリオの誤りは 2 で返る。既存のエラーコードの終了コードは変わらず、Phase 1、Phase 2 のテストは変更なしで通る | 結合テスト |
+| P3-A3 | `wait stable --mask` は、echo の `--animate` で変化し続けるウィンドウをマスクすれば成功し、マスクしなければ従来どおり `timeout` になる。`expect_screenshot` も同じく、マスクすれば合格し、しなければ `timeout`（エラー）になる | 結合テスト |
+| P3-A4 | シナリオのステップが順に実行され、`expect` の一致と不一致が §6.3 のとおりに判定される。合格、不一致、エラー、期限切れのいずれでも、`test` の後にセッション、プロセス、ソケットが残らず、既存のセッションには触れない。目印のない空でないディレクトリをアーティファクトに指定すると、何も消さずに `usage` を返す | 結合テスト |
+| P3-A5 | 同じ環境では、`--update-baselines` で作ったベースラインに対して、同じシナリオが続けて 3 回合格する。別の名前のセッションで並列に実行しても（別のディスプレイ番号）合格する | 結合テスト（echo） |
+| P3-A6 | 操作を変えたシナリオは `failed`（`image_mismatch`）になり、アーティファクトに実際の画面、ベースラインの写し、差分画像が残る。差分の `bbox` は変わった領域を囲む。`--update-baselines` の後は合格する。ベースラインがなければ `failed` になり、ベースラインは作られない | 結合テスト（echo） |
+| P3-A7 | コミットした echo のベースラインに対するシナリオが、CI の必須ジョブ（`test` と `container`）で合格する | CI |
+| P3-A8 | raylib の静止したシーン（立方体を選択する前と後）のシナリオが、任意ジョブで合格する。比べ方は M0 の結果による（§10） | 任意の Nix ジョブ |
+| P3-A9 | 利用手順書だけを読んだエージェントが、raylib の fixture で、立方体を選択した後の画面の回帰テストをシナリオとして書き、ベースラインを作り、再生して合格させる。さらに、選択する立方体を変えたシナリオで `test` が失敗することを確かめ、差分の位置を報告できる。操作回数とトークン消費量を記録する | 実際のエージェントで試行 |
+
+## 13. 実装順序
+
+### M0 — 事前検証
+
+| # | 検証内容 | 影響する決定 |
+| --- | --- | --- |
+| P3-S1 | 同一環境での再現性: echo（静止、クリックの後、キー入力の後）と raylib（静止、立方体の選択の後）で、1 つのセッションの中で繰り返した撮影、別のセッションでの撮影、別のディスプレイ番号（並列のセッション）での撮影が、画素単位で一致するか。ポインタの位置が撮影に写り込まないか | `threshold` と `max_diff_pixels` の既定値、P3-A5 |
+| P3-S2 | 環境間の再現性: P3-S1 の画面が、ローカルの Nix、ローカルのコンテナ（`ci/container-test.sh` と同じ構成）、GitHub Actions のランナー（Nix）、ランナーの上のコンテナで一致するか。ランナーでは 3 回以上実行し、CPU の機種を記録する。一致しない場合は、異なる画素の数、delta の最大値、範囲を測る | ベースラインをコミットできるか（P3-D9、§10、P3-A7、P3-A8）、GL アプリに勧める許容値 |
+| P3-S3 | アニメーションする画面: echo の `--animate` と raylib の `--animate` で、連続した撮影がどれだけ違うか。echo のウィンドウの外（ルートウィンドウ）は変化しないか | P3-D8、P3-A3 の試験方法 |
+| P3-S4 | 所要時間: 800×600 と 1280×800 の画面で、`screenshot`（取得と PNG の書き出し）、PNG の読み込み、比較にかかる時間 | `stable_ms` と `timeout_ms` の既定値 |
+| P3-S5 | Mesa の設定: raylib の撮影が `LP_NUM_THREADS=1`、`LP_NATIVE_VECTOR_WIDTH=128`、`GALLIUM_OVERRIDE_CPU_CAPS=sse4.1` で変わるか。P3-S2 で環境間に差がある場合に、これらの設定で一致するようになるか | P3-D10 の Mesa の既定値 |
+
+撮影は PNG のバイト列ではなく、RGBA8 に変換した画素で比べる。測定用のコードと生データはリポジトリに含めない。
+
+M0 の結果による決め方:
+
+| 結果 | 決定 |
+| --- | --- |
+| P3-S1 で、各環境の静止画面の撮影がすべて一致する | 既定値を完全一致（`threshold` 0、`max_diff_pixels` 0）とする |
+| P3-S1 で一致しない | 原因を特定するまで M1 に進まず、方式（P3-D3、P3-D8）を見直す |
+| P3-S1 で、ポインタが撮影に写り込む | `expect_screenshot` の撮影の前に、ポインタを画面の右下の隅に移す |
+| P3-S1 で、raylib の静止画面に `wait stable` が成立しない | 連続した撮影で違う範囲を調べる。範囲が局所的なら、raylib のシナリオでその範囲をマスクする（安定の判定にも同じマスクが効く）。画面全体に及ぶなら、安定の判定に許容値を使えるよう P3-D8 を見直す（M1 に進む前に計画を見直す） |
+| P3-S2 で、echo が全環境で一致する | echo のベースラインをコミットし、必須ジョブで完全一致で比べる（P3-A7） |
+| P3-S2 で、echo が環境間で一致しない | 必須ジョブでは、同じジョブの中でベースラインを作って比べる。コミットしたベースラインとは比べない |
+| P3-S2 で、raylib がローカルの Nix と全ランナーで一致する | raylib のベースラインもコミットし、任意ジョブで完全一致で比べる |
+| raylib が一致せず、P3-S5 のいずれかの設定で一致する | その設定を `test` の既定の環境変数に加え（P3-D10）、ベースラインをコミットする |
+| raylib が一致せず、差が小さい（異なる画素が画面の 1% 未満） | ベースラインをコミットし、raylib のシナリオに、観測した差を上回る `threshold` と `max_diff_pixels` を書く。既定値は変えない |
+| raylib の差が大きい | 任意ジョブの中でベースラインを作って比べる（同じ環境での再現性だけを確かめる） |
+| P3-S3 で、echo のウィンドウの外が変化しない | P3-A3 を、echo の `--animate` のウィンドウをマスクする方法で確かめる |
+| P3-S4 で、安定の確認から比較までの 1 回が 1280×800 で 1000 ms 以下 | `stable_ms` 300、`timeout_ms` 5000 のままとする |
+| 1000 ms を超える | `timeout_ms` を 1 回の時間の 5 倍（1000 ms 単位に切り上げ）にする |
+
+M0 の結果:（M0 の後に記入する）
+
+### M1 — 画像比較
+
+- `src/visual`（読み込み、比較、マスク、差分画像）、`compare`、`wait stable --mask`
+- 終了コード 6 と `image_mismatch`、`tests/p3_support`
+- テスト: P3-A1、P3-A3（`wait stable`）
+
+### M2 — シナリオの実行
+
+- シナリオの読み込みと検証、`test`、`run` と `expect`、`sleep_ms`、セッションの起動と停止、期限、アーティファクトのディレクトリ、`report.json`、ログのコピー
+- `expect_mismatch`、`test_failed`、`test_error`
+- テスト: P3-A2、P3-A4
+
+### M3 — 画面の確認とベースライン
+
+- `expect_screenshot`、`--baselines`、`--update-baselines`、不一致のときのアーティファクト
+- テスト: P3-A3（`expect_screenshot`）、P3-A5、P3-A6
+
+### M4 — CI 連携
+
+- `tests/visual/` の echo のシナリオとベースライン、`tests/visual_regression.rs`
+- raylib のシナリオ（比べ方は M0 の結果による）
+- CI でのアーティファクトのアップロード
+- テスト: P3-A7、P3-A8
+
+### M5 — 仕上げ
+
+- `agent-guide.md` への追記、`doc/visual-testing.md`
+- P3-A9 の試行
+- 本書の暫定値と決定事項の更新
+
+## 14. 未決事項
+
+| 項目 | 決める時期 |
+| --- | --- |
+| 既定の許容値（`threshold`、`max_diff_pixels`）、`stable_ms` と `timeout_ms` の既定値、`test` が設定する Mesa の環境変数 | M0 |
+| raylib のベースラインをコミットするか | M0 |
+| 操作の記録（対話的な操作からシナリオを作る機能） | Phase 4 以降。P3-A9 の試行で、シナリオを書く負担を見て検討する |
+| ノードを指定した入力（`click --node`）、`Renderer.captureFrame` | Phase 4 以降。P3-A9 の試行と、常にアニメーションするアプリでの使われ方を見て再検討する |
+| システムのフォントで文字を描くアプリでの、環境間の再現性 | fixture がシステムのフォントを使わないため、Phase 3 では測らない。必要になれば fixture を加えて測る |
+| aarch64 でのベースライン | CI に aarch64 のジョブがないため扱わない |
