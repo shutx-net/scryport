@@ -13,6 +13,7 @@ scryport runs a Linux X11 application, unchanged, on its own private Xvfb displa
 - There is no window manager. Windows appear at the position and size the application chose (usually top-left).
 - All times are in milliseconds, except `launch --idle-timeout` (seconds).
 - Applications that embed a Debug Adapter can also tell you their own state and where their objects are on screen (`inspect`, section 3.1). This is optional: everything else works without it.
+- The same commands are available as MCP tools through `scryport mcp`, for agents whose host speaks MCP instead of running a shell (section 11, [mcp.md](./mcp.md)).
 
 ## 2. Setup
 
@@ -62,7 +63,7 @@ Notes:
 
 ### 3.1 Debug Adapter: ask the application instead of looking at pixels
 
-A **Debug Adapter** is a small component an application embeds to answer questions about itself. When it is present you can read the application's state and the list of objects it draws (with their positions on screen) as JSON, find an object by its label, click its centre and check the result, all without analysing a screenshot. The adapter is optional. Applications without one only support the commands of sections 3 to 7 that do not mention the adapter.
+A **Debug Adapter** is a small component an application embeds to answer questions about itself. When it is present you can read the application's state and the list of objects it draws (with their positions on screen) as JSON, find an object by its label, click its centre and check the result, all without analysing a screenshot. The adapter is optional. Applications without one only support the commands of sections 3 to 7 that do not mention the adapter. A developer adds one with [odin-adapter.md](./odin-adapter.md) (Odin) or [c-adapter.md](./c-adapter.md) (C, C++ and other languages that call C); the commands and results are the same for both.
 
 How to tell whether the application has an adapter:
 
@@ -299,7 +300,7 @@ A mismatch exits with 6. `bbox` is `{x, y, width, height}` in image pixels, whic
 scryport test SCENARIO... [--baselines DIR] [--artifacts DIR] [--update-baselines] [--timeout 600000]
 ```
 
-Runs scenario files (or every `*.json` in a directory, in name order), one scenario after another, each on its own session that is always stopped at the end. It does not touch other sessions. `--timeout` is the deadline for the whole run (default 600000). Logs, failing screenshots and `report.json` go to `--artifacts` (default `scryport-artifacts` in the current directory; its contents are replaced on every run). Baseline paths are resolved against `--baselines`, or against the scenario file's directory. `--update-baselines` writes the baselines that are missing or do not match; a baseline file that several steps or scenarios share is written once, and a later step that shows a different screen fails with `image_mismatch` (`details.reason` `baseline_conflict`). If a `test` is interrupted (Ctrl-C, SIGTERM), its sessions can keep running; see visual-testing.md section 4.5. Scenario paths and the default `--artifacts` are relative to the current directory, so use absolute paths when you are unsure where you are. The format is described in [visual-testing.md](./visual-testing.md).
+Runs scenario files (or every `*.json` in a directory, in name order), one scenario after another, each on its own session that is always stopped at the end. It does not touch other sessions. `--timeout` is the deadline for the whole run (default 600000). Logs, failing screenshots and `report.json` go to `--artifacts` (default `scryport-artifacts` in the current directory; its contents are replaced on every run). Baseline paths are resolved against `--baselines`, or against the scenario file's directory. `--update-baselines` writes the baselines that are missing or do not match; a baseline file that several steps or scenarios share is written once, and a later step that shows a different screen fails with `image_mismatch` (`details.reason` `baseline_conflict`). If a `test` receives SIGINT, SIGTERM or SIGHUP (Ctrl-C, a CI timeout, an MCP cancellation) it stops the session it was running, writes `report.json`, prints an `interrupted` result and then ends by that signal, so no session is left; only a second signal during that clean-up, or SIGKILL, can leave one (visual-testing.md section 4.5). Scenario paths and the default `--artifacts` are relative to the current directory, so use absolute paths when you are unsure where you are. The format is described in [visual-testing.md](./visual-testing.md).
 
 ```json
 {"ok":true,"passed":1,"failed":0,"errors":0,"skipped":0,"updated":0,"elapsed_ms":1827,"artifacts":"/work/scryport-artifacts","report":"/work/scryport-artifacts/report.json","scenarios":[{"name":"echo-click","file":"/work/tests/visual/echo-click.json","status":"passed","steps":6,"elapsed_ms":1826,"updated":[],"artifacts":"/work/scryport-artifacts/echo-click","failure":null}]}
@@ -372,6 +373,7 @@ On failure stdout is `{"ok":false,"error":{"code","message","hint"?,"details"?}}
 | `image_mismatch` | 6 | `compare` found the images different, or a scenario screenshot did not match its baseline. `details` has `diff_pixels`, `bbox` and `diff` (the diff image) or, for a missing baseline, `reason` `baseline_missing`. Look at `bbox`; if the change is intended, update the baseline, otherwise fix the application. |
 | `expect_mismatch` | 6 | A scenario `expect` did not hold. `details.mismatches` lists each JSON Pointer with its `expected` and `actual` value. |
 | `test_failed` | 6 | `test`: at least one scenario failed (a check did not hold) and none had an error. Read `error.details.scenarios[].failure`. |
+| `interrupted` | 1 | `test` received SIGINT, SIGTERM or SIGHUP, stopped its session and printed this result (the message names the signal, `error.details` is the run's result object as for `test_failed`, and the scenario that was cut short has `failure.error.code` `interrupted` with `details.signal`). `test` then ends by that signal, so the exit status you see is the signal's (for example 143 for SIGTERM), not 1; the code is 1 only if it could not end that way. Run the scenarios again; see visual-testing.md section 4.5. |
 | `test_error` | 1 | `test`: at least one scenario could not run to the end (launch failed, a step errored, the application exited, a screen never settled). Read `failure.error.code` of that scenario, and the logs copied to its artifacts directory. |
 | `internal` | 1 | Unexpected failure. Retry once; include `message` in a bug report. |
 
@@ -408,3 +410,7 @@ Examples:
 - Adapter data is defined by the application. State fields and node props are whatever the application chose to report, scryport does not verify them, and `bounds` is only as correct as the application computes it. An adapter can be wrong or stale by a frame.
 - `inspect` shows the application's internal state to anyone who can run it; applications must not put secrets in it.
 - No video recording, clipboard access or multi-monitor support.
+
+## 11. MCP
+
+If your host speaks the Model Context Protocol, `scryport mcp` serves every command above as a tool (`launch`, `click`, `wait_frames`, `inspect_tree`, `test`, ... 26 in all), over stdio and one process per call. A tool takes the command's flags as named arguments (`hold_ms` for `--hold-ms`, `session` for `--session`), and its result is the same JSON this guide describes, with `isError` true exactly when `ok` is false. A successful `screenshot` also returns the PNG as an image. Setup (for Claude Code: `claude mcp add scryport -- scryport mcp`, started where `Xvfb` is on the PATH), the tool list, cancellation and the protocol versions are in [mcp.md](./mcp.md); everything else in this guide applies unchanged.

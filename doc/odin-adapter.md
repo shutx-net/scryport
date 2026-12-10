@@ -1,6 +1,6 @@
 # Embedding the scryport Debug Adapter in an Odin application
 
-This guide is for Odin developers who want `scryport inspect` and `scryport wait frames` to work with their application. The adapter is the Odin package `adapters/odin/scryport` of this repository. It speaks the [Debug Protocol](./debug-protocol.md) (version 1) and implements all six of its methods. Agents that use the result should read [agent-guide.md](./agent-guide.md).
+This guide is for Odin developers who want `scryport inspect` and `scryport wait frames` to work with their application. The adapter is the Odin package `adapters/odin/scryport` of this repository. It speaks the [Debug Protocol](./debug-protocol.md) (version 1) and implements all six of its methods. Agents that use the result should read [agent-guide.md](./agent-guide.md). Applications written in C, C++ or another language with a C foreign-function interface use the C adapter instead: see [c-adapter.md](./c-adapter.md).
 
 The adapter is optional and inert outside scryport: it does nothing unless the application was started by `scryport launch`. It has no threads. The application calls `poll` once per frame, and everything (reading requests, running your callbacks, writing answers) happens inside that call.
 
