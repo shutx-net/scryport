@@ -245,6 +245,8 @@ pub enum Command {
     },
     /// Print the version
     Version,
+    /// Serve the commands as MCP tools over stdio (JSON-RPC on stdin and stdout)
+    Mcp,
     /// Internal: run the detached session supervisor
     #[command(name = "__supervisor", hide = true)]
     Supervisor {
@@ -436,6 +438,8 @@ mod tests {
         assert!(matches!(cmd(&["sessions"]), Command::Sessions));
         assert!(matches!(cmd(&["windows"]), Command::Windows));
         assert!(matches!(cmd(&["version"]), Command::Version));
+        assert!(matches!(cmd(&["mcp"]), Command::Mcp));
+        assert!(matches!(cmd(&["mcp", "--verbose"]), Command::Mcp));
         assert!(matches!(cmd(&["stop"]), Command::Stop { all: false }));
         assert!(matches!(
             cmd(&["stop", "--all"]),

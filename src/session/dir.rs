@@ -1,6 +1,12 @@
 use crate::cli::error::CliError;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+/// The session directories this process has created, with the device and i-node they got
+/// (doc/phase4.md §7.4): what lets `scryport test` tell its own half-started session from one
+/// that another process created under the same name.
+static CREATED: Mutex<Vec<(PathBuf, u64, u64)>> = Mutex::new(Vec::new());
 
 /// sun_path is 108 bytes including the trailing NUL.
 pub const MAX_SOCKET_PATH: usize = 107;
@@ -99,14 +105,51 @@ impl SessionPaths {
     }
 
     /// Create the session directory (0700) and `shots/` (0700). Fails if the directory exists.
+    ///
+    /// The directory is remembered (device and i-node) as created by this process before
+    /// `shots/` is made, so [`Self::created_by_this_process`] holds even if the rest fails.
     pub fn create_session_dir(&self) -> Result<(), CliError> {
-        for d in [&self.dir, &self.shots] {
+        let create = |d: &Path| {
             std::fs::DirBuilder::new()
                 .mode(0o700)
                 .create(d)
-                .map_err(|e| CliError::internal(format!("cannot create {}: {e}", d.display())))?;
+                .map_err(|e| CliError::internal(format!("cannot create {}: {e}", d.display())))
+        };
+        create(&self.dir)?;
+        if let Ok(md) = std::fs::symlink_metadata(&self.dir)
+            && let Ok(mut created) = CREATED.lock()
+        {
+            created.retain(|(p, ..)| *p != self.dir);
+            created.push((self.dir.clone(), md.dev(), md.ino()));
         }
-        Ok(())
+        create(&self.shots)
+    }
+
+    /// Forget that this process created the directory at this path, if it did. A later
+    /// `create_session_dir` records it again. A record of an earlier session of the same name
+    /// must not make a directory that somebody else made (and that happens to get the same
+    /// i-node) look like ours (doc/phase4.md §7.4).
+    pub fn forget_created(&self) {
+        if let Ok(mut created) = CREATED.lock() {
+            created.retain(|(p, ..)| *p != self.dir);
+        }
+    }
+
+    /// The session directory is a directory that this process created itself (same path, device
+    /// and i-node as `create_session_dir` recorded), not one that somebody else made under that
+    /// name (doc/phase4.md §7.4).
+    pub fn created_by_this_process(&self) -> bool {
+        let Ok(md) = std::fs::symlink_metadata(&self.dir) else {
+            return false;
+        };
+        if !md.is_dir() {
+            return false;
+        }
+        CREATED.lock().is_ok_and(|created| {
+            created
+                .iter()
+                .any(|(p, dev, ino)| *p == self.dir && *dev == md.dev() && *ino == md.ino())
+        })
     }
 }
 
@@ -177,5 +220,49 @@ mod tests {
             assert_eq!(m, 0o700);
         }
         assert!(p.create_session_dir().is_err());
+    }
+
+    #[test]
+    fn only_a_directory_this_process_created_counts_as_its_own() {
+        let t = tempfile::tempdir().unwrap();
+        let mine = SessionPaths::new(t.path(), "mine");
+        assert!(!mine.created_by_this_process(), "nothing exists yet");
+        mine.create_session_dir().unwrap();
+        assert!(mine.created_by_this_process());
+        // somebody else made the directory
+        let theirs = SessionPaths::new(t.path(), "theirs");
+        std::fs::create_dir(&theirs.dir).unwrap();
+        assert!(!theirs.created_by_this_process());
+        // the directory is gone
+        std::fs::remove_dir_all(&mine.dir).unwrap();
+        assert!(!mine.created_by_this_process());
+        // removed and made again by somebody else: keep the old one alive under another name, so
+        // that the new directory cannot get its i-node back
+        let again = SessionPaths::new(t.path(), "again");
+        again.create_session_dir().unwrap();
+        std::fs::rename(&again.dir, t.path().join("again-old")).unwrap();
+        assert!(!again.created_by_this_process());
+        std::fs::create_dir(&again.dir).unwrap();
+        assert!(!again.created_by_this_process());
+        // a symlink to our own directory is not the directory
+        let link = SessionPaths::new(t.path(), "link");
+        std::os::unix::fs::symlink(t.path().join("again-old"), &link.dir).unwrap();
+        assert!(!link.created_by_this_process());
+    }
+
+    #[test]
+    fn forgetting_the_record_makes_the_directory_somebody_elses() {
+        let t = tempfile::tempdir().unwrap();
+        let p = SessionPaths::new(t.path(), "s");
+        p.forget_created(); // nothing recorded: harmless
+        p.create_session_dir().unwrap();
+        assert!(p.created_by_this_process());
+        p.forget_created();
+        assert!(p.dir.is_dir());
+        assert!(!p.created_by_this_process());
+        // the directory goes away and is created again: recorded again
+        std::fs::remove_dir_all(&p.dir).unwrap();
+        p.create_session_dir().unwrap();
+        assert!(p.created_by_this_process());
     }
 }

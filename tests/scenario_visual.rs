@@ -533,21 +533,23 @@ fn max_diff_pixels_tolerates_the_two_markers() {
     make_baselines(&t, "echo");
     // the markers at (100, 100) and (200, 200) differ in 81 + 81 pixels in each of the two
     // screens that have one
-    let run_with = |max: u64, label: &str| {
+    // a run that must pass has 3000 ms for each check (doc/phase4.md §7.5); one that must fail
+    // keeps 1500, so that it fails sooner
+    let run_with = |max: u64, timeout_ms: u64, label: &str| {
         let f = t.scenario(
             "echo",
             base_steps(
                 (200, 200),
-                json!({"max_diff_pixels": max, "timeout_ms": 1500}),
+                json!({"max_diff_pixels": max, "timeout_ms": timeout_ms}),
             ),
         );
         let a = t.art(label);
         t.test_b(&f, &a.path, &[])
     };
-    let r = run_with(162, "ok");
+    let r = run_with(162, 3000, "ok");
     assert!(r.ok(), "{}", r.json);
     assert_eq!(r.json["scenarios"][0]["steps"], 5);
-    let r = run_with(161, "bad");
+    let r = run_with(161, 1500, "bad");
     assert_error(&r, "test_failed", 6);
     let d = &failure(&r)["error"]["details"];
     assert_eq!(d["diff_pixels"], 162);
@@ -566,7 +568,7 @@ fn threshold_and_masks_apply_to_the_comparison() {
     ]);
     let f = t.scenario(
         "echo",
-        base_steps((200, 200), json!({"mask": masks, "timeout_ms": 1500})),
+        base_steps((200, 200), json!({"mask": masks, "timeout_ms": 3000})),
     );
     let a = t.art("masked");
     let r = t.test_b(&f, &a.path, &[]);
@@ -574,7 +576,7 @@ fn threshold_and_masks_apply_to_the_comparison() {
     // a threshold of 255 accepts every difference
     let f = t.scenario(
         "echo",
-        base_steps((200, 200), json!({"threshold": 255, "timeout_ms": 1500})),
+        base_steps((200, 200), json!({"threshold": 255, "timeout_ms": 3000})),
     );
     let a = t.art("thr");
     let r = t.test_b(&f, &a.path, &[]);

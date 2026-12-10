@@ -3,3 +3,4 @@
 /result-*
 /scryport-artifacts
 /fixtures/raylib-odin/scryport-raylib-odin
+/adapters/c/build*

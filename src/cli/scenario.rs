@@ -3,7 +3,7 @@
 //! Every mistake is a `usage` error whose `details` are `{file, pointer}`: the scenario file and
 //! the RFC 6901 location of the offending value inside it. Nothing is launched before all the
 //! scenarios of a run have been validated.
-use super::args::{Cli, Command, WaitCommand};
+use super::args::{Cli, Command, InspectCommand, WaitCommand};
 use super::error::CliError;
 use super::inspect::check_pointer;
 use crate::session::validate_name;
@@ -156,6 +156,7 @@ fn disallowed_name(c: &Command) -> Option<&'static str> {
         Command::Compare { .. } => Some("compare"),
         Command::Test { .. } => Some("test"),
         Command::Version => Some("version"),
+        Command::Mcp => Some("mcp"),
         Command::Supervisor { .. } => Some("__supervisor"),
         _ => None,
     }
@@ -177,6 +178,22 @@ fn check_run(argv: &[String]) -> Result<(), String> {
     } = &cli.command
     {
         regex::Regex::new(t).map_err(|e| format!("invalid --title regex: {e}"))?;
+    }
+    // What would otherwise fail at run time, after the session was started (doc/phase4.md §7.2).
+    // Only syntax and the key name tables are checked: the X keymap is not consulted.
+    match &cli.command {
+        Command::Type { text } => {
+            crate::x11::keymap::validate_text(text).map_err(|e| e.message)?;
+        }
+        Command::Key { combo, .. } => {
+            crate::x11::keymap::parse_combo(combo).map_err(|e| e.message)?;
+        }
+        Command::Inspect {
+            what: InspectCommand::State {
+                pointer: Some(p), ..
+            },
+        } => check_pointer(p).map_err(|e| e.message)?,
+        _ => {}
     }
     Ok(())
 }
@@ -911,6 +928,7 @@ mod tests {
             json!(["compare", "a.png", "b.png"]),
             json!(["test", "x.json"]),
             json!(["version"]),
+            json!(["mcp"]),
             json!(["--session", "x", "status"]),
             json!(["status", "--session", "x"]),
             json!(["--verbose", "status"]),
@@ -924,6 +942,37 @@ mod tests {
         }
         assert_eq!(pointer_of(step(json!(["click", 1, 2]))), "/steps/1/run/1");
         assert_eq!(pointer_of(step(json!("status"))), "/steps/1/run");
+    }
+
+    #[test]
+    fn type_key_and_pointer_are_checked_at_load_time() {
+        let step = |argv: Value| with_steps(json!([{"run": argv}]));
+        for ok in [
+            json!(["type", "hello"]),
+            json!(["key", "ctrl+s"]),
+            json!(["inspect", "state", "--pointer", "/a"]),
+            json!(["inspect", "state", "--pointer", ""]),
+            json!(["inspect", "state"]),
+        ] {
+            assert!(parse(step(ok.clone())).is_ok(), "{ok}");
+        }
+        for (bad, message) in [
+            (
+                json!(["type", "a\u{e9}"]),
+                "unsupported character U+00E9 at index 1",
+            ),
+            (json!(["key", "nosuchmod+a"]), "unknown modifier"),
+            (json!(["key", "ctrl+nosuchkey"]), "nosuchkey"),
+            (
+                json!(["inspect", "state", "--pointer", "abc"]),
+                "invalid --pointer",
+            ),
+        ] {
+            let e = parse(step(bad.clone())).unwrap_err();
+            assert_eq!(e.code, super::super::error::ErrorCode::Usage, "{bad}");
+            assert_eq!(e.details.as_ref().unwrap()["pointer"], "/steps/0/run");
+            assert!(e.message.contains(message), "{bad}: {}", e.message);
+        }
     }
 
     #[test]

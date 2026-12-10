@@ -264,6 +264,7 @@ fn dispatch(cli: &Cli, ctx: &Ctx) -> Result<Map<String, Value>, CliError> {
             lifecycle::call_session(ctx, "type", json!({"text": text}))
         }
         Command::Supervisor { .. } => Err(CliError::internal("unexpected __supervisor command")),
+        Command::Mcp => Err(CliError::internal("unexpected mcp command")),
     }
 }
 
@@ -321,6 +322,18 @@ pub fn run() -> i32 {
             }));
             return crate::supervisor::run(dir, ready_fd);
         }
+        Ok(cli) if matches!(cli.command, Command::Mcp) => {
+            output::set_verbose(cli.verbose);
+            if cli.session.is_some() || cli.timeout.is_some() {
+                // The server keeps no session or deadline of its own (doc/phase4.md §5.1).
+                Err(
+                    CliError::usage("--session and --timeout cannot be used with mcp")
+                        .hint("pass `session` and `timeout_ms` as tool arguments"),
+                )
+            } else {
+                return crate::mcp::serve();
+            }
+        }
         Ok(cli) => run_parsed(cli),
         Err(e) => {
             // `--verbose` may precede a parse error; honor it best-effort.
@@ -328,7 +341,15 @@ pub fn run() -> i32 {
             clap_error_result(&e)
         }
     };
-    output::emit(result)
+    let interrupted = matches!(&result, Err(e) if e.code == error::ErrorCode::Interrupted);
+    let code = output::emit(result);
+    // `test` ends by the signal that interrupted it, once its result is out, so that a shell loop
+    // or a parent sees a signalled process (doc/phase4.md §7.1). The default action is restored
+    // first; if the process somehow survives, the exit code of the error stands.
+    if interrupted && let Some(sig) = runner::interrupted_signal() {
+        let _ = signal_hook::low_level::emulate_default_handler(sig);
+    }
+    code
 }
 
 #[cfg(test)]

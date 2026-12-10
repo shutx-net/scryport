@@ -1,0 +1,29 @@
+[package]
+name = "scryport-c-fixture"
+version = "0.1.0"
+edition = "2024"
+publish = false
+build = "build.rs"
+
+# The programs are C: build.rs compiles the C sources and links them into these `#![no_main]`
+# binaries. `test = false` keeps `cargo test` from running them as Rust tests.
+[[bin]]
+name = "scryport-c-fixture"
+path = "src/bin/fixture.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "scryport-c-fixture-noadapter"
+path = "src/bin/noadapter.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "scryport-c-adapter-test"
+path = "src/bin/adapter_test.rs"
+test = false
+bench = false
+
+[lints]
+workspace = true

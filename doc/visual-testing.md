@@ -10,7 +10,7 @@ All sample outputs below (`...` marks a part left out) come from real runs again
 - A **scenario** is a JSON file. It says how to launch the application, which commands to run, which values to expect from them and which screens must look like a stored image (a **baseline**).
 - `test SCENARIO...` replays scenarios: each on its own private session, stopped at the end whatever happens. It prints one JSON result, writes `report.json`, and keeps the screens, diff images and logs of everything that did not pass.
 - `test --update-baselines` creates or updates the baselines. Without it, `test` never writes a baseline.
-- Exit codes: `0` everything passed, `6` a check did not hold (an image or an `expect` differs), `1` something could not be run, `2` a bad scenario or arguments, `4` the whole run timed out. See section 4.
+- Exit codes: `0` everything passed, `6` a check did not hold (an image or an `expect` differs), `1` something could not be run, `2` a bad scenario or arguments, `4` the whole run timed out. A `test` that is interrupted by a signal prints its result and then ends by that signal, so the shell sees 128 plus the signal number instead. See section 4.
 
 ## 2. Comparing images
 
@@ -125,6 +125,22 @@ A step is an object with exactly one of `run`, `expect_screenshot` and `sleep_ms
 | `sleep_ms` | | Sleeps 0 to 60000 ms. For applications that animate all the time and have no Debug Adapter |
 
 The command in a `run` step is parsed exactly like on the command line, so anything that works there works here (and usage mistakes are found before the run starts). If the command returns an error, the step is an error (the scenario `error`s, section 4).
+
+Three more mistakes are also found when the scenario is loaded, before anything is started, and are `usage` errors at the pointer `/steps/<i>/run` with the original message: `type` text with a character that is not printable ASCII, a `key` combination whose format, modifier or key name is not known, and `inspect state --pointer` with a value that is neither empty nor starting with `/`. (A key name that is valid but missing from the X server's keyboard layout is still found only when the step runs, as `unknown_key`.)
+
+```
+$ scryport test badtype.json
+{"ok":false,"error":{"code":"usage","message":"scenario /work/badtype.json: unsupported character U+00E9 at index 3 (at /steps/0/run)","details":{"file":"/work/badtype.json","pointer":"/steps/0/run"}}}
+[exit=2]
+$ scryport test badkey.json
+{"ok":false,"error":{"code":"usage","message":"scenario /work/badkey.json: unknown key name 'NoSuchKey' (at /steps/0/run)","details":{"file":"/work/badkey.json","pointer":"/steps/0/run"}}}
+[exit=2]
+$ scryport test badptr.json
+{"ok":false,"error":{"code":"usage","message":"scenario /work/badptr.json: invalid --pointer 'camera/yaw': a JSON Pointer is empty or starts with '/' (at /steps/0/run)","details":{"file":"/work/badptr.json","pointer":"/steps/0/run"}}}
+[exit=2]
+```
+
+(The steps were `["type", "café"]`, `["key", "ctrl+NoSuchKey"]` and `["inspect", "state", "--pointer", "camera/yaw"]`.)
 
 `test` only launches the application; it does not wait for a Debug Adapter. For an application that embeds one, start `steps` with `{"run": ["wait", "adapter"]}`, before any `inspect` step (section 3.4).
 
@@ -266,12 +282,12 @@ Per scenario: `name`, `file`, `status`, `steps` (steps started, including the fa
 | --- | --- |
 | `passed` | Every step passed |
 | `failed` | An `expect` or `expect_screenshot` did not hold (`expect_mismatch`, `image_mismatch`) |
-| `error` | The launch, a step or the stop returned an error (`timeout`, `app_exited`, `app_start_failed`, `session_exists`, ...). An application that crashes ends here |
-| `skipped` | The whole run's deadline was over before it started |
+| `error` | The launch, a step or the stop returned an error (`timeout`, `app_exited`, `app_start_failed`, `session_exists`, `interrupted`, ...). An application that crashes ends here |
+| `skipped` | The whole run's deadline was over before it started, or the run was interrupted before it started (section 4.5) |
 
 ### 4.2 Exit codes
 
-`test` decides in this order: a bad scenario (`usage`, exit 2, nothing is run) -> the run's deadline was reached (`timeout`, exit 4) -> some scenario is `error` (`test_error`, exit 1) -> some scenario is `failed` (`test_failed`, exit 6) -> success (0). So 6 always means "the application is running but looks or behaves differently from the expectation", and 1 means "the check could not be carried out; look at the environment, the tool or the application first".
+`test` decides in this order: a bad scenario (`usage`, exit 2, nothing is run) -> the run was interrupted by a signal (`interrupted`, section 4.5) -> the run's deadline was reached (`timeout`, exit 4) -> some scenario is `error` (`test_error`, exit 1) -> some scenario is `failed` (`test_failed`, exit 6) -> success (0). `interrupted` is listed with exit code 1, but it is the one result after which `test` does not exit by itself: it prints the result and then ends by the signal it received, so the status the shell sees is 128 plus the signal number (130 for SIGINT, 143 for SIGTERM, 129 for SIGHUP). Branch on `error.code` when you have the JSON. So 6 always means "the application is running but looks or behaves differently from the expectation", and 1 means "the check could not be carried out; look at the environment, the tool or the application first".
 
 ```
 $ scryport test tests/visual/broken.json --artifacts out-broken
@@ -303,11 +319,46 @@ $ scryport test tests/visual/echo-click2.json --baselines tests/visual --artifac
 {"ok":false,"error":{"code":"usage","message":"the baseline location /work/tests/visual is inside the artifacts directory /work/tests, which every run clears","hint":"keep the baselines outside --artifacts; nothing was deleted","details":{"path":"/work/tests"}}}
 ```
 
+The application itself is checked the same way, for every scenario: its working directory (the `--cwd` of the `launch` arguments, resolved against the directory where `test` runs, or that directory itself when there is no `--cwd`) and its program path, when the program name contains a `/` (resolved against that working directory), must not be inside the artifacts directory. A bare name such as `scryport-echo` is searched in `PATH` and not checked. The check does not depend on the marker file. Nothing is deleted or created when it fails:
+
+```
+$ scryport test incwd.json --artifacts out
+{"ok":false,"error":{"code":"usage","message":"the working directory /work/out/app of the application of scenario 'incwd' is inside the artifacts directory /work/out, which every run clears","hint":"move the artifacts directory or the application; nothing was deleted","details":{"path":"/work/out"}}}
+[exit=2]
+$ scryport test inprog.json --artifacts out
+{"ok":false,"error":{"code":"usage","message":"the program /work/././out/app/prog of the application of scenario 'inprog' is inside the artifacts directory /work/out, which every run clears","hint":"move the artifacts directory or the application; nothing was deleted","details":{"path":"/work/out"}}}
+[exit=2]
+```
+
+(The scenarios launched with `--cwd out/app` and with `./out/app/prog`.)
+
 So keep the artifacts directory separate (for example `scryport-artifacts` or `target/scryport-artifacts`).
 
 ### 4.5 Interrupted runs
 
-`test` does not catch signals. If it is killed (SIGINT from Ctrl-C, SIGTERM from a CI timeout), the session of the scenario that was running is left behind: the application, Xvfb and the supervisor keep running until the session's idle timeout (30 minutes by default) stops them. The sessions of `test` are named `test-<pid>-<n>` (`<pid>` is the process id of that `test`, `<n>` the number of the scenario, starting at 1), or the name you gave with `--session`. Find and stop them:
+`test` handles SIGINT (Ctrl-C), SIGTERM (a CI timeout, a cancelled MCP call) and SIGHUP (a closed terminal) for the whole run. On the first of them it cleans up after itself:
+
+1. It copies the session logs of the running scenario to that scenario's artifacts directory and stops the session (the stop has 5 seconds). It does not wait for the running step: that step ends because its session is gone. If the scenario's `launch` is still running, the launch finishes first and the session is stopped right after it (a `launch` that fails cleans up on its own), so the clean-up takes at most the `launch` deadline plus 5 seconds.
+2. A scenario that was running and had not passed is an `error`. Its `failure.error` has the code `interrupted`, the message `interrupted by <signal name>` and `details.signal` (`SIGINT`, `SIGTERM` or `SIGHUP`). If a step was cut short, the step's own error is kept in `details.cut_short` (here `display_lost`, because the session was stopped under the step); `failure.step` and `failure.action` are those of the step. A scenario that already passed keeps its status, and the scenarios that had not started are `skipped`.
+3. It writes `report.json` and prints one JSON line. The top-level error has the code `interrupted`, the message `interrupted by <signal name> (<n> of <total> scenarios were not run)`, and `details` is the result object of section 4.1.
+4. It ends by the signal it received (the default action of that signal, raised again after the output was flushed). A shell loop that runs `test` therefore stops on Ctrl-C, and the status is 128 plus the signal number.
+
+```
+$ scryport test hang.json two.json --artifacts art
+{"ok":false,"error":{"code":"interrupted","message":"interrupted by SIGTERM (1 of 2 scenarios were not run)","hint":"details are in /work/art/report.json and in the directories under /work/art","details":{"passed":0,"failed":0,"errors":1,"skipped":1,"updated":0,"elapsed_ms":700,"artifacts":"/work/art","report":"/work/art/report.json","scenarios":[{"name":"hang","file":"/work/hang.json","status":"error","steps":1,"elapsed_ms":696,"updated":[],"artifacts":"/work/art/hang","failure":{"step":0,"action":"run","error":{"code":"interrupted","message":"interrupted by SIGTERM","hint":"the session of the scenario was stopped; run the scenarios again","details":{"signal":"SIGTERM","cut_short":{"code":"display_lost","message":"the virtual display died; the session was cleaned up","hint":"start a new session with: scryport launch -- <command>"}}}}},{"name":"two","file":"/work/two.json","status":"skipped","steps":0,"elapsed_ms":0,"updated":[],"artifacts":"/work/art/two","failure":null}]}}}
+[ended by SIGTERM about 0.1 s after the signal; no scryport process or session was left]
+```
+
+(Here `hang.json` launched the echo fixture and waited for a window title that never appears, and SIGTERM was sent to `test` while it waited. `scryport sessions` afterwards listed no session, and `art` held `report.json`, the marker file and `hang/` with the session logs.)
+
+Things to know:
+
+- A signal that was ignored when `test` started (a `test` started with `nohup` ignores SIGHUP, for example) stays ignored.
+- A second signal of any of the three, while the clean-up is still running, ends `test` at once by that signal's default action. The session may then still be running.
+- A signal that arrives after the last scenario has finished still gives the `interrupted` result.
+- Only `test` handles signals. Other commands still end at once when they are killed, and a `launch` that is stopped half way can leave the session it was starting.
+
+What is left to clean up by hand is the case where `test` could not clean up: a second signal, SIGKILL (`kill -9`, an out-of-memory kill, a CI runner that kills the process group), or a crash. Then the application, Xvfb and the supervisor of the scenario that was running keep going until the session's idle timeout (30 minutes by default) stops them. The sessions of `test` are named `test-<pid>-<n>` (`<pid>` is the process id of that `test`, `<n>` the number of the scenario, starting at 1), or the name you gave with `--session`. Find and stop them:
 
 ```
 $ scryport sessions
@@ -315,7 +366,7 @@ $ scryport stop --session test-12345-2
 $ scryport stop --all
 ```
 
-`sessions` lists every session with its state; the ones whose name begins with `test-` are from `test`. `stop --all` also stops sessions that are not from `test`, so use it only when nothing else is running. A killed `test` also leaves the artifacts directory as it was: the next run clears it.
+`sessions` lists every session with its state; the ones whose name begins with `test-` are from `test`. `stop --all` also stops sessions that are not from `test`, so use it only when nothing else is running. A `test` that was killed without a clean-up also leaves the artifacts directory as it was: the next run clears it.
 
 ## 5. Baselines
 

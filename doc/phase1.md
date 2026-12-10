@@ -103,11 +103,11 @@ lint のレベルはルートの `Cargo.toml` の `[workspace.lints]` に、パ�
 
 | 規約 | 根拠 | 検査 |
 | --- | --- | --- |
-| stdout は JSON 1 行のみ | D6, §7.1 | `disallowed-methods` の `std::io::stdout`、`print_stdout`。書き込み箇所は `cli::output::write_line` のみ |
+| stdout は JSON 1 行のみ | D6, §7.1 | `disallowed-methods` の `std::io::stdout`、`print_stdout`。書き込み箇所は `cli::output::write_line` のみ（Phase 4 で `mcp` の例外を加えた。[phase4.md](./phase4.md) §8.3） |
 | stderr は `--verbose` 時のみ | §7.1 | `print_stderr`、`dbg_macro`、`disallowed-methods` の `std::io::stderr`。書き込み箇所は `cli::output::verbose` と、supervisor の `supervisor::diag`（`supervisor.log`）のみ |
 | 終了は `main` のみ | §7.1, §7.2 | `disallowed-methods` の `std::process::exit` |
 | X11 接続はセッションのディスプレイに cookie 付きで行う | §6.1, A10 | `disallowed-methods` の `x11rb::connect`、`RustConnection::connect`（代わりに `x11::conn::connect` を使う） |
-| 子プロセスの起動箇所 | §5.4 | `disallowed-methods` の `std::process::Command::spawn`（メインスレッドからの起動自体はレビューで確認する） |
+| 子プロセスの起動箇所 | §5.4 | `disallowed-methods` の `std::process::Command::spawn`（メインスレッドからの起動自体はレビューで確認する）（Phase 4 で `mcp` の例外を加えた。[phase4.md](./phase4.md) §8.3） |
 | `unsafe` ブロックには `SAFETY` コメントを付ける | — | `undocumented_unsafe_blocks` |
 | Rust の書式 | — | rustfmt（`checks.fmt`、`cargo fmt --check`） |
 | Nix の書式（flake の formatter は nixfmt） | — | `checks.nixfmt` |
@@ -200,6 +200,7 @@ stateDiagram-v2
 ### 7.1 共通規約
 
 - stdout には JSON オブジェクトを 1 つだけ出力する。成功時も失敗時も同じである。（§4.3 で検査）
+  - `mcp` だけは、JSON-RPC のメッセージを 1 行ずつ stdout に書く（[phase4.md](./phase4.md) §5.2）。
 - stderr には通常何も出力しない。`--verbose` を付けたときだけ診断ログを出す。（§4.3 で検査）
 - 時間の単位はすべてミリ秒とする（`--idle-timeout` のみ秒）。
 - すべてのコマンドが `--timeout <ms>` を受け付ける。既定は `launch` と `wait` が 10000、その他が 5000。期限を過ぎたら必ず `timeout` を返して終了する。`launch` が期限を過ぎた場合はセッションを残さない。
@@ -228,7 +229,7 @@ stateDiagram-v2
 | 4 | タイムアウト | `timeout` |
 | 5 | アプリが動いていない | `app_exited`、`app_not_running` |
 
-細かい分岐は `error.code` で行う。終了コードは、Phase 3 で検証の不一致を表す 6 を加えた（[phase3.md](./phase3.md) §7.4）ほかは増やさない。
+細かい分岐は `error.code` で行う。終了コードは、Phase 3 で検証の不一致を表す 6 を加えた（[phase3.md](./phase3.md) §7.4）ほかは増やさない。Phase 4 でエラーコード `interrupted`（終了コード 1）を加え、中断された `test` は受け取ったシグナルで終了する（[phase4.md](./phase4.md) §7.1、§8.2）。
 
 ### 7.3 コマンド一覧
 
