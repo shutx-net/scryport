@@ -25,6 +25,7 @@ pub enum ErrorCode {
     MethodNotSupported,
     NodeNotFound,
     AdapterError,
+    ImageMismatch,
 }
 
 impl ErrorCode {
@@ -35,7 +36,7 @@ impl ErrorCode {
             reason = "exhaustive list used by the §7.2 exit-code table test"
         )
     )]
-    pub const ALL: [ErrorCode; 20] = [
+    pub const ALL: [ErrorCode; 21] = [
         ErrorCode::DependencyMissing,
         ErrorCode::DisplayStartFailed,
         ErrorCode::DisplayLost,
@@ -56,9 +57,11 @@ impl ErrorCode {
         ErrorCode::MethodNotSupported,
         ErrorCode::NodeNotFound,
         ErrorCode::AdapterError,
+        ErrorCode::ImageMismatch,
     ];
 
-    /// Process exit code (1 runtime, 2 usage, 3 session state, 4 timeout, 5 app not running).
+    /// Process exit code (1 runtime, 2 usage, 3 session state, 4 timeout, 5 app not running,
+    /// 6 check did not hold).
     pub fn exit_code(self) -> i32 {
         use ErrorCode::*;
         match self {
@@ -68,6 +71,7 @@ impl ErrorCode {
             SessionNotFound | SessionExists | AdapterNotConnected => 3,
             Timeout => 4,
             AppExited | AppNotRunning => 5,
+            ImageMismatch => 6,
         }
     }
 
@@ -93,6 +97,7 @@ impl ErrorCode {
             ErrorCode::MethodNotSupported => "method_not_supported",
             ErrorCode::NodeNotFound => "node_not_found",
             ErrorCode::AdapterError => "adapter_error",
+            ErrorCode::ImageMismatch => "image_mismatch",
         }
     }
 }
@@ -195,6 +200,7 @@ mod tests {
             (MethodNotSupported, 2),
             (NodeNotFound, 1),
             (AdapterError, 1),
+            (ImageMismatch, 6),
         ];
         assert_eq!(table.len(), ErrorCode::ALL.len());
         for (c, e) in table {

@@ -1,4 +1,5 @@
 pub mod args;
+pub mod compare;
 pub mod error;
 pub mod inspect;
 pub mod launch;
@@ -131,6 +132,21 @@ fn dispatch(cli: &Cli, ctx: &Ctx) -> Result<Map<String, Value>, CliError> {
             m.insert("protocol".into(), json!(PROTOCOL_VERSION));
             Ok(m)
         }
+        Command::Compare {
+            expected,
+            actual,
+            threshold,
+            max_diff_pixels,
+            mask,
+            diff,
+        } => compare::run(&compare::Opts {
+            expected,
+            actual,
+            threshold: *threshold,
+            max_diff_pixels: *max_diff_pixels,
+            masks: mask,
+            diff: diff.as_deref(),
+        }),
         Command::Windows => lifecycle::call_session(ctx, "windows", json!({})),
         Command::Screenshot { output, window } => {
             let output = output.as_deref().map(absolute).transpose()?;
@@ -144,12 +160,20 @@ fn dispatch(cli: &Cli, ctx: &Ctx) -> Result<Map<String, Value>, CliError> {
             what: WaitCommand::Window { title },
         } => lifecycle::call_session(ctx, "wait_window", json!({"title": title})),
         Command::Wait {
-            what: WaitCommand::Stable { quiet_ms, window },
-        } => lifecycle::call_session(
-            ctx,
-            "wait_stable",
-            json!({"quiet_ms": quiet_ms, "window": window.map(|w| w.0)}),
-        ),
+            what:
+                WaitCommand::Stable {
+                    quiet_ms,
+                    window,
+                    mask,
+                },
+        } => {
+            let masks: Vec<Value> = mask.iter().map(crate::visual::diff::rect_json).collect();
+            lifecycle::call_session(
+                ctx,
+                "wait_stable",
+                json!({"quiet_ms": quiet_ms, "window": window.map(|w| w.0), "masks": masks}),
+            )
+        }
         Command::Wait {
             what: WaitCommand::Exit,
         } => lifecycle::call_session(ctx, "wait_exit", json!({})),
@@ -227,7 +251,8 @@ fn dispatch(cli: &Cli, ctx: &Ctx) -> Result<Map<String, Value>, CliError> {
 
 fn run_parsed(cli: Cli) -> Result<Map<String, Value>, CliError> {
     output::set_verbose(cli.verbose);
-    let name = if matches!(cli.command, Command::Version) {
+    // `version` and `compare` use no session: the name is not taken from the environment.
+    let name = if matches!(cli.command, Command::Version | Command::Compare { .. }) {
         session::DEFAULT_SESSION.to_string()
     } else {
         session::resolve_name(cli.session.as_deref())?

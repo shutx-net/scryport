@@ -29,6 +29,16 @@ impl Rect {
             height: (y1 - y0) as u32,
         })
     }
+
+    /// The part inside a `width` x `height` image at the origin, as `(x0, y0, x1, y1)` with
+    /// `x1`, `y1` exclusive; `None` when it is empty. Safe for any coordinates and sizes.
+    pub fn clip_to_size(&self, width: u32, height: u32) -> Option<(u32, u32, u32, u32)> {
+        let x0 = i64::from(self.x).max(0);
+        let y0 = i64::from(self.y).max(0);
+        let x1 = (i64::from(self.x) + i64::from(self.width)).min(i64::from(width));
+        let y1 = (i64::from(self.y) + i64::from(self.height)).min(i64::from(height));
+        (x1 > x0 && y1 > y0).then_some((x0 as u32, y0 as u32, x1 as u32, y1 as u32))
+    }
 }
 
 /// Opaque RGBA8 image, row-major, 4 bytes per pixel.
@@ -161,20 +171,61 @@ pub fn capture(x: &X, rect: Rect) -> Result<Image, CliError> {
 }
 
 /// Hash of the colour content of `rect` (FNV-1a over the pixels' colour bits), without the
-/// conversion to RGBA: `wait stable` samples every few milliseconds.
-pub fn capture_hash(x: &X, rect: Rect) -> Result<u64, CliError> {
+/// conversion to RGBA: `wait stable` samples every few milliseconds. Pixels inside `masks`
+/// (relative to `rect`'s top-left) are left out; without masks the hash is the plain one.
+pub fn capture_hash(x: &X, rect: Rect, masks: &[Rect]) -> Result<u64, CliError> {
     let raw = fetch(x, rect)?;
     let m = raw.masks;
-    Ok(hash_pixels(
+    Ok(hash_pixels_masked(
         &raw.data,
+        rect.width,
         raw.little_endian,
         m.red | m.green | m.blue,
+        masks,
     ))
 }
 
 fn hash_pixels(data: &[u8], little_endian: bool, colour_bits: u32) -> u64 {
     let mut h: u64 = 0xcbf29ce484222325;
     for &b in data.as_chunks::<4>().0 {
+        let p = if little_endian {
+            u32::from_le_bytes(b)
+        } else {
+            u32::from_be_bytes(b)
+        };
+        h ^= u64::from(p & colour_bits);
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+/// Like [`hash_pixels`] for rows of `width` pixels, skipping the pixels inside `masks`. Equal to
+/// `hash_pixels` when `masks` is empty (or lies outside the image).
+fn hash_pixels_masked(
+    data: &[u8],
+    width: u32,
+    little_endian: bool,
+    colour_bits: u32,
+    masks: &[Rect],
+) -> u64 {
+    let width = width as usize;
+    let height = (data.len() / 4).checked_div(width).unwrap_or(0);
+    let clipped: Vec<_> = masks
+        .iter()
+        .filter_map(|m| m.clip_to_size(width as u32, height as u32))
+        .collect();
+    if clipped.is_empty() {
+        return hash_pixels(data, little_endian, colour_bits);
+    }
+    let mut h: u64 = 0xcbf29ce484222325;
+    for (i, &b) in data.as_chunks::<4>().0.iter().enumerate() {
+        let (px, py) = ((i % width) as u32, (i / width) as u32);
+        if clipped
+            .iter()
+            .any(|&(x0, y0, x1, y1)| (x0..x1).contains(&px) && (y0..y1).contains(&py))
+        {
+            continue;
+        }
         let p = if little_endian {
             u32::from_le_bytes(b)
         } else {
@@ -283,6 +334,81 @@ mod tests {
             hash_pixels(&b, true, 0xFFFFFF)
         );
         assert_eq!(hash_pixels(&[], true, 0xFFFFFF), 0xcbf29ce484222325);
+    }
+
+    #[test]
+    fn masked_hash_equals_plain_hash_without_masks_and_ignores_masked_pixels() {
+        // 3x2 pixels, little endian BGRX
+        let px = |v: u8| [v, v, v, 0];
+        let mut data = Vec::new();
+        for v in 1..=6u8 {
+            data.extend_from_slice(&px(v));
+        }
+        let plain = hash_pixels(&data, true, 0xFFFFFF);
+        assert_eq!(hash_pixels_masked(&data, 3, true, 0xFFFFFF, &[]), plain);
+        let outside = Rect {
+            x: 10,
+            y: 10,
+            width: 2,
+            height: 2,
+        };
+        assert_eq!(
+            hash_pixels_masked(&data, 3, true, 0xFFFFFF, &[outside]),
+            plain
+        );
+        // mask the pixel at (1, 0), which is 2
+        let mask = [Rect {
+            x: 1,
+            y: 0,
+            width: 1,
+            height: 1,
+        }];
+        let masked = hash_pixels_masked(&data, 3, true, 0xFFFFFF, &mask);
+        assert_ne!(masked, plain);
+        let mut inside = data.clone();
+        inside[4] = 99;
+        assert_eq!(
+            hash_pixels_masked(&inside, 3, true, 0xFFFFFF, &mask),
+            masked
+        );
+        let mut outside_change = data.clone();
+        outside_change[0] = 99;
+        assert_ne!(
+            hash_pixels_masked(&outside_change, 3, true, 0xFFFFFF, &mask),
+            masked
+        );
+        // a mask that hangs over the edge only covers the inside
+        let wide = [Rect {
+            x: 2,
+            y: 1,
+            width: 50,
+            height: 50,
+        }];
+        let mut last = data.clone();
+        last[20] = 99;
+        assert_eq!(
+            hash_pixels_masked(&last, 3, true, 0xFFFFFF, &wide),
+            hash_pixels_masked(&data, 3, true, 0xFFFFFF, &wide)
+        );
+    }
+
+    #[test]
+    fn clip_to_size_is_safe_for_extreme_values() {
+        let r = |x, y, width, height| Rect {
+            x,
+            y,
+            width,
+            height,
+        };
+        assert_eq!(r(1, 1, 2, 2).clip_to_size(10, 10), Some((1, 1, 3, 3)));
+        assert_eq!(r(8, 8, 100, 100).clip_to_size(10, 10), Some((8, 8, 10, 10)));
+        assert_eq!(r(-5, -5, 7, 7).clip_to_size(10, 10), Some((0, 0, 2, 2)));
+        assert_eq!(r(10, 0, 1, 1).clip_to_size(10, 10), None);
+        assert_eq!(r(i32::MAX, 0, u32::MAX, 1).clip_to_size(10, 10), None);
+        assert_eq!(
+            r(0, 0, u32::MAX, u32::MAX).clip_to_size(10, 10),
+            Some((0, 0, 10, 10))
+        );
     }
 
     #[test]
