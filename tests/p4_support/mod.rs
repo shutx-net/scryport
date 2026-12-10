@@ -15,11 +15,42 @@ use serde_json::Value;
 use std::collections::VecDeque;
 use std::io::{BufRead, Read, Write};
 use std::os::unix::process::ExitStatusExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
+use std::sync::Once;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
+
+/// Path of a program of the `scryport-c-fixture` package (`scryport-c-fixture`,
+/// `scryport-c-fixture-noadapter` or `scryport-c-adapter-test`): next to the scryport binary,
+/// built on demand with `cargo build -p scryport-c-fixture` when it is missing (the container
+/// job builds it beforehand with `cargo build --workspace`).
+pub fn c_bin(name: &str) -> PathBuf {
+    static BUILD: Once = Once::new();
+    let path = Path::new(env!("CARGO_BIN_EXE_scryport"))
+        .parent()
+        .unwrap()
+        .join(name);
+    if !path.exists() {
+        BUILD.call_once(|| {
+            let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+            let status = Command::new(cargo)
+                .args(["build", "-p", "scryport-c-fixture"])
+                .status();
+            assert!(
+                status.is_ok_and(|s| s.success()),
+                "cargo build -p scryport-c-fixture failed"
+            );
+        });
+    }
+    assert!(
+        path.exists(),
+        "{} not found; build it with `cargo build -p scryport-c-fixture`",
+        path.display()
+    );
+    path
+}
 
 /// Exit code required by phase4 §8.2 (and phases 1 to 3) for an `error.code`.
 pub fn p4_exit_code_for(code: &str) -> i32 {

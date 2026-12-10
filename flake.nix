@@ -117,6 +117,7 @@
               rustfmt
               rust-analyzer
               xorg-server
+              libx11
               xkbcomp
               xkeyboard-config
               mesa
