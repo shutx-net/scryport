@@ -155,7 +155,7 @@ static CATALOGUE: [Tool; 26] = [
     Tool {
         name: "launch",
         title: "Launch application",
-        description: "Create a session and start the application. Same as `scryport launch -- COMMAND...`.",
+        description: "Create a session and start the application. By default it returns when the application's first window is visible; it does not wait for the Debug Adapter (use wait_adapter). Same as `scryport launch -- COMMAND...`.",
         command: &["launch"],
         session: true,
         read_only: false,
@@ -180,7 +180,7 @@ static CATALOGUE: [Tool; 26] = [
                 "no_wait",
                 Kind::Bool,
                 To::Flag("no-wait"),
-                "Return as soon as the application process has started",
+                "Return as soon as the application process has started, without waiting for its first window (use wait_window)",
             ),
             Arg::new(
                 "replace",
@@ -288,7 +288,7 @@ static CATALOGUE: [Tool; 26] = [
     Tool {
         name: "move",
         title: "Move pointer",
-        description: "Move the pointer to screen coordinates. Same as `scryport move X Y`.",
+        description: "Move the pointer to screen coordinates, or to coordinates relative to the window when window is given. Same as `scryport move X Y`.",
         command: &["move"],
         session: true,
         read_only: false,
@@ -301,7 +301,7 @@ static CATALOGUE: [Tool; 26] = [
     Tool {
         name: "click",
         title: "Click",
-        description: "Click at screen coordinates. Same as `scryport click X Y`.",
+        description: "Click at screen coordinates, or at coordinates relative to the window when window is given. To click a node found by inspect_tree, use the centre of its screen_bounds without window. Same as `scryport click X Y`.",
         command: &["click"],
         session: true,
         read_only: false,
@@ -322,7 +322,7 @@ static CATALOGUE: [Tool; 26] = [
     Tool {
         name: "drag",
         title: "Drag",
-        description: "Drag from one point to another. Same as `scryport drag X1 Y1 X2 Y2`.",
+        description: "Drag from one point to another, in screen coordinates (relative to the window when window is given). Same as `scryport drag X1 Y1 X2 Y2`.",
         command: &["drag"],
         session: true,
         read_only: false,
@@ -361,7 +361,7 @@ static CATALOGUE: [Tool; 26] = [
                 "at",
                 Kind::Point,
                 To::Flag("at"),
-                "Pointer position {x, y} to scroll at",
+                "Pointer position {x, y} to scroll at, in screen coordinates (relative to the window when window is given)",
             ),
             WINDOW,
         ],
@@ -461,7 +461,7 @@ static CATALOGUE: [Tool; 26] = [
         args: &[flag_int(
             "count",
             "count",
-            "Frames to wait for, 1 to 600, counted after the one that receives the request (default: 3)",
+            "Number of frames to wait for, 1 to 600 (default: 3). The frame in progress when the request arrives is not counted, so the wait is at least this many frames",
             1,
         )],
     },
@@ -486,7 +486,7 @@ static CATALOGUE: [Tool; 26] = [
     Tool {
         name: "inspect_tree",
         title: "Inspect scene tree",
-        description: "List scene nodes (pre-order) with their window and screen bounds. Same as `scryport inspect tree`.",
+        description: "List scene nodes (pre-order) with their bounds (relative to the application window) and screen_bounds (screen coordinates, the ones click, move and drag take when no window is given). Same as `scryport inspect tree`.",
         command: &["inspect", "tree"],
         session: true,
         read_only: false,

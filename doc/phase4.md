@@ -4,7 +4,7 @@
 >
 > [init-plan.md](./init-plan.md) の Phase 4（Extension）のうち、MCP サーバー、C ABI の Debug Adapter、Phase 3 の積み残しの解消を実装可能な粒度まで具体化する。Wayland と他の OS は扱わない（P4-D1）。
 > [phase1.md](./phase1.md)、[phase2.md](./phase2.md)、[phase3.md](./phase3.md) の仕様と規約（出力形式、終了コード、期限、後始末、静的検査）を前提とし、本書で変更しない事項はそれらに従う。既存の仕様を変えるのは、`test` の中断の扱いとエラーコード `interrupted` の追加（§7.1、§8.2）、シナリオの読み込み時の検査（§7.2）、アーティファクトの保護（§7.3）、起動のパニック時のセッションの所有（§7.4）、`mcp` の標準出力の例外（§5.2、§8.3）だけである。
-> M1〜M5 の実装で決めたこと、仕様の文面から変えたこと、最終レビューの修正は §2.1 に記し、本文も実装に合わせて直した。P4-A1〜P4-A10 のローカルでの確認の結果は §11.1 に記録した。P4-A11（CI）と P4-A12（任意の試行）の結果は、PR の CI の後に §11 へ記録する。
+> M1〜M5 の実装で決めたこと、仕様の文面から変えたこと、最終レビューの修正は §2.1 に記し、本文も実装に合わせて直した。P4-A1〜P4-A10 のローカルでの確認の結果は §11.1 に記録した。P4-A11（CI）と P4-A12（任意の試行）の結果は §11.2 に記録した。
 > 決定事項と受け入れ基準の番号は、Phase 1〜3 と区別するため `P4-` を付ける。
 
 ## 1. 到達目標
@@ -530,6 +530,52 @@ Phase 1 §4.3 の規約に、次の例外を加える。例外は `#[expect(...,
 - C の Adapter: 未送信のデータが 64 MiB を超えたときに接続を捨てること、60 区間の窓からの古い区間の押し出し、それ自体が 16 MiB を超えるエラー応答を捨てること。ほかに、割り当ての失敗の経路、`SOCK_CLOEXEC` と `SOCK_NONBLOCK` がないときの `fcntl` の代替、閉じた相手への送信、`SO_NOSIGPIPE` の分岐もテストしていない（Odin の単体テストは内部の手続きでこれらに届くが、C の Adapter はヘッダの公開 API 以外をすべて `static` にしている）
 - 小数点がコンマのロケールの検査は、開発シェルでは飛ばされる（Nix のビルドでは実行する）
 
+### 11.2 CI の結果と試行の記録（P4-A11、P4-A12）
+
+P4-A11 の結果（2026-12-10）:
+
+- PR #8（ドラフト）の先頭 9a486c3（フェーズ 1〜7 と 9）に対する GitHub Actions の実行 48527126484（`pull_request`）は成功した。この PR の CI の実行はこの 1 回だけで、PR の途中で失敗した実行はない。
+- 必須ジョブ `test`（ジョブ 149084692498）は成功した。`nix flake check -L` が `scryport-c-adapter` をビルドして検査し（`scryport_test: 33 tests passed (2276 checks)`。小数点がコンマのロケールの検査も実行された。`scryport_off_test: ok (7 checks)`）、`cargo test --workspace` が `tests/c_adapter.rs`（3 テスト）、`tests/mcp.rs`（10 テスト）、`tests/scenario_safety.rs`（6 テスト）を含めて合格した。
+- 必須ジョブ `container`（ジョブ 149084693178）は成功した。ubuntu のコンテナで 21 個のテスト実行ファイルが `test result: ok` になり、`c_adapter`（3 passed）を含んでいた。
+- 任意ジョブ `raylib-odin`（`continue-on-error`、ジョブ 149084693120）は成功した。ログの実際のテスト結果は、raylib_adapter 6 passed、raylib_odin 1 passed、raylib_visual 1 passed（失敗 0）だった。
+- P4-A11 は満たした。この文書を書いた後のコミットで走る CI は、ここには記録しない（PR の説明に記す）。
+
+P4-A12 の試行結果（2026-12-10）:
+
+条件:
+
+- クライアントは Claude Code 2.1.332。`nix develop` の中（Xvfb を PATH に置くため）で、リポジトリの外の空のディレクトリから `claude -p --strict-mcp-config --mcp-config <設定> --allowedTools 'mcp__scryport__*' --output-format json --model sonnet` を実行した。実際に使われたモデルは claude-sonnet-5-5（JSON 出力の `modelUsage`）。利用者の承認を得て、利用者のアカウントのトークンで実行した。
+- サーバーは 9a486c3 からビルドした `scryport --verbose mcp`（標準エラーをログに追記）。
+- エージェントは scryport の MCP ツールだけを使えた（Read も Bash もない）ので、手順書は読めず、ツール名、説明、スキーマとサーバーの `instructions` だけを頼りにした。
+- 課題: 「scryport の MCP ツールだけで、スクリーンショットを撮らず見ずに、`scryport-c-fixture` を 800x600 のディスプレイでセッション `trial` に起動し、ラベル `green` の箱をクリックして選択し、アプリケーション自身の状態で選択されたことを確かめ、セッションを止め、選択されたノードの id と根拠を報告し、ツールや説明で困ったことを挙げる」。
+
+| 項目 | 結果 |
+| --- | --- |
+| 成否 | 成功。選択されたノードは `box-1`（ラベル `green`）。`inspect_state` が `selected: null, clicks: 0` から `selected: "box-1", clicks: 1` に変わり、`inspect_node box-1` の `props.selected` が true だった。セッションは `stopped: true` で止まり、その後の `scryport sessions` は `[]` だった |
+| クライアントが使った MCP の版 | 2026-07-28（サーバーのログで、`server/discover`、`tools/list`、すべての `tools/call` が版 2026-07-28。`initialize` はなし） |
+| 要求の数（サーバーのログ） | `server/discover` 1、`tools/list` 1、`tools/call` 9 |
+| ツール呼び出し | `launch`（800x600、セッション `trial`）、`wait_adapter`、`inspect_tree`、`inspect_state`、`click`（250, 240。`box-1` の `screen_bounds` x=190 y=180 120x120 の中心）、`wait_frames`、`inspect_state`、`inspect_node box-1`、`stop` の 9 回 |
+| 画像の閲覧 | 0 |
+| トークン（JSON 出力の `usage`） | 入力 20、キャッシュ作成 18,769、キャッシュ読み取り 243,298、出力 1,889（うち思考 299）、合計 263,976。クライアントが報告した費用は 0.118 USD |
+| 所要時間 | 19.0 秒（`duration_ms` 18,984）。クライアントの起動を含む実時間は約 25 秒 |
+| エージェントのターン数 | 11 |
+| 再試行、エラー | なし。`isError` を返したツールはなかった |
+
+手順:
+
+- 1 回の `claude -p` の実行である。エージェントは `launch` の後に `wait_adapter` を呼び、`inspect_tree` で全ノードを取り、`inspect_state` で初期の状態を確かめ、`box-1` の `screen_bounds` の中心をクリックし、`wait_frames` の後に `inspect_state` と `inspect_node` で選択を確かめ、`stop` で止めた。
+
+所見:
+
+- P4-A12 は満たした。手順書を読まないエージェントが、ツールの説明だけを頼りに、画像を見ずに、ラベルで指定した箱を選択し、アプリケーションの状態で確かめて、セッションを残さなかった。
+- 試行は 1 回だけで、モデルは 1 つ（claude-sonnet-5-5）である。実クライアントが旧版の `initialize` を使う経路は、この試行でも使われていない。
+- エージェントが挙げた困りごとと、対応は次のとおり。
+  1. ツールのスキーマが最初は読み込まれておらず、先に取得した。これはクライアントが MCP ツールのスキーマの読み込みを遅らせる動作で、scryport の問題ではない。対応なし。
+  2. `click` が座標しか取らず、`screen_bounds` から中心を計算した。ノードの id によるクリックがあれば不要になる。`click --node` は §3.2 のとおり見送っているので、この PR では変えない。
+  3. `launch` が既定で何を待つのかが説明になく、念のため `wait_adapter` を呼んだ。`launch` と `no_wait` の説明に、既定では最初のウィンドウが見えるまで待ち、Debug Adapter は待たないこと、`no_wait` はウィンドウを待たないことを加え（`src/mcp/tools.rs`）、`doc/mcp.md` §4 にも書いた。
+  4. `click` の説明が、`window` を指定しないときに使う座標が `screen_bounds` であることを言っていなかった。`move`、`click`、`drag`、`scroll` の `at` の説明に、画面の座標であり `window` があれば窓の相対であることを加え、`click` には `inspect_tree` のノードは `screen_bounds` の中心を `window` なしで使うことを、`inspect_tree` には `bounds` が窓の相対で `screen_bounds` が画面の座標であることを加えた。`doc/mcp.md` §4 の説明と `tools/list` の例の `click` の説明も同じ文面にした。
+  5. `wait_frames` の `count` の説明「counted after the one that receives the request」が読みにくかった。「Number of frames to wait for, 1 to 600 (default: 3). The frame in progress when the request arrives is not counted, so the wait is at least this many frames」に改めた。
+
 ## 12. 実装順序
 
 ### M1 — Phase 3 の積み残し
@@ -571,7 +617,6 @@ Phase 1 §4.3 の規約に、次の例外を加える。例外は `#[expect(...,
 | MCP の Streamable HTTP の転送 | リモートで使う要望があれば検討する。認可の設計が要る |
 | C の Adapter の配布（パッケージ管理、共有ライブラリ） | リポジトリ公開前（Phase 2 §13 の Adapter の配布方法と同じ） |
 | Zig、Rust などの言語別の薄いラッパー | 利用者の要望があれば検討する |
-| P4-A11（CI の必須ジョブでの合格）と P4-A12（任意の MCP クライアントの試行）の結果 | PR の CI の後に §11 へ記録する（フェーズ 8） |
 | §11.1 の「通していない経路」（SIGKILL への切り替え、標準出力の書き込みの失敗、C の Adapter の 64 MiB と窓の押し出しなど）のテスト | 時計や相手を差し替えられる形にしてから加える。必要になったときに検討する |
 | 取り消した `launch` が残しうるセッション | `launch` の中断を CLI で扱うかは、要望があれば検討する（今は `sessions` と `stop`。§3.2、§5.9） |
 | C の Adapter の要求解析器のメモリ（行の最大約 36 倍。§2.1 I-35） | 巨大な行を送る相手を想定する利用の要望があれば、解析の方式を見直す |
