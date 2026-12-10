@@ -218,21 +218,34 @@ fn hash_pixels_masked(
         return hash_pixels(data, little_endian, colour_bits);
     }
     let mut h: u64 = 0xcbf29ce484222325;
-    for (i, &b) in data.as_chunks::<4>().0.iter().enumerate() {
-        let (px, py) = ((i % width) as u32, (i / width) as u32);
-        if clipped
-            .iter()
-            .any(|&(x0, y0, x1, y1)| (x0..x1).contains(&px) && (y0..y1).contains(&py))
-        {
-            continue;
+    let pixels = data.as_chunks::<4>().0;
+    // The x-intervals masked on the current row, sorted and merged. They are rebuilt once per row,
+    // so the inner loop only walks unmasked runs and never tests a mask per pixel.
+    let mut spans: Vec<(usize, usize)> = Vec::with_capacity(clipped.len());
+    for (y, row) in pixels.chunks(width).enumerate() {
+        spans.clear();
+        spans.extend(
+            clipped
+                .iter()
+                .filter(|&&(_, y0, _, y1)| (y0 as usize..y1 as usize).contains(&y))
+                .map(|&(x0, _, x1, _)| (x0 as usize, x1 as usize)),
+        );
+        spans.sort_unstable();
+        let mut from = 0;
+        for &(x0, x1) in spans.iter().chain(std::iter::once(&(row.len(), row.len()))) {
+            if x0 > from {
+                for &b in &row[from..x0.min(row.len())] {
+                    let p = if little_endian {
+                        u32::from_le_bytes(b)
+                    } else {
+                        u32::from_be_bytes(b)
+                    };
+                    h ^= u64::from(p & colour_bits);
+                    h = h.wrapping_mul(0x100000001b3);
+                }
+            }
+            from = from.max(x1);
         }
-        let p = if little_endian {
-            u32::from_le_bytes(b)
-        } else {
-            u32::from_be_bytes(b)
-        };
-        h ^= u64::from(p & colour_bits);
-        h = h.wrapping_mul(0x100000001b3);
     }
     h
 }
@@ -390,6 +403,59 @@ mod tests {
             hash_pixels_masked(&last, 3, true, 0xFFFFFF, &wide),
             hash_pixels_masked(&data, 3, true, 0xFFFFFF, &wide)
         );
+    }
+
+    /// The per-pixel definition of the masked hash, which the row-based code must reproduce.
+    fn naive_masked_hash(data: &[u8], width: u32, masks: &[Rect]) -> u64 {
+        let height = (data.len() / 4) as u32 / width;
+        let clipped: Vec<_> = masks
+            .iter()
+            .filter_map(|m| m.clip_to_size(width, height))
+            .collect();
+        let mut h: u64 = 0xcbf29ce484222325;
+        for (i, b) in data.as_chunks::<4>().0.iter().enumerate() {
+            let (x, y) = (i as u32 % width, i as u32 / width);
+            if clipped
+                .iter()
+                .any(|&(x0, y0, x1, y1)| (x0..x1).contains(&x) && (y0..y1).contains(&y))
+            {
+                continue;
+            }
+            h ^= u64::from(u32::from_le_bytes(*b) & 0xFFFFFF);
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        h
+    }
+
+    #[test]
+    fn masked_hash_matches_the_per_pixel_definition_for_overlapping_masks() {
+        let (w, h) = (13u32, 9u32);
+        let mut data = Vec::new();
+        for i in 0..w * h {
+            data.extend_from_slice(&[(i * 7) as u8, (i * 3) as u8, i as u8, 0]);
+        }
+        let r = |x, y, width, height| Rect {
+            x,
+            y,
+            width,
+            height,
+        };
+        let sets: Vec<Vec<Rect>> = vec![
+            vec![r(2, 1, 4, 3)],
+            // overlapping and touching intervals on the same rows, given out of order
+            vec![r(8, 0, 3, 9), r(1, 2, 5, 4), r(4, 3, 6, 2), r(6, 3, 1, 1)],
+            // hanging over every edge, and fully outside
+            vec![r(-3, -3, 6, 6), r(10, 7, 50, 50), r(100, 100, 5, 5)],
+            // the whole image
+            vec![r(0, 0, 13, 9)],
+        ];
+        for masks in sets {
+            assert_eq!(
+                hash_pixels_masked(&data, w, true, 0xFFFFFF, &masks),
+                naive_masked_hash(&data, w, &masks),
+                "{masks:?}"
+            );
+        }
     }
 
     #[test]
