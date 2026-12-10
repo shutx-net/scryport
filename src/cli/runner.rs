@@ -14,6 +14,8 @@ use crate::visual::image::load_png;
 use crate::x11::capture::{self, Image};
 use clap::Parser;
 use serde_json::{Map, Value, json};
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -46,6 +48,18 @@ struct RunEnv<'a> {
     baselines: Option<&'a Path>,
     update: bool,
     deadline: Deadline,
+    /// The baselines that an update run has written or confirmed so far, by resolved path
+    /// (doc/phase3.md §2.1 I-21). Always empty without `--update-baselines`.
+    known: RefCell<HashMap<PathBuf, KnownBaseline>>,
+}
+
+/// A baseline that this run has already settled, and who settled it.
+struct KnownBaseline {
+    /// What the baseline file holds.
+    image: Image,
+    scenario: String,
+    /// The index of the `expect_screenshot` step.
+    step: usize,
 }
 
 /// What one step needs besides its action.
@@ -232,6 +246,7 @@ pub fn run(
         baselines: baselines.as_deref(),
         update: o.update,
         deadline,
+        known: RefCell::new(HashMap::new()),
     };
     let pid = std::process::id();
 
@@ -336,34 +351,48 @@ fn resolve_baseline(written: &Path, baselines: Option<&Path>, scenario_file: &Pa
     }
 }
 
-/// `p` with `.` and `..` resolved lexically and the part that exists resolved through symlinks,
-/// so that two spellings of one place compare equal.
-fn resolve_lenient(p: &Path) -> PathBuf {
+/// `p` with the part that exists resolved through symlinks and the rest resolved lexically, so
+/// that two spellings of one place compare equal.
+///
+/// The longest existing prefix is canonicalised first, so a `..` that follows a symlink goes to
+/// the parent of the link's target, as the system would resolve it. Only what is below that
+/// prefix (which does not exist, so cannot hold a link) is resolved lexically.
+pub(super) fn resolve_lenient(p: &Path) -> PathBuf {
+    // A `..` below a missing part can bring the path back to a symlink (`missing/../link/x`), so
+    // go on until the result no longer changes.
+    let mut cur = resolve_once(p);
+    for _ in 0..16 {
+        let next = resolve_once(&cur);
+        if next == cur {
+            break;
+        }
+        cur = next;
+    }
+    cur
+}
+
+fn resolve_once(p: &Path) -> PathBuf {
     use std::path::Component;
-    let mut norm = PathBuf::new();
-    for c in p.components() {
-        match c {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                norm.pop();
+    let comps: Vec<Component> = p.components().collect();
+    let below = |mut acc: PathBuf, rest: &[Component]| {
+        for c in rest {
+            match c {
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    acc.pop();
+                }
+                other => acc.push(other),
             }
-            other => norm.push(other),
+        }
+        acc
+    };
+    for n in (1..=comps.len()).rev() {
+        let prefix: PathBuf = comps[..n].iter().collect();
+        if let Ok(real) = prefix.canonicalize() {
+            return below(real, &comps[n..]);
         }
     }
-    let mut tail: Vec<std::ffi::OsString> = Vec::new();
-    let mut cur = norm.clone();
-    loop {
-        if let Ok(real) = cur.canonicalize() {
-            return tail.iter().rev().fold(real, |acc, c| acc.join(c));
-        }
-        match (cur.file_name().map(ToOwned::to_owned), cur.parent()) {
-            (Some(name), Some(parent)) => {
-                tail.push(name);
-                cur = parent.to_path_buf();
-            }
-            _ => return norm,
-        }
-    }
+    below(PathBuf::new(), &comps)
 }
 
 /// Make the artifacts directory ready (doc/phase3.md §6.7) and return its absolute path.
@@ -465,72 +494,119 @@ fn prepare_artifacts(
     Ok(dir)
 }
 
+/// What a scenario's work needs to know.
+struct Setup<'a> {
+    sc: &'a Scenario,
+    session: &'a str,
+    /// `<artifacts>/<name>`.
+    dir: &'a Path,
+    paths: &'a SessionPaths,
+    env: &'a RunEnv<'a>,
+}
+
+/// What the work of a scenario leaves behind. It lives outside the work itself, so that it is
+/// still there when the work panics.
+struct Work {
+    p: Progress,
+    /// This run started the session, so it must stop it and may copy its logs. False until
+    /// `launch` has succeeded (or panicked); a failed `launch` has cleaned up after itself.
+    owned: bool,
+    updated: Vec<PathBuf>,
+    /// The step and action that are being run: what a panic is blamed on.
+    at: (Option<usize>, &'static str),
+}
+
 fn run_scenario(sc: &Scenario, session: &str, artifacts: &Path, env: &RunEnv) -> Outcome {
+    let paths = SessionPaths::new(&sessions_root(), session);
+    run_scenario_with(
+        sc,
+        session,
+        artifacts,
+        env,
+        &paths,
+        scenario_work,
+        |paths| lifecycle::stop_session(paths, STOP_TIMEOUT_MS).map(|_| ()),
+    )
+}
+
+/// Run `work` (a panic in it is caught: the scenario becomes an `internal` error and the run goes
+/// on), then collect the logs and call `stop` for a session this run started, whatever happened.
+fn run_scenario_with(
+    sc: &Scenario,
+    session: &str,
+    artifacts: &Path,
+    env: &RunEnv,
+    paths: &SessionPaths,
+    work: impl FnOnce(&Setup, &mut Work),
+    stop: impl FnOnce(&SessionPaths) -> Result<(), CliError>,
+) -> Outcome {
     let deadline = env.deadline;
     let started = Instant::now();
     let dir = artifacts.join(&sc.name);
-    let paths = SessionPaths::new(&sessions_root(), session);
-    let mut p = Progress {
-        status: Status::Passed,
-        steps: 0,
-        failure: None,
+    let mut w = Work {
+        p: Progress {
+            status: Status::Passed,
+            steps: 0,
+            failure: None,
+        },
+        owned: false,
+        updated: Vec::new(),
+        at: (None, "launch"),
     };
-    let mut owned = false;
-    let mut updated: Vec<PathBuf> = Vec::new();
-    'work: {
-        if let Err(e) = std::fs::create_dir_all(&dir) {
-            let e = CliError::internal(format!("cannot create {}: {e}", dir.display()));
-            p.fail(None, "launch", e);
-            break 'work;
-        }
-        // Never touch a session that this run did not start.
-        if paths.dir.exists() && !matches!(stale::classify(&paths), Liveness::Stale(_)) {
-            let e = CliError::new(
-                ErrorCode::SessionExists,
-                format!("session '{session}' already exists"),
-            )
-            .hint("choose another --session, or stop that session first");
-            p.fail(None, "launch", e);
-            break 'work;
-        }
-        owned = true;
-        if let Err(e) = launch(sc, session, deadline) {
-            p.fail(None, "launch", e);
-            break 'work;
-        }
-        for (i, step) in sc.steps.iter().enumerate() {
-            let action = step.action.name();
-            if deadline.exhausted() {
-                p.fail(Some(i), action, deadline.error());
-                break 'work;
-            }
-            p.steps = i + 1;
-            let st = StepCtx {
-                session,
-                dir: &dir,
-                scenario: sc,
-                run: env,
-            };
-            if let Err(e) = exec_step(&step.action, i, &st, &mut updated) {
-                p.fail(Some(i), action, e);
-                break 'work;
-            }
-        }
+    let setup = Setup {
+        sc,
+        session,
+        dir: &dir,
+        paths,
+        env,
+    };
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(&setup, &mut w)));
+    let panicked = caught.is_err();
+    if let Err(payload) = caught {
+        let what = payload
+            .downcast_ref::<&str>()
+            .map(|s| (*s).to_string())
+            .or_else(|| payload.downcast_ref::<String>().cloned())
+            .unwrap_or_default();
+        let (step, action) = w.at;
+        w.p.fail(
+            step,
+            action,
+            CliError::internal(format!("internal panic: {what}")),
+        );
     }
+    let Work {
+        mut p,
+        owned,
+        updated,
+        ..
+    } = w;
+    // The run deadline cut this scenario short (doc/phase3.md §6.8): whatever it had found so far
+    // is not to be trusted, a mismatch in a retry window that was truncated least of all.
     let deadline_hit = p.status != Status::Passed && deadline.exhausted();
-    if p.status != Status::Passed {
-        copy_logs(&paths, &dir);
+    if deadline_hit
+        && !panicked
+        && let Some(f) = p.failure.as_mut()
+        && f.error.code != ErrorCode::Timeout
+    {
+        let cut = f.error.to_json()["error"].clone();
+        f.error = deadline.error().details(json!({
+            "timeout_ms": deadline.total_ms,
+            "cut_short": cut,
+        }));
+        p.status = Status::Error;
     }
+    // Never touch a session that this run did not start.
     if owned {
-        match lifecycle::stop_session(&paths, STOP_TIMEOUT_MS) {
-            Ok(_) => {}
-            Err(e) if e.code == ErrorCode::SessionNotFound => {}
-            Err(e) => {
-                if p.status == Status::Passed {
-                    p.fail(None, "stop", e);
-                    copy_logs(&paths, &dir);
-                }
-            }
+        if p.status != Status::Passed {
+            copy_logs(paths, &dir);
+        }
+        if let Err(e) = stop(paths)
+            && e.code != ErrorCode::SessionNotFound
+            && p.status == Status::Passed
+        {
+            p.fail(None, "stop", e);
+            copy_logs(paths, &dir);
         }
     }
     Outcome {
@@ -543,6 +619,57 @@ fn run_scenario(sc: &Scenario, session: &str, artifacts: &Path, env: &RunEnv) ->
         artifacts: dir,
         failure: p.failure,
         deadline_hit,
+    }
+}
+
+/// Start the session of a scenario and run its steps.
+fn scenario_work(s: &Setup, w: &mut Work) {
+    let (sc, session, dir, deadline) = (s.sc, s.session, s.dir, s.env.deadline);
+    if let Err(e) = std::fs::create_dir_all(dir) {
+        let e = CliError::internal(format!("cannot create {}: {e}", dir.display()));
+        w.p.fail(None, "launch", e);
+        return;
+    }
+    if s.paths.dir.exists() && !matches!(stale::classify(s.paths), Liveness::Stale(_)) {
+        let e = CliError::new(
+            ErrorCode::SessionExists,
+            format!("session '{session}' already exists"),
+        )
+        .hint("choose another --session, or stop that session first");
+        w.p.fail(None, "launch", e);
+        return;
+    }
+    // The session is ours once `launch` has started it. A `launch` that fails cleans up after
+    // itself (doc/phase1.md; every failure path of src/cli/launch.rs removes the session), and
+    // when it fails with `session_exists` the session of that name belongs to somebody else (a
+    // race with the check above): neither stopping it nor copying its logs is ours to do. Only a
+    // panic inside `launch` can leave a half-started session of ours behind.
+    match launch(sc, session, deadline) {
+        Ok(()) => w.owned = true,
+        Err(f) => {
+            w.owned = f.panicked;
+            w.p.fail(None, "launch", f.error);
+            return;
+        }
+    }
+    for (i, step) in sc.steps.iter().enumerate() {
+        let action = step.action.name();
+        w.at = (Some(i), action);
+        if deadline.exhausted() {
+            w.p.fail(Some(i), action, deadline.error());
+            return;
+        }
+        w.p.steps = i + 1;
+        let st = StepCtx {
+            session,
+            dir,
+            scenario: sc,
+            run: s.env,
+        };
+        if let Err(e) = exec_step(&step.action, i, &st, &mut w.updated) {
+            w.p.fail(Some(i), action, e);
+            return;
+        }
     }
 }
 
@@ -587,16 +714,32 @@ fn step_ctx(cli: &Cli, session: &str, deadline: Deadline) -> Ctx {
     }
 }
 
-fn launch(sc: &Scenario, session: &str, deadline: Deadline) -> Result<(), CliError> {
+/// Why `launch` failed, and whether it panicked (then it may not have cleaned up).
+struct LaunchFailure {
+    error: CliError,
+    panicked: bool,
+}
+
+fn launch(sc: &Scenario, session: &str, deadline: Deadline) -> Result<(), LaunchFailure> {
+    let failed = |error| LaunchFailure {
+        error,
+        panicked: false,
+    };
     let mut argv: Vec<String> = vec!["launch".into()];
     for (k, v) in TEST_ENV {
         argv.push("--env".into());
         argv.push(format!("{k}={v}"));
     }
     argv.extend(sc.launch.iter().cloned());
-    let cli = parse_cli(&argv)?;
+    let cli = parse_cli(&argv).map_err(failed)?;
     let ctx = step_ctx(&cli, session, deadline);
-    dispatch_guarded(&cli, &ctx).map(|_| ())
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| dispatch(&cli, &ctx))) {
+        Ok(r) => r.map(|_| ()).map_err(failed),
+        Err(_) => Err(LaunchFailure {
+            error: CliError::internal("internal panic"),
+            panicked: true,
+        }),
+    }
 }
 
 /// Relative output paths of `screenshot` and `inspect` land in the scenario's directory.
@@ -780,6 +923,41 @@ fn screenshot_mismatch(
     err
 }
 
+/// The `image_mismatch` error of a step in an update run that shows another screen than an
+/// earlier step did for the same baseline file: `details.reason` is `baseline_conflict` and
+/// `details.set_by` names the step and the scenario that settled the baseline. The other details
+/// are those of [`screenshot_mismatch`].
+fn baseline_conflict(
+    paths: &ShotPaths,
+    prev: &KnownBaseline,
+    c: &Comparison,
+    opts: &diff::Options,
+    diff: Option<&Path>,
+) -> CliError {
+    let e = screenshot_mismatch(paths, c, opts, diff);
+    let mut details = match e.details {
+        Some(Value::Object(d)) => d,
+        _ => Map::new(),
+    };
+    details.insert("reason".into(), json!("baseline_conflict"));
+    details.insert(
+        "set_by".into(),
+        json!({"scenario": prev.scenario, "step": prev.step}),
+    );
+    CliError::new(
+        ErrorCode::ImageMismatch,
+        format!(
+            "the baseline {} was already set in this run by step {} of scenario '{}', and this step shows a different screen ({})",
+            paths.baseline.display(),
+            prev.step,
+            prev.scenario,
+            e.message
+        ),
+    )
+    .hint("one baseline file holds one screen: give this step a baseline file of its own, or make the steps show the same screen")
+    .details(Value::Object(details))
+}
+
 /// `expect_screenshot` (doc/phase3.md §6.5).
 fn expect_screenshot(
     shot: &Shot,
@@ -817,21 +995,50 @@ fn expect_screenshot(
         let Some(actual) = settle_and_capture()? else {
             return Err(never_stable(shot, budget_ms));
         };
-        let write = if paths.baseline.exists() {
-            let base = load_png(&paths.baseline)?;
-            !diff::compare(&base, &actual, &shot.opts).matches(&shot.opts)
-        } else {
-            true
-        };
-        if write {
-            if let Some(parent) = paths.baseline.parent() {
-                std::fs::create_dir_all(parent).map_err(|e| io_error("create", parent, &e))?;
+        // A baseline that an earlier step of this run has settled is not written again: this
+        // step must show the same screen (doc/phase3.md §2.1 I-21).
+        let key = resolve_lenient(&paths.baseline);
+        if let Some(prev) = st.run.known.borrow().get(&key) {
+            let c = diff::compare(&prev.image, &actual, &shot.opts);
+            if c.matches(&shot.opts) {
+                let _ = std::fs::remove_file(&paths.actual);
+                return Ok(());
             }
-            std::fs::copy(&paths.actual, &paths.baseline)
-                .map_err(|e| io_error("write", &paths.baseline, &e))?;
-            updated.push(paths.baseline.clone());
+            std::fs::copy(&paths.baseline, &paths.expected)
+                .map_err(|e| io_error("write", &paths.expected, &e))?;
+            let mut written = None;
+            if let Some(img) = diff::diff_image(&prev.image, &actual, &shot.opts) {
+                capture::write_png(&paths.diff, &img)?;
+                written = Some(paths.diff.as_path());
+            }
+            return Err(baseline_conflict(&paths, prev, &c, &shot.opts, written));
         }
+        let existing = if paths.baseline.exists() {
+            Some(load_png(&paths.baseline)?)
+        } else {
+            None
+        };
+        let image = match existing {
+            Some(base) if diff::compare(&base, &actual, &shot.opts).matches(&shot.opts) => base,
+            _ => {
+                if let Some(parent) = paths.baseline.parent() {
+                    std::fs::create_dir_all(parent).map_err(|e| io_error("create", parent, &e))?;
+                }
+                std::fs::copy(&paths.actual, &paths.baseline)
+                    .map_err(|e| io_error("write", &paths.baseline, &e))?;
+                updated.push(paths.baseline.clone());
+                actual
+            }
+        };
         let _ = std::fs::remove_file(&paths.actual);
+        st.run.known.borrow_mut().insert(
+            key,
+            KnownBaseline {
+                image,
+                scenario: st.scenario.name.clone(),
+                step: index,
+            },
+        );
         return Ok(());
     }
 
@@ -1167,6 +1374,44 @@ mod tests {
     }
 
     #[test]
+    fn resolve_lenient_resolves_dotdot_after_a_symlink_through_the_target() {
+        // /t/link -> /t/real/sub, so /t/link/../art is /t/real/art, not /t/art
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("real/sub")).unwrap();
+        std::os::unix::fs::symlink(root.join("real/sub"), root.join("link")).unwrap();
+        assert_eq!(
+            resolve_lenient(&root.join("link/../art/x.png")),
+            root.join("real/art/x.png")
+        );
+        // below a part that does not exist yet the rest is lexical
+        assert_eq!(
+            resolve_lenient(&root.join("link/../new/deeper/../x.png")),
+            root.join("real/new/x.png")
+        );
+        assert_eq!(
+            resolve_lenient(&root.join("missing/../real/./sub")),
+            root.join("real/sub")
+        );
+        // a `..` below a missing part that lands on the link
+        assert_eq!(
+            resolve_lenient(&root.join("missing/../link/x.png")),
+            root.join("real/sub/x.png")
+        );
+        // and the protection that rests on it: this baseline is inside the artifacts directory
+        let art = root.join("real/art");
+        prepare_artifacts(&art, &[], None).unwrap();
+        std::fs::write(art.join("keep.png"), "x").unwrap();
+        let sneaky = scenario_with_baseline(
+            root.join("scen/a.json"),
+            root.join("link/../art/x.png").to_str().unwrap(),
+        );
+        let err = prepare_artifacts(&art, &[sneaky], None).unwrap_err();
+        assert_eq!(err.code, ErrorCode::Usage);
+        assert!(art.join("keep.png").is_file());
+    }
+
+    #[test]
     fn relative_outputs_resolve_into_the_scenario_directory() {
         let dir = Path::new("/art/s");
         let cli =
@@ -1224,5 +1469,157 @@ mod tests {
             CliError::new(ErrorCode::AppStartFailed, "m"),
         );
         assert_eq!(p.status, Status::Error);
+    }
+
+    /// Run a scenario `s` whose work is `work`; the second value says whether `stop` was called.
+    fn run_with(
+        t: &Path,
+        deadline_ms: u64,
+        work: impl FnOnce(&Setup, &mut Work),
+    ) -> (Outcome, bool) {
+        let env = RunEnv {
+            baselines: None,
+            update: false,
+            deadline: Deadline::after_ms(deadline_ms),
+            known: RefCell::new(HashMap::new()),
+        };
+        let sc = scenario_in(t.join("s.json"));
+        let paths = SessionPaths::new(&t.join("sessions"), "sess");
+        let stopped = std::cell::Cell::new(false);
+        let out = run_scenario_with(&sc, "sess", &t.join("art"), &env, &paths, work, |_| {
+            stopped.set(true);
+            Ok(())
+        });
+        (out, stopped.get())
+    }
+
+    fn code_of(o: &Outcome) -> ErrorCode {
+        o.failure.as_ref().unwrap().error.code
+    }
+
+    #[test]
+    fn a_panic_ends_the_scenario_with_an_internal_error_and_still_stops_the_session() {
+        let t = tempfile::tempdir().unwrap();
+        let (out, stopped) = run_with(t.path(), 60_000, |_, w| {
+            w.owned = true;
+            w.at = (Some(2), "run");
+            w.p.steps = 3;
+            panic!("boom");
+        });
+        assert!(stopped, "the session this run started must be stopped");
+        assert_eq!(out.status, Status::Error);
+        assert_eq!(out.steps, 3);
+        let f = out.failure.as_ref().unwrap();
+        assert_eq!((f.step, f.action), (Some(2), "run"));
+        assert_eq!(f.error.code, ErrorCode::Internal);
+        assert!(f.error.message.contains("boom"), "{}", f.error.message);
+        // the run goes on: the next scenario is run as usual
+        let (next, _) = run_with(t.path(), 60_000, |_, w| w.owned = true);
+        assert_eq!(next.status, Status::Passed);
+    }
+
+    #[test]
+    fn a_session_this_run_did_not_start_is_neither_stopped_nor_read() {
+        let t = tempfile::tempdir().unwrap();
+        let log = |s: &Setup| {
+            std::fs::create_dir_all(&s.paths.dir).unwrap();
+            std::fs::create_dir_all(s.dir).unwrap();
+            std::fs::write(s.paths.dir.join("app.stdout.log"), "someone else's output").unwrap();
+        };
+        let session_exists = || CliError::new(ErrorCode::SessionExists, "taken");
+        let (out, stopped) = run_with(t.path(), 60_000, |s, w| {
+            log(s);
+            // `launch` lost the race for the session name
+            w.owned = false;
+            w.p.fail(None, "launch", session_exists());
+        });
+        assert!(!stopped);
+        assert_eq!(out.status, Status::Error);
+        assert_eq!(code_of(&out), ErrorCode::SessionExists);
+        assert!(!out.artifacts.join("app.stdout.log").exists());
+        // a session of ours that did not pass has its logs copied, then is stopped
+        let (out, stopped) = run_with(t.path(), 60_000, |s, w| {
+            log(s);
+            w.owned = true;
+            w.p.fail(
+                None,
+                "launch",
+                CliError::new(ErrorCode::AppStartFailed, "x"),
+            );
+        });
+        assert!(stopped);
+        assert!(out.artifacts.join("app.stdout.log").is_file());
+    }
+
+    #[test]
+    fn a_scenario_cut_short_by_the_run_deadline_is_a_timeout_error() {
+        let t = tempfile::tempdir().unwrap();
+        let mismatch = || CliError::new(ErrorCode::ImageMismatch, "7 pixels differ");
+        // the deadline is gone and the screenshot did not match: not trustworthy
+        let (out, stopped) = run_with(t.path(), 0, |_, w| {
+            w.owned = true;
+            w.p.steps = 1;
+            w.p.fail(Some(0), "expect_screenshot", mismatch());
+        });
+        assert!(stopped);
+        assert!(out.deadline_hit);
+        assert_eq!(out.status, Status::Error);
+        let f = out.failure.as_ref().unwrap();
+        assert_eq!((f.step, f.action), (Some(0), "expect_screenshot"));
+        assert_eq!(f.error.code, ErrorCode::Timeout);
+        let d = f.error.details.as_ref().unwrap();
+        assert_eq!(d["timeout_ms"], 0);
+        assert_eq!(d["cut_short"]["code"], "image_mismatch");
+        assert_eq!(d["cut_short"]["message"], "7 pixels differ");
+        // with time left the mismatch stays a failure
+        let (out, _) = run_with(t.path(), 60_000, |_, w| {
+            w.p.fail(Some(0), "expect_screenshot", mismatch());
+        });
+        assert!(!out.deadline_hit);
+        assert_eq!(out.status, Status::Failed);
+        assert_eq!(code_of(&out), ErrorCode::ImageMismatch);
+        // a scenario that passed is not touched by the deadline
+        let (out, _) = run_with(t.path(), 0, |_, _| {});
+        assert!(!out.deadline_hit);
+        assert_eq!(out.status, Status::Passed);
+        // a timeout stays as it is
+        let (out, _) = run_with(t.path(), 0, |_, w| {
+            w.p.fail(Some(1), "run", CliError::new(ErrorCode::Timeout, "slow"));
+        });
+        assert_eq!(out.failure.as_ref().unwrap().error.message, "slow");
+    }
+
+    #[test]
+    fn a_conflict_error_says_who_set_the_baseline() {
+        let paths = ShotPaths::new(PathBuf::from("/b/shared.png"), Path::new("/art/s"), 3);
+        let prev = KnownBaseline {
+            image: Image {
+                width: 1,
+                height: 1,
+                rgba: vec![0, 0, 0, 255],
+            },
+            scenario: "first".into(),
+            step: 1,
+        };
+        let opts = diff::Options::default();
+        let now = Image {
+            width: 1,
+            height: 1,
+            rgba: vec![9, 0, 0, 255],
+        };
+        let c = diff::compare(&prev.image, &now, &opts);
+        let e = baseline_conflict(&paths, &prev, &c, &opts, None);
+        assert_eq!(e.code, ErrorCode::ImageMismatch);
+        assert!(
+            e.message.contains("step 1 of scenario 'first'"),
+            "{}",
+            e.message
+        );
+        let d = e.details.unwrap();
+        assert_eq!(d["reason"], "baseline_conflict");
+        assert_eq!(d["set_by"], json!({"scenario": "first", "step": 1}));
+        assert_eq!(d["baseline"], "/b/shared.png");
+        assert_eq!(d["diff_pixels"], 1);
+        assert_eq!(d["actual"], "/art/s/3-shared.actual.png");
     }
 }

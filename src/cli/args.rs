@@ -268,7 +268,8 @@ pub enum WaitCommand {
         quiet_ms: u64,
         #[arg(long, value_parser = parse_window_id)]
         window: Option<WindowId>,
-        /// Rectangle that is ignored (repeatable); relative to the window with --window
+        /// Rectangle that is ignored (repeatable); with --window, relative to the top-left of the
+        /// captured part of the window (the `origin` of `screenshot --window`)
         #[arg(long = "mask", value_name = "X,Y,W,H", value_parser = parse_mask, allow_hyphen_values = true)]
         mask: Vec<Rect>,
     },

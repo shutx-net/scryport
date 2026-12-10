@@ -49,15 +49,15 @@ AI コーディングエージェントと CI が、CLI だけで次の作業を
 | I-2 | マスクの値の検査 | `--mask` は `X,Y` が 0 以上、`W,H` が 1 以上で、いずれも `i32::MAX` 以下。値が `-` で始まっても clap の引数として受け取り（`allow_hyphen_values`）、不正値は `invalid mask` の `usage`（終了コード 2）になる。画像より大きいマスクや座標の大きいマスクも、整数のあふれなく切り詰めて扱う（`Rect::clip_to_size`。ハッシュと比較で共有） | `--mask -1,0,1,1` が読みにくい clap のエラーにならないようにする。ハッシュと比較でマスクの扱いを一致させる |
 | I-3 | `compare` の結果 | `compare` はセッションを使わず、`SCRYPORT_SESSION` も見ない。寸法が違うときの `details` は `reason`、`expected`、`actual`、`expected_size`、`actual_size`、`diff`（`null`）の順。`--diff` は、一致と判定されても delta が 0 でない画素があれば書き、成功の `diff` にそのパスが入る。不一致のエラーの `diff` は、ファイルを書いた場合だけパスになる | §5.4 の条件（delta が 0 でない画素の有無）をそのまま実装した |
 | I-4 | `max_delta` の例 | echo の (100, 100) のクリックの前後で、`max_delta` は 225（9×9 のマーカー、81 画素）。§7.2 と §7.3 の例の 226 を直した | 実測値 |
-| I-5 | シナリオの検証の追加 | (a) `wait window --title` の正規表現がコンパイルできなければ、実行前に `usage`（Pointer は `/steps/<i>/run`）。(b) 1 つのステップに `run`、`expect_screenshot`、`sleep_ms` を 2 つ以上書けない。(c) `mask`、`threshold`、`max_diff_pixels`、`stable_ms`、`timeout_ms` は `expect_screenshot` のステップだけに、`expect` は `run` のステップだけに書ける（誤りの Pointer は `/steps/<i>/<キー>`）。(d) `note` は検査するが、保存も実行もしない | すべての誤りを何かを起動する前に見つけるという保証（§6.4 の 1）と、打ち間違いを黙って無視しないという規則（§6.3）を保つ。`test` は `run_parsed` の正規表現の検査を通らないので、(a) が要る |
-| I-6 | 既存のセッションへの配慮 | セッションの名前（`--session` か `test-<pid>-<n>`）のディレクトリがあり、`starting` か `live` なら、そのシナリオは `launch` の `session_exists` で `error` とし、`stop` は呼ばない。停止は `launch` を試みた後だけ行う | 自分が起動していないセッション（`--session` に、動いている対話的なセッションを指定した場合など）を `test` が止めない（P3-D7） |
-| I-7 | アーティファクトの安全規則 | §6.7 の目印の規則に加え、次の場合は何も消さずに `usage`（`details.path`）を返す。(a) `--baselines`、または解決した `expect_screenshot` のベースラインの場所（絶対パス、`--baselines` の下、シナリオのファイルの隣）が、アーティファクトのディレクトリの中にある。新しい空のディレクトリでも拒否する（次の実行で消えるため）。(b) 目印のあるアーティファクトのディレクトリの中に、実行するシナリオのファイルがある。パスの比較は、`.` と `..` を字句で解決し、存在する部分のシンボリックリンクを解決してから行う | アーティファクトのディレクトリを空にする処理が、ベースラインやシナリオを消せないようにする。目印の規則だけでは防げない |
-| I-8 | 全体の期限の扱い | 期限はシナリオの読み込みと検証、アーティファクトの準備の後に数え始める。残りが 1 ms 未満なら期限切れとみなす。シナリオを始める前なら、そのシナリオと後続を `skipped` にし、ステップの前なら、そのシナリオを `timeout` の `error` にする。`sleep_ms` が残りより長ければ、残りだけ眠って `timeout` にする。最上位の `timeout`（終了コード 4）は、合格しなかったシナリオが期限切れの状態で終わったか、`skipped` のシナリオがある場合に返す。停止は期限に関わらず 5000 ms で行う | §6.8 の文面を具体化した |
+| I-5 | シナリオの検証の追加 | (a) `wait window --title` の正規表現がコンパイルできなければ、実行前に `usage`（Pointer は `/steps/<i>/run`）。(b) 1 つのステップに `run`、`expect_screenshot`、`sleep_ms` を 2 つ以上書けない。(c) `mask`、`threshold`、`max_diff_pixels`、`stable_ms`、`timeout_ms` は `expect_screenshot` のステップだけに、`expect` は `run` のステップだけに書ける（誤りの Pointer は `/steps/<i>/<キー>`）。(d) `note` は検査するが、保存も実行もしない。(e) `mask` の矩形に `x`、`y`、`width`、`height` 以外のキーがあれば、誤り（Pointer は `/steps/<i>/mask/<j>/<キー>`）。supervisor の `wait_stable` の `masks` は、同じ読み取りの関数を使うが、未知のキーを無視したままにする（CLI は 4 つのキーしか送らず、将来の CLI の拡張を古い supervisor が拒まないようにするため）。(f) `expect_screenshot` は `timeout_ms` が `stable_ms` より大きくなければ誤り（既定値を補ってから比べる。Pointer は `/steps/<i>/timeout_ms`）。静止した画面でも `stable_ms` の間の静止を `timeout_ms` の中で確かめられず、必ず `timeout` になるため | すべての誤りを何かを起動する前に見つけるという保証（§6.4 の 1）と、打ち間違いを黙って無視しないという規則（§6.3）を保つ。`test` は `run_parsed` の正規表現の検査を通らないので、(a) が要る |
+| I-6 | 既存のセッションへの配慮 | セッションの名前（`--session` か `test-<pid>-<n>`）のディレクトリがあり、`starting` か `live` なら、そのシナリオは `launch` の `session_exists` で `error` とし、`stop` は呼ばず、ログもコピーしない。停止とログのコピーは、`launch` が成功した後（と、`launch` の処理がパニックした後）だけ行う。`launch` は、失敗したときに自分で後始末をする（`src/cli/launch.rs` のどの失敗経路もセッションを残さない）ので、失敗した `launch` の後は停止しない。特に、確かめた後で別のプロセスが同じ名前のセッションを作った競合で `launch` が `session_exists` を返す場合、そのセッションは自分のものではなく、止めることも、ログをコピーすることもしない | 自分が起動していないセッション（`--session` に、動いている対話的なセッションを指定した場合など）を `test` が止めない（P3-D7） |
+| I-7 | アーティファクトの安全規則 | §6.7 の目印の規則に加え、次の場合は何も消さずに `usage`（`details.path`）を返す。(a) `--baselines`、または解決した `expect_screenshot` のベースラインの場所（絶対パス、`--baselines` の下、シナリオのファイルの隣）が、アーティファクトのディレクトリの中にある。新しい空のディレクトリでも拒否する（次の実行で消えるため）。(b) 目印のあるアーティファクトのディレクトリの中に、実行するシナリオのファイルがある。パスの比較は、存在する最長の接頭辞をシンボリックリンクも含めて正規化し、その下の存在しない部分だけを字句で（`.` と `..` を）解決してから行う（シンボリックリンクの後の `..` は、リンク先の親を指す）。`launch` のプログラムと `--cwd` がアーティファクトのディレクトリの中にある場合は、検査の対象にしない | アーティファクトのディレクトリを空にする処理が、ベースラインやシナリオを消せないようにする。目印の規則だけでは防げない |
+| I-8 | 全体の期限の扱い | 期限はシナリオの読み込みと検証、アーティファクトの準備の後に数え始める。残りが 1 ms 未満なら期限切れとみなす。シナリオを始める前なら、そのシナリオと後続を `skipped` にし、ステップの前なら、そのシナリオを `timeout` の `error` にする。`sleep_ms` が残りより長ければ、残りだけ眠って `timeout` にする。最上位の `timeout`（終了コード 4）は、合格しなかったシナリオが期限切れの状態で終わったか、`skipped` のシナリオがある場合に返す。合格しなかったシナリオが期限切れの状態で終わったときの扱いは I-22 による。停止は期限に関わらず 5000 ms で行う | §6.8 の文面を具体化した |
 | I-9 | `test` の `--timeout` | 既定は 600000 ms（全体の期限）。`test` と `compare` は、`SCRYPORT_SESSION` と `default` からセッション名を決めない。`--help` の `--timeout` の説明に `test` の既定値（600000）を加えた | 全体の期限なので、1 つのコマンドの期限（5000、10000）では足りない |
 | I-10 | 起動 | 起動の引数列は `launch --env LC_ALL=C.UTF-8 --env TZ=UTC <シナリオの launch>`。`Ctx` の期限は、`--timeout`（なければ 10000）と全体の残りの短い方。シナリオの `--env` が優先することを `TZ=Asia/Tokyo` で確かめた | P3-D10 |
 | I-11 | ログのコピー | 合格しなかったシナリオでは、停止の前にセッションディレクトリの `*.log`（`app.stdout.log`、`app.stderr.log`、`supervisor.log`、`xvfb.log`、あれば `adapter.log`）をシナリオのアーティファクトのディレクトリへコピーする。停止だけが失敗したときも、コピーする。`launch` が失敗した場合（`app_start_failed` など）は、セッションがないのでログはない | |
-| I-12 | `expect_screenshot` の 1 回の流れ | 1 回は、マスク付きの `wait_stable`（残り時間まで待つ）の後に撮影（画面全体、ウィンドウ指定なし、ポインタは動かさない）である。撮影の期限は、ステップの残り時間と 2000 ms の大きい方を、全体の残りで切り詰めた値とする（安定を確認した後の撮影を終わらせるため）。ステップの期限は `timeout_ms` と全体の残りの短い方である。安定を待って期限が来たとき、比べた撮影が 1 回以上あれば、最後の撮影の `image_mismatch` で終わり、なければ `timeout`（`error`）とする | §6.5 の 3 と 4 を具体化した。実測では、一致しないシナリオは `timeout_ms`（既定 5000 ms）まで繰り返してから `failed` になる |
-| I-13 | 更新の実行 | `--update-baselines` では、`wait_stable` と撮影を 1 回ずつ行い、ベースラインがないか、ステップの条件で比べて一致しないときだけ書く。一致するベースラインのバイト列は変えない。PNG として読めないベースラインは `usage` とし、上書きしない。echo-basic で click の位置を変えて更新すると、`clicked.png` のほかに `key.png` も更新される（キー入力の後もマーカーが残るため）。書いたパスは、後のステップが失敗した場合も `updated` に入る | 「一致したベースラインは書き換えない」（§6.5）の具体化。実測 |
+| I-12 | `expect_screenshot` の 1 回の流れ | 1 回は、マスク付きの `wait_stable`（残り時間まで待つ）の後に撮影（画面全体、ウィンドウ指定なし、ポインタは動かさない）である。撮影の期限は、ステップの残り時間と 2000 ms の大きい方を、全体の残りで切り詰めた値とする（安定を確認した後の撮影を終わらせるため）。ステップの期限は `timeout_ms` と全体の残りの短い方である。安定を待って期限が来たとき、比べた撮影が 1 回以上あれば、最後の撮影の `image_mismatch` で終わり、なければ `timeout`（`error`）とする。ただし、期限が `timeout_ms` ではなく全体の期限で尽きていたときは、`image_mismatch` も `timeout`（`error`）に変わる（I-22） | §6.5 の 3 と 4 を具体化した。実測では、一致しないシナリオは `timeout_ms`（既定 5000 ms）まで繰り返してから `failed` になる |
+| I-13 | 更新の実行 | `--update-baselines` では、`wait_stable` と撮影を 1 回ずつ行い、ベースラインがないか、ステップの条件で比べて一致しないときだけ書く。一致するベースラインのバイト列は変えない。PNG として読めないベースラインは `usage` とし、上書きしない。echo-basic で click の位置を変えて更新すると、`clicked.png` のほかに `key.png` も更新される（キー入力の後もマーカーが残るため）。書いたパスは、後のステップが失敗した場合も `updated` に入る。1 回の実行の中で同じベースラインを使う 2 つ目以降のステップは書かない（I-21） | 「一致したベースラインは書き換えない」（§6.5）の具体化。実測 |
 | I-14 | 不一致のアーティファクト | `<i>-<stem>.actual.png`、`.expected.png`（ベースラインのバイト列の写し）、`.diff.png`（寸法が同じで、delta が 0 でない画素があるとき）。合格と更新では `.actual.png` を残さない。`baseline_missing` では `.actual.png` だけが残る。`failure.error.details` の順序は `reason`、`baseline`、`actual`、`expected`、`diff`、`width`、`height`、`diff_pixels`、`max_delta`、`bbox`、`threshold`、`max_diff_pixels`（寸法の違いでは `expected_size`、`actual_size`）。`baseline_missing` の `details` は `{reason, baseline, actual}` | §6.7 と §7.3 の具体化 |
 | I-15 | 結果の JSON | `steps` は、開始したステップの数（失敗したステップを含む）で、`skipped` と起動の失敗では 0。`skipped` のシナリオのディレクトリは作らない。最上位のメッセージは `<failed> of <n> scenarios failed`、`<errors> of <n> scenarios could not be run to the end`、`the --timeout of <ms> ms for the whole run was reached (<skipped> of <n> scenarios were not run)`。ヒントは `report.json` とアーティファクトのディレクトリを示す。§7.3 の例の `hint` と `steps` を実装に合わせて直した | |
 | I-16 | `expect` が合わないときのメッセージ | `expect did not hold: "<pointer>" is <actual> (expected <expected>)` | |
@@ -65,6 +65,13 @@ AI コーディングエージェントと CI が、CLI だけで次の作業を
 | I-18 | CI | 必須ジョブ（`test`、`container`）で `tests/visual_regression.rs`（echo-basic の合格と、変えたシナリオの失敗の 2 つ）を実行し、`raylib-odin` ジョブで、無視指定の `tests/raylib_visual.rs` を実行する。環境変数 `SCRYPORT_TEST_ARTIFACTS` を `target/scryport-artifacts` に設定し（コンテナにも渡す）、失敗したときに `actions/upload-artifact@v7` で `scryport-artifacts-test`、`scryport-artifacts-container`、`scryport-artifacts-raylib-odin` として保存する。ベースライン（`tests/visual/echo-basic/{initial,clicked,key}.png`、`tests/visual/raylib-select/{initial,selected}.png`）は、dev shell で、fixture のディレクトリを `PATH` の先頭に置いて作った | §10.2 の具体化。`PATH` だけを書き換えると Xvfb が見つからない（`dependency_missing`） |
 | I-19 | 後始末 | M0 の測定用の探針（`tests/m0_repro.rs`、`ci/m0-container.sh`、`.github/workflows/m0-repro.yml`）は、結果を §13 に記録した後に削除した。いずれもリポジトリにコミットされたことはない | §13「測定用のコードと生データはリポジトリに含めない」 |
 | I-20 | M0 の結果の記録 | §13 の「M0 の結果」の本文は、M0 の後の更新で本文に入っておらず、欠けていた。M5 で補った | |
+| I-21 | 共有するベースライン（`baseline_conflict`） | `--update-baselines` の実行は、書いたか、一致を確かめたベースラインを、パス（`.`、`..`、シンボリックリンクを解決したもの）ごとに実行の間だけ覚える。同じベースラインを使う後のステップは、同じシナリオでも別のシナリオでも、書かずに、覚えている画像とそのステップの `threshold`、`max_diff_pixels`、`mask` で比べる。一致すれば合格（`updated` に入れない）。一致しなければ `image_mismatch` で失敗とし、`details.reason` は `baseline_conflict`、`details.set_by` は先にそのベースラインを決めたステップの `{scenario, step}` とする。それ以外の `details`（`baseline`、`actual`、`expected`、`diff`、測定値）と、`.actual.png`、`.expected.png`、`.diff.png` は通常の不一致と同じ。通常の実行は変えない（ベースラインは書かないので、不一致は通常どおり `pixels` か `size`） | 同じ画面を求めない 2 つのステップが 1 つのファイルを共有すると、更新の実行が後の画面でファイルを黙って上書きし、`ok: true` の次の通常の実行が失敗した（手順書は同じ相対パスでの共有を勧めている） |
+| I-22 | 全体の期限で打ち切られたシナリオ | シナリオのステップが終わったとき、合格しておらず、全体の期限が尽きていれば（残り 1 ms 未満）、そのシナリオは `error` とし、`failure.error` を `timeout` にする。元のエラーは `failure.error.details.cut_short`（`{code, message, ...}`）に残す。`step` と `action` は元のままにする。すでに `timeout` なら変えない。最上位は `timeout`（終了コード 4）のままで、`failed` のシナリオと `timeout` が混ざることはない | §6.8 は「実行中のシナリオをエラー（`timeout`）とする」と定めている。期限が打ち切った再試行の窓で見つけた不一致は信頼できず、6 が出るべき実際の不一致が 4 として報告されていた |
+| I-23 | 予約されたシナリオ名 | シナリオの名前は `report.json` と目印のファイル名 `.scryport-artifacts` にできない（`usage`、Pointer は `/name`。ファイル名から決まる名前も同じ）。どちらもアーティファクトのディレクトリの直下のエントリで、シナリオのディレクトリ `<DIR>/<name>` と衝突する。`.scryport-artifacts` は文字種の規則（先頭は英数字）でもすでに拒否される | `report.json` という名前のシナリオは、ディレクトリを作ってレポートを書けず、すべての結果を失った |
+| I-24 | パニック | シナリオの処理（起動からステップまで）のパニックは、そのシナリオだけを `error`（`internal`、`failure` の `step` と `action` はパニックしたステップ）にして、後始末（ログのコピーと、自分が起動したセッションの停止）をしてから、次のシナリオへ進む。ステップの中のコマンドの処理にあるパニックの捕捉（`internal`）は変えない | ステップのコマンド以外（比較、PNG の読み書き、ファイルの複製）でパニックすると、停止の処理を飛ばし、セッションがアイドルタイムアウトまで残った |
+| I-25 | `compare --diff` | `--diff` が `EXPECTED` か `ACTUAL` と同じファイルなら、何も書かずに `usage`（`details.reason` は `diff_is_input`）とする。同じファイルの判定は、パスを（存在する部分を）正規化して比べ、さらにハードリンクを（デバイスと i-node で）見る。`--diff` のファイルがまだなければ、親ディレクトリで比べる | 打ち間違いで、コミット済みのベースラインを差分画像で上書きした |
+| I-26 | `wait stable --window` のマスクの原点 | `--window` を併せたときのマスクの原点は、撮影する部分（画面で切り詰めたウィンドウ）の左上で、`screenshot --window` が `origin` で報告する位置と同じ。ウィンドウが画面の外にはみ出していなければ、ウィンドウの左上と同じ。ヘルプと手順書をこれに合わせた | 実装（§7.1 の記述と同じ）に対して、手順書とヘルプが「ウィンドウの左上」としていた |
+| I-27 | 中断された実行 | `test` はシグナルを扱わない。SIGINT や SIGTERM で終了すると、実行中のセッション（`test-<pid>-<n>`）がアイドルタイムアウト（既定 30 分）まで残りうる。手順書に、`sessions` で探して `stop` する方法を書いた | 中断のたびに止めるには、`signal-hook`（すでに依存にある）でシグナルを受け、実行中のセッションの停止と終了の処理を足す必要がある。範囲が広がるので、今回は文書だけにした。実装で扱うかは今後の課題 |
 
 ## 3. スコープ
 
@@ -185,7 +192,7 @@ doc/visual-testing.md     シナリオ形式と CI の手順（英語）
 | フィールド | 必須 | 意味 |
 | --- | --- | --- |
 | `scenario` | ○ | 形式の版。`1` だけを受け付ける |
-| `name` | | シナリオの名前。セッション名と同じ文字種（`[A-Za-z0-9][A-Za-z0-9_.-]{0,63}`）。省略するとファイル名から拡張子を除いたもの（文字種に合わなければ誤り）。アーティファクトのディレクトリ名に使うので、1 回の `test` の中で重複してはならない |
+| `name` | | シナリオの名前。セッション名と同じ文字種（`[A-Za-z0-9][A-Za-z0-9_.-]{0,63}`）。省略するとファイル名から拡張子を除いたもの（文字種に合わなければ誤り）。アーティファクトのディレクトリ名に使うので、1 回の `test` の中で重複してはならず、`report.json` にもできない（§2.1 I-23） |
 | `description` | | 説明。実行には使わない |
 | `launch` | ○ | `launch` の引数列。`--` とアプリのコマンドを含む。`--session`、`--replace`、`--verbose` は書けない |
 | `steps` | ○ | ステップの配列。空でもよい |
@@ -204,7 +211,7 @@ doc/visual-testing.md     シナリオ形式と CI の手順（英語）
 
 `run` のコマンドがエラーを返したら、そのステップはエラーとする（§6.4）。
 
-`expect_screenshot` の値の範囲: `threshold` は 0〜255、`max_diff_pixels` は 0 以上、`stable_ms` と `timeout_ms` は 1 以上。`mask` は矩形の配列で、各矩形の `x` と `y` は 0 以上、`width` と `height` は 1 以上の整数である。
+`expect_screenshot` の値の範囲: `threshold` は 0〜255、`max_diff_pixels` は 0 以上、`stable_ms` と `timeout_ms` は 1 以上。`mask` は矩形の配列で、各矩形の `x` と `y` は 0 以上、`width` と `height` は 1 以上の整数である（ほかのキーは誤り）。`timeout_ms` は `stable_ms` より大きくなければならない（既定値を補って比べる。§2.1 I-5）。
 
 ### 6.4 実行
 
@@ -242,7 +249,7 @@ doc/visual-testing.md     シナリオ形式と CI の手順（英語）
 
 `--update-baselines` を付けた実行:
 
-- 1 の後に撮影する。ベースラインがないか、比べて一致しない場合だけ、その撮影をベースラインとして書く（ディレクトリがなければ作る）。書いたパスは結果の `updated` に入る。一致したベースラインは書き換えない。
+- 1 の後に撮影する。ベースラインがないか、比べて一致しない場合だけ、その撮影をベースラインとして書く（ディレクトリがなければ作る）。書いたパスは結果の `updated` に入る。一致したベースラインは書き換えない。同じ実行の中で、先のステップが書いたか確かめたベースラインを後のステップが使うときは、書かずに先の画像と比べ、違えば `image_mismatch`（`baseline_conflict`）とする（§2.1 I-21）。
 - 安定しなかった場合は `timeout`（エラー）とする。
 
 ### 6.6 パスの解決
@@ -272,7 +279,7 @@ doc/visual-testing.md     シナリオ形式と CI の手順（英語）
 ### 6.8 期限
 
 - `test` の `--timeout`（既定 600000）は全体の期限である。各ステップの期限は、そのステップの期限（`run` はそのコマンドの既定値か `--timeout`、`expect_screenshot` は `timeout_ms`）と、全体の残り時間の短い方とする。
-- 全体の期限が過ぎたら、実行中のシナリオをエラー（`timeout`）とし、残りのシナリオを `skipped` にして、`timeout` を返す。
+- 全体の期限が過ぎたら、実行中のシナリオをエラー（`timeout`）とし、残りのシナリオを `skipped` にして、`timeout` を返す。合格せずに期限が尽きたシナリオは、不一致を見つけていても `error`（`timeout`）とする（§2.1 I-22）。
 - セッションの停止は期限の後でも行う。このため `test` は、停止にかかる時間（最大 5 秒）だけ `--timeout` を超えることがある。
 
 ## 7. CLI 仕様
@@ -285,12 +292,12 @@ Phase 1 §7 の共通規約に従う。
 | --- | --- |
 | `compare <EXPECTED> <ACTUAL> [--threshold N] [--max-diff-pixels N] [--mask X,Y,W,H]... [--diff PATH]` | 2 つの PNG を比べる。セッションを使わない |
 | `test <SCENARIO>... [--baselines DIR] [--artifacts DIR] [--update-baselines]` | シナリオを実行する。`SCENARIO` にディレクトリを渡すと、直下の `*.json` を名前順に実行する |
-| `wait stable [--quiet-ms N] [--window ID] [--mask X,Y,W,H]...` | マスクの外だけで画面の変化を判定する。`--window` と併せた場合、マスクの座標はそのウィンドウの切り出しの左上を原点とする |
+| `wait stable [--quiet-ms N] [--window ID] [--mask X,Y,W,H]...` | マスクの外だけで画面の変化を判定する。`--window` と併せた場合、マスクの座標はそのウィンドウの切り出しの左上（`screenshot --window` が `origin` で報告する位置）を原点とする（§2.1 I-26） |
 
 - `compare` の `EXPECTED` は基準の画像（ベースライン、または操作の前のスクリーンショット）、`ACTUAL` は比べる画像である。
 - `compare` で、ファイルがない、PNG として読めない、画素数の上限を超える場合は `usage` とする（`details.path`、`details.reason`）。`--diff` の親ディレクトリがない場合も `usage` とする。
 - `--threshold` は 0〜255、`--max-diff-pixels` は 0 以上。`--mask` の `X` と `Y` は 0 以上、`W` と `H` は 1 以上。
-- `--diff` は、差分画像を書く条件（§5.4）を満たしたときだけ書く。書かなかった場合、そのパスにある既存のファイルには触れない。
+- `--diff` は、差分画像を書く条件（§5.4）を満たしたときだけ書く。書かなかった場合、そのパスにある既存のファイルには触れない。`--diff` が `EXPECTED` か `ACTUAL` と同じファイルなら、何も書かずに `usage` とする（§2.1 I-25）。
 - `compare` と `test` は、セッション名を `SCRYPORT_SESSION` や `default` から決めない。`compare` はセッションを使わず、`test` は §6.4 の名前を使う。
 - `test` で、シナリオのファイルがない場合、ディレクトリに `*.json` がない場合は `usage` とする。
 

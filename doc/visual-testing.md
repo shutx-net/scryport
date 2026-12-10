@@ -25,7 +25,7 @@ scryport compare EXPECTED ACTUAL [--threshold 0] [--max-diff-pixels 0] [--mask X
 | `--threshold N` | A pixel differs when its largest channel difference (over R, G, B and A) is greater than N. 0 to 255, default 0 |
 | `--max-diff-pixels N` | The images match when at most N pixels differ. Default 0 |
 | `--mask X,Y,W,H` | A rectangle that is not compared, in image pixels from the top-left corner. X and Y are 0 or more, W and H are 1 or more. Repeatable. The part outside the image is ignored |
-| `--diff PATH` | Write an image of the differences. The directory of PATH must exist. Written only when at least one pixel differs at all (also when the difference is tolerated); an existing file is left alone otherwise |
+| `--diff PATH` | Write an image of the differences. The directory of PATH must exist, and PATH must not be `EXPECTED` or `ACTUAL` (the same file, also through a symlink, a hard link or `..`): that is a `usage` error and nothing is written. Written only when at least one pixel differs at all (also when the difference is tolerated); an existing file is left alone otherwise |
 
 Example: a screenshot before and after `click 100 100` on the echo fixture.
 
@@ -58,11 +58,11 @@ $ scryport compare before.png win.png
 
 (`win.png` was taken with `screenshot --window`.)
 
-**Errors.** A missing file, a file that is not a PNG, or an image over the pixel limit is a `usage` error (exit 2) with `details.path` and `details.reason` (`not_found`, `unreadable`, `decode` or `too_large`). So is a `--diff` path whose directory does not exist (`reason` `no_such_directory`).
+**Errors.** A missing file, a file that is not a PNG, or an image over the pixel limit is a `usage` error (exit 2) with `details.path` and `details.reason` (`not_found`, `unreadable`, `decode` or `too_large`). So is a `--diff` path whose directory does not exist (`reason` `no_such_directory`) and a `--diff` path that is one of the two inputs (`reason` `diff_is_input`; the diff image would overwrite it).
 
 **Diff image.** It has the size of the expected image. Pixels over the threshold are red, pixels that differ but within the threshold are yellow, masked pixels are blue, and matching pixels are light grey (a brightened copy of the expected image).
 
-**`wait stable --mask`.** Use the same rectangles to wait on a screen that is partly animated: `scryport wait stable --mask 0,0,640,480` ignores that rectangle. With the echo fixture started with `--animate` (it flips its window background every 50 ms):
+**`wait stable --mask`.** Use the same rectangles to wait on a screen that is partly animated: `scryport wait stable --mask 0,0,640,480` ignores that rectangle. With `--window`, the rectangle is relative to the top-left corner of the captured part of the window: the `origin` that `screenshot --window` reports (the window's own corner, unless the window hangs over the edge of the screen). With the echo fixture started with `--animate` (it flips its window background every 50 ms):
 
 ```
 $ scryport wait stable --timeout 1500
@@ -99,7 +99,7 @@ A scenario is a UTF-8 JSON file. This is `tests/visual/echo-basic.json` of this 
 | Field | Required | Meaning |
 | --- | --- | --- |
 | `scenario` | yes | The format version. Only `1` is accepted |
-| `name` | no | `[A-Za-z0-9][A-Za-z0-9_.-]{0,63}`. Defaults to the file name without its extension. It names the artifacts directory of the scenario, so it must be unique within one `test` run |
+| `name` | no | `[A-Za-z0-9][A-Za-z0-9_.-]{0,63}`. Defaults to the file name without its extension. It names the artifacts directory of the scenario, so it must be unique within one `test` run, and it cannot be `report.json` (a file of the artifacts directory; `usage`, pointer `/name`) |
 | `description` | no | Text for people; not used |
 | `launch` | yes | The arguments of `scryport launch`, including `--` and the application command. `--session`, `--replace` and `--verbose` are not allowed |
 | `steps` | yes | An array of steps (may be empty) |
@@ -145,24 +145,24 @@ The command in a `run` step is parsed exactly like on the command line, so anyth
 | Key | Meaning | Default |
 | --- | --- | --- |
 | `expect_screenshot` | Path of the baseline PNG (non-empty string) | |
-| `mask` | Array of `{x, y, width, height}` rectangles that are not compared and not considered when waiting for the screen to settle. `x`, `y` 0 or more, `width`, `height` 1 or more | none |
+| `mask` | Array of `{x, y, width, height}` rectangles that are not compared and not considered when waiting for the screen to settle. `x`, `y` 0 or more, `width`, `height` 1 or more. Any other key in a rectangle is an error | none |
 | `threshold` | 0 to 255, as in `compare` | 0 |
 | `max_diff_pixels` | 0 or more, as in `compare` | 0 |
 | `stable_ms` | How long the screen outside the masks must stay unchanged before it is captured. 1 or more | 300 |
-| `timeout_ms` | Deadline of the step. 1 or more | 5000 |
+| `timeout_ms` | Deadline of the step. Must be greater than `stable_ms` (the screen has to stay unchanged for `stable_ms` within `timeout_ms`; the defaults count), else the scenario is a `usage` error with the pointer of `timeout_ms` | 5000 |
 
 Procedure:
 
 1. Wait until the screen outside the masks has not changed for `stable_ms` (the same as `wait stable --mask`).
 2. Capture the whole screen (the pointer is not moved and is never in screenshots) and compare it with the baseline using the step's mask, threshold and max_diff_pixels.
 3. If it matches, the step passes. If not, go back to 1. The repetition covers an application that reacts to input a little late.
-4. When `timeout_ms` (or the rest of the whole run's deadline) is over: if at least one capture was compared, the step fails with `image_mismatch` for the last capture; if the screen never settled, the step is an error with `timeout` and a hint to mask the areas that keep changing.
+4. When `timeout_ms` is over: if at least one capture was compared, the step fails with `image_mismatch` for the last capture; if the screen never settled, the step is an error with `timeout` and a hint to mask the areas that keep changing. When it is the whole run's deadline that ran out instead, the step is always an error with `timeout` (the last mismatch is kept in `details.cut_short`, section 4.3).
 
 A failing screen therefore takes the whole `timeout_ms` to report (about 5 s by default). In a scenario that is expected to fail (for example a check that a changed scenario is caught), lower `timeout_ms` (say 1500) on its `expect_screenshot` steps to get the report sooner.
 
-With `--update-baselines` the procedure is shorter: wait for stability once, capture once, and write the capture as the baseline when the baseline is missing or does not match under the step's options. A baseline that already matches keeps its bytes. A baseline that exists but is not a readable PNG is a `usage` error and is not overwritten. Missing directories are created.
+With `--update-baselines` the procedure is shorter: wait for stability once, capture once, and write the capture as the baseline when the baseline is missing or does not match under the step's options. A baseline that already matches keeps its bytes. A baseline file is written at most once per run: when a later step of the same scenario, or of another scenario, names the same file, it is compared with what the earlier step settled and not written. If the screens differ, that step fails with `image_mismatch` and `details.reason` `baseline_conflict`; `details.set_by` is `{scenario, step}` of the step that settled the file, and the usual `actual`, `expected` and `diff` files are written. One file holds one screen: give such a step a baseline file of its own. A baseline that exists but is not a readable PNG is a `usage` error and is not overwritten. Missing directories are created.
 
-**Path resolution.** A relative baseline path is resolved against `--baselines DIR` if you gave it, else against the directory of the scenario file. An absolute path is used as it is. Scenarios in the same directory share a baseline by naming the same relative path (both use `"base/selected.png"`). `--baselines` is needed only to share one when the scenarios are in different directories.
+**Path resolution.** A relative baseline path is resolved against `--baselines DIR` if you gave it, else against the directory of the scenario file. An absolute path is used as it is. Scenarios in the same directory share a baseline by naming the same relative path (both use `"base/selected.png"`), provided they show the same screen there (see `baseline_conflict` above). `--baselines` is needed only to share one when the scenarios are in different directories.
 
 **Failures.** A screen that differs is an `image_mismatch` (the scenario is `failed`):
 
@@ -236,7 +236,7 @@ scryport test SCENARIO... [--baselines DIR] [--artifacts DIR] [--update-baseline
 | `--timeout MS` | Deadline of the whole run, default 600000. It may be exceeded by up to 5 s, which stopping a session can take |
 | `--session NAME` | The session name to use for every scenario. By default each scenario gets `test-<pid>-<n>` |
 
-Per scenario, `test` launches the application, runs the steps in order, stops at the first step that fails, copies the session logs to the artifacts when the scenario did not pass, and stops the session. It never touches a session it did not start: if the session name is taken by a running session, that scenario is an error (`session_exists`).
+Per scenario, `test` launches the application, runs the steps in order, stops at the first step that fails, copies the session logs to the artifacts when the scenario did not pass, and stops the session. It never touches a session it did not start: if the session name is taken by a running session, that scenario is an error (`session_exists`); that session is not stopped and its logs are not copied. A panic inside a scenario ends only that scenario (an `error` with `internal`); its session is stopped and the next scenario runs.
 
 All steps pass:
 
@@ -281,7 +281,7 @@ $ scryport test tests/visual/broken.json --artifacts out-broken
 
 ### 4.3 Deadlines
 
-The `--timeout` of `test` covers the whole run. Each step's deadline is the shorter of its own (the command's default or its `--timeout` for `run`, `timeout_ms` for `expect_screenshot`) and what is left of the whole run. When the whole run's deadline passes, the running scenario ends with `timeout`, the remaining scenarios are `skipped`, and `test` returns `timeout` (exit 4) whose `details` are the same result object.
+The `--timeout` of `test` covers the whole run. Each step's deadline is the shorter of its own (the command's default or its `--timeout` for `run`, `timeout_ms` for `expect_screenshot`) and what is left of the whole run. When the whole run's deadline passes, the running scenario ends with `timeout`, the remaining scenarios are `skipped`, and `test` returns `timeout` (exit 4) whose `details` are the same result object. A scenario that did not pass when the deadline was used up is always an `error` with `timeout`, never `failed`: a screen compared in a retry window that the deadline cut short is not trustworthy. What it found is kept in `failure.error.details.cut_short`. Raise `--timeout` to see the real result.
 
 ### 4.4 Artifacts
 
@@ -304,6 +304,18 @@ $ scryport test tests/visual/echo-click2.json --baselines tests/visual --artifac
 ```
 
 So keep the artifacts directory separate (for example `scryport-artifacts` or `target/scryport-artifacts`).
+
+### 4.5 Interrupted runs
+
+`test` does not catch signals. If it is killed (SIGINT from Ctrl-C, SIGTERM from a CI timeout), the session of the scenario that was running is left behind: the application, Xvfb and the supervisor keep running until the session's idle timeout (30 minutes by default) stops them. The sessions of `test` are named `test-<pid>-<n>` (`<pid>` is the process id of that `test`, `<n>` the number of the scenario, starting at 1), or the name you gave with `--session`. Find and stop them:
+
+```
+$ scryport sessions
+$ scryport stop --session test-12345-2
+$ scryport stop --all
+```
+
+`sessions` lists every session with its state; the ones whose name begins with `test-` are from `test`. `stop --all` also stops sessions that are not from `test`, so use it only when nothing else is running. A killed `test` also leaves the artifacts directory as it was: the next run clears it.
 
 ## 5. Baselines
 

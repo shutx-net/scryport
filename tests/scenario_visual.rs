@@ -380,6 +380,34 @@ fn a_changed_scenario_fails_with_artifacts_and_update_fixes_it() {
 }
 
 #[test]
+fn a_mismatch_cut_short_by_the_run_deadline_is_a_timeout_error() {
+    let t = T::new("vs14");
+    make_baselines(&t, "echo");
+    // the click moved, and the step may retry far longer than the whole run lasts
+    let f = t.scenario("echo", base_steps((200, 200), json!({"timeout_ms": 60000})));
+    let a = t.art("cut");
+    let r = t.test_b(&f, &a.path, &["--timeout", "4000"]);
+    assert_error(&r, "timeout", 4);
+    let res = result(&r);
+    assert_eq!(res["scenarios"][0]["status"], "error", "{}", r.json);
+    assert_eq!(
+        (res["failed"].as_u64(), res["errors"].as_u64()),
+        (Some(0), Some(1))
+    );
+    let f0 = failure(&r);
+    assert_eq!(f0["step"], 2);
+    assert_eq!(f0["action"], "expect_screenshot");
+    assert_eq!(f0["error"]["code"], "timeout");
+    // Usually the last compared capture is what the deadline cut short. When the deadline ends
+    // in the middle of a capture, that capture is itself the `timeout` and nothing was cut.
+    if let Some(cut) = f0["error"]["details"].get("cut_short") {
+        assert_eq!(cut["code"], "image_mismatch", "{}", r.json);
+        assert_eq!(cut["details"]["diff_pixels"], 162, "{}", r.json);
+    }
+    t.assert_clean();
+}
+
+#[test]
 fn a_missing_baseline_fails_and_is_not_created() {
     let t = T::new("vs4");
     let f = t.scenario("echo", json!([shot("nope/none.png", json!({}))]));
@@ -620,4 +648,124 @@ fn baselines_inside_the_artifacts_directory_are_refused() {
     assert_eq!(keep(&baseline), b"precious");
     // nothing was launched
     assert!(t.no_sessions());
+}
+
+#[test]
+fn an_update_run_does_not_overwrite_a_baseline_that_another_scenario_set() {
+    let t = T::new("vs12");
+    // two scenarios in the same directory, which share `shared.png` but show different screens
+    let a = t.scenario(
+        "a-click100",
+        json!([{"run": ["click", "100", "100"]}, shot("shared.png", json!({}))]),
+    );
+    let b = t.scenario(
+        "b-click200",
+        json!([
+            {"run": ["click", "200", "200"]},
+            shot("shared.png", json!({"timeout_ms": 1500}))
+        ]),
+    );
+    let art = t.art("shared");
+    let r = run(
+        &t.h,
+        &[
+            "test",
+            path_str(&a),
+            path_str(&b),
+            "--artifacts",
+            path_str(&art.path),
+            "--baselines",
+            path_str(&t.baselines()),
+            "--update-baselines",
+        ],
+    );
+    assert_error(&r, "test_failed", 6);
+    let res = result(&r);
+    assert_eq!(
+        (res["passed"].as_u64(), res["failed"].as_u64()),
+        (Some(1), Some(1))
+    );
+    // only the first scenario wrote it
+    assert_eq!(res["updated"], 1);
+    let shared = t.baselines().join("shared.png");
+    assert_eq!(res["scenarios"][0]["updated"], json!([path_str(&shared)]));
+    assert_eq!(res["scenarios"][1]["updated"], json!([]));
+    assert_eq!(res["scenarios"][1]["status"], "failed");
+    let f = &res["scenarios"][1]["failure"];
+    assert_eq!(
+        (f["step"].as_u64(), f["action"].as_str()),
+        (Some(1), Some("expect_screenshot"))
+    );
+    assert_eq!(f["error"]["code"], "image_mismatch");
+    let d = &f["error"]["details"];
+    assert_eq!(d["reason"], "baseline_conflict");
+    assert_eq!(d["set_by"], json!({"scenario": "a-click100", "step": 1}));
+    assert_eq!(d["baseline"], path_str(&shared));
+    assert_eq!(d["diff_pixels"], 162);
+    assert_eq!(
+        d["bbox"],
+        json!({"x": 96, "y": 96, "width": 109, "height": 109})
+    );
+    let dir = art.path.join("b-click200");
+    for n in [
+        "1-shared.actual.png",
+        "1-shared.expected.png",
+        "1-shared.diff.png",
+    ] {
+        assert!(dir.join(n).is_file(), "{n}");
+    }
+    // the baseline is still the first scenario's screen: it passes, the other one does not
+    let a1 = t.art("shared-a");
+    let r = t.test_b(&a, &a1.path, &[]);
+    assert!(r.ok(), "{}", r.json);
+    let a2 = t.art("shared-b");
+    let r = t.test_b(&b, &a2.path, &[]);
+    assert_error(&r, "test_failed", 6);
+    assert_eq!(failure(&r)["error"]["details"]["reason"], "pixels");
+    t.assert_clean();
+}
+
+#[test]
+fn a_baseline_used_twice_in_one_scenario_is_set_once_and_must_match_each_time() {
+    let t = T::new("vs13");
+    // the same screen twice (a key that changes nothing visible is not needed: no input at all)
+    let same = t.scenario(
+        "same",
+        json!([shot("same.png", json!({})), shot("same.png", json!({}))]),
+    );
+    let art = t.art("same");
+    let r = t.test_b(&same, &art.path, &["--update-baselines"]);
+    assert!(r.ok(), "{}", r.json);
+    assert_eq!(r.json["updated"], 1);
+    assert_eq!(
+        updated(&r),
+        [path_str(&t.baselines().join("same.png")).to_string()]
+    );
+    let a2 = t.art("same-replay");
+    assert!(t.test_b(&same, &a2.path, &[]).ok());
+
+    // a different screen the second time is a conflict that names the first step
+    let other = t.scenario(
+        "other",
+        json!([
+            shot("back.png", json!({})),
+            {"run": ["click", "100", "100"]},
+            shot("back.png", json!({}))
+        ]),
+    );
+    let a3 = t.art("conflict");
+    let r = t.test_b(&other, &a3.path, &["--update-baselines"]);
+    assert_error(&r, "test_failed", 6);
+    let f = failure(&r);
+    assert_eq!(f["step"], 2);
+    let d = &f["error"]["details"];
+    assert_eq!(d["reason"], "baseline_conflict");
+    assert_eq!(d["set_by"], json!({"scenario": "other", "step": 0}));
+    assert_eq!(result(&r)["updated"], 1);
+    assert_eq!(updated(&r).len(), 1);
+    // the file is the initial screen, as the first step wanted
+    let a4 = t.art("conflict-replay");
+    let first_only = t.scenario("first", json!([shot("back.png", json!({}))]));
+    assert!(t.test_b(&first_only, &a4.path, &[]).ok());
+    t.assert_clean();
 }

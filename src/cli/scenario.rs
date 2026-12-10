@@ -89,6 +89,8 @@ const STEP_KEYS: [&str; 10] = [
     "timeout_ms",
     "note",
 ];
+/// The keys of a mask rectangle.
+const MASK_KEYS: [&str; 4] = ["x", "y", "width", "height"];
 /// The keys that go only with `expect_screenshot`.
 const SCREENSHOT_KEYS: [&str; 5] = [
     "mask",
@@ -97,6 +99,10 @@ const SCREENSHOT_KEYS: [&str; 5] = [
     "stable_ms",
     "timeout_ms",
 ];
+
+/// Names that would collide with the top-level entries of the artifacts directory: the report and
+/// the marker file (doc/phase3.md §6.7). The name of a scenario is the name of its directory there.
+const RESERVED_NAMES: [&str; 2] = ["report.json", super::runner::MARKER];
 
 /// RFC 6901 escaping of one reference token.
 fn esc(token: &str) -> String {
@@ -327,6 +333,18 @@ fn parse_expect_screenshot(
             arr.iter()
                 .enumerate()
                 .map(|(i, r)| {
+                    // `mask_from_json` is shared with the supervisor, which stays lenient; the
+                    // strictness about misspelt keys (doc/phase3.md §6.3) belongs to the scenario.
+                    if let Some(k) = r
+                        .as_object()
+                        .and_then(|o| o.keys().find(|k| !MASK_KEYS.contains(&k.as_str())))
+                    {
+                        return Err(invalid(
+                            file,
+                            &format!("{mptr}/{i}/{}", esc(k)),
+                            format!("unknown field '{k}' in a mask"),
+                        ));
+                    }
                     mask_from_json(r).map_err(|msg| invalid(file, &format!("{mptr}/{i}"), msg))
                 })
                 .collect::<Result<Vec<_>, _>>()?
@@ -364,6 +382,15 @@ fn parse_expect_screenshot(
         (1, u64::MAX),
         DEFAULT_SCREENSHOT_TIMEOUT_MS,
     )?;
+    if timeout_ms <= stable_ms {
+        return Err(invalid(
+            file,
+            &format!("{ptr}/timeout_ms"),
+            format!(
+                "'timeout_ms' ({timeout_ms}) must be greater than 'stable_ms' ({stable_ms}): the screen has to stay unchanged for 'stable_ms' within 'timeout_ms'"
+            ),
+        ));
+    }
     Ok(Step {
         action: Action::ExpectScreenshot {
             baseline: PathBuf::from(baseline),
@@ -440,6 +467,14 @@ fn from_value(file: PathBuf, v: &Value) -> Result<Scenario, CliError> {
             stem
         }
     };
+    if RESERVED_NAMES.contains(&name.as_str()) {
+        return Err(bad(
+            "/name",
+            &format!(
+                "the name '{name}' is reserved: it is a file of the artifacts directory; choose another name"
+            ),
+        ));
+    }
     if obj.get("description").is_some_and(|d| !d.is_string()) {
         return Err(bad("/description", "'description' must be a string"));
     }
@@ -777,7 +812,10 @@ mod tests {
             json!({"max_diff_pixels": 0}),
             json!({"max_diff_pixels": u64::MAX}),
             json!({"stable_ms": 1}),
-            json!({"timeout_ms": 1}),
+            json!({"stable_ms": 1, "timeout_ms": 2}),
+            json!({"timeout_ms": 301}),
+            json!({"stable_ms": 4999}),
+            json!({"stable_ms": 6000, "timeout_ms": 6001}),
             json!({"mask": []}),
         ] {
             assert!(parse(shot(ok.clone())).is_ok(), "{ok}");
@@ -801,6 +839,21 @@ mod tests {
             (json!({"mask": [rect(json!(0), json!(0))]}), "mask/0"),
             (json!({"mask": [rect(json!(0.5), json!(1))]}), "mask/0"),
             (json!({"mask": [{"x": 0, "y": 0, "width": 1}]}), "mask/0"),
+            (
+                json!({"mask": [{"x": 0, "y": 0, "width": 1, "height": 1, "w": 2}]}),
+                "mask/0/w",
+            ),
+            (
+                json!({"mask": [rect(json!(0), json!(1)), {"x": 0, "y": 0, "width": 1, "height": 1, "a/b": 2}]}),
+                "mask/1/a~1b",
+            ),
+            // the screen has to stay unchanged for stable_ms within timeout_ms
+            (json!({"stable_ms": 300, "timeout_ms": 300}), "timeout_ms"),
+            (json!({"stable_ms": 300, "timeout_ms": 250}), "timeout_ms"),
+            (json!({"timeout_ms": 300}), "timeout_ms"),
+            // the defaults count: stable_ms 5000 is not below the default timeout_ms 5000
+            (json!({"stable_ms": 5000}), "timeout_ms"),
+            (json!({"stable_ms": 6000}), "timeout_ms"),
             (json!({"expect_screenshot": ""}), "expect_screenshot"),
             (json!({"expect_screenshot": 3}), "expect_screenshot"),
             (json!({"nope": 1}), "nope"),
@@ -924,6 +977,23 @@ mod tests {
         let e = load(&d.path().join("bad.json")).unwrap_err();
         assert_eq!(e.code, ErrorCode::Usage);
         assert!(e.message.contains("not valid JSON"), "{}", e.message);
+    }
+
+    #[test]
+    fn names_that_collide_with_the_artifacts_directory_are_rejected() {
+        let named = |n: &str| json!({"scenario": 1, "name": n, "launch": ["--", "a"], "steps": []});
+        for n in ["report.json", ".scryport-artifacts"] {
+            assert_eq!(pointer_of(named(n)), "/name", "{n}");
+        }
+        assert!(parse(named("report")).is_ok());
+        assert!(parse(named("report.json.d")).is_ok());
+        // a file named report.json.json gets the name report.json: the same collision
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join("report.json.json");
+        std::fs::write(&f, ok_base().to_string()).unwrap();
+        let e = load(&f).unwrap_err();
+        assert_eq!(e.code, ErrorCode::Usage);
+        assert_eq!(e.details.unwrap()["pointer"], "/name");
     }
 
     #[test]

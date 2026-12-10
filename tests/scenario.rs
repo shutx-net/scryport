@@ -327,6 +327,23 @@ fn invalid_scenarios_are_usage_errors_before_anything_runs() {
             base(json!([{"sleep_ms": 60001}])),
             "/steps/0/sleep_ms",
         ),
+        // the report is `<artifacts>/report.json`: no scenario directory may take its name
+        (
+            "report",
+            json!({"scenario": 1, "name": "report.json", "launch": app, "steps": []}),
+            "/name",
+        ),
+        (
+            "impossible-timing",
+            base(json!([{"expect_screenshot": "a.png", "stable_ms": 300, "timeout_ms": 300}])),
+            "/steps/0/timeout_ms",
+        ),
+        (
+            "mask-key",
+            base(json!([{"expect_screenshot": "a.png",
+                         "mask": [{"x": 0, "y": 0, "width": 1, "height": 1, "w": 2}]}])),
+            "/steps/0/mask/0/w",
+        ),
     ];
     bad.push(("not-an-object", json!([1]), ""));
     for (name, v, pointer) in &bad {
@@ -484,6 +501,13 @@ fn test_never_touches_a_session_it_did_not_start() {
     assert_error(&r, "test_error", 1);
     assert_eq!(failure(&r, 0)["action"], "launch");
     assert_eq!(failure(&r, 0)["error"]["code"], "session_exists");
+    // the other session's logs are not ours to copy into the artifacts
+    let copied: Vec<_> = std::fs::read_dir(t.art.path.join("other"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name())
+        .collect();
+    assert!(copied.is_empty(), "{copied:?}");
     let s = mine.cmd(&["status"]);
     assert!(s.ok() && s.json["state"] == "running", "{}", s.json);
 

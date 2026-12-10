@@ -60,14 +60,6 @@ Notes:
 - After each input, wait for the application to react: `wait stable` returns when the screen has stopped changing; if the application animates continuously, use `wait frames` when it has a Debug Adapter and a fixed `sleep` otherwise (section 7).
 - Always finish with `scryport stop`. It kills the application, Xvfb and the supervisor, and removes the session directory.
 
-### 3.2 Visual checks and regression tests
-
-- To see whether an action changed the screen, take a screenshot before and after and run `scryport compare before.png after.png`. The result tells you the number of differing pixels and `bbox`, the rectangle around them, so you do not need to look at both images. Add `--diff diff.png` to get an image that marks the differing pixels in red; open it only when the numbers are not enough.
-- If part of the screen keeps changing (a clock, a blinking cursor), exclude it: `compare --mask X,Y,W,H` and `wait stable --mask X,Y,W,H` ignore a rectangle (repeatable).
-- To keep a check for later, write a scenario file (JSON: how to launch the application, the inputs to send, and the screens that must look the same). Create the expected screens (baselines) with `scryport test scenario.json --update-baselines`, review the PNG files it wrote, and rerun `scryport test scenario.json` whenever you change the application. It exits with 0 when everything matches.
-- When `test` fails, read `error.details.scenarios[].failure`. It names the failing step and, for a screen that differs, `bbox` and `diff_pixels` and the paths of the actual, expected and diff images under the artifacts directory (`scryport-artifacts` by default). Open the diff image only if you need to. If the change is intended, run `test --update-baselines` again and review the changed baselines.
-- The scenario format, baselines, reproducibility and CI are in [visual-testing.md](./visual-testing.md). For an application with a Debug Adapter, section 3.4 there is a worked example (find the click point with `inspect tree`, then a scenario that starts with `wait adapter`).
-
 ### 3.1 Debug Adapter: ask the application instead of looking at pixels
 
 A **Debug Adapter** is a small component an application embeds to answer questions about itself. When it is present you can read the application's state and the list of objects it draws (with their positions on screen) as JSON, find an object by its label, click its centre and check the result, all without analysing a screenshot. The adapter is optional. Applications without one only support the commands of sections 3 to 7 that do not mention the adapter.
@@ -102,6 +94,14 @@ The steps:
 5. `inspect node ID` (or `inspect state`) shows the result, here `props.selected` is now `true`. For the full application state use `scryport inspect state`; for a single value use `--pointer`, for example `scryport inspect state --pointer /selected` (the fixture reports `"cube-2"`).
 
 The numbers above are examples; yours differ. `bounds` is relative to the application window and `screen_bounds` is the same rectangle on the screen. Without a window manager the window is usually at (0, 0), so the two are often equal.
+
+### 3.2 Visual checks and regression tests
+
+- To see whether an action changed the screen, take a screenshot before and after and run `scryport compare before.png after.png`. The result tells you the number of differing pixels and `bbox`, the rectangle around them, so you do not need to look at both images. Add `--diff diff.png` to get an image that marks the differing pixels in red; open it only when the numbers are not enough.
+- If part of the screen keeps changing (a clock, a blinking cursor), exclude it: `compare --mask X,Y,W,H` and `wait stable --mask X,Y,W,H` ignore a rectangle (repeatable).
+- To keep a check for later, write a scenario file (JSON: how to launch the application, the inputs to send, and the screens that must look the same). Create the expected screens (baselines) with `scryport test scenario.json --update-baselines`, review the PNG files it wrote, and rerun `scryport test scenario.json` whenever you change the application. It exits with 0 when everything matches.
+- When `test` fails, read `error.details.scenarios[].failure`. It names the failing step and, for a screen that differs, `bbox` and `diff_pixels` and the paths of the actual, expected and diff images under the artifacts directory (`scryport-artifacts` by default). Open the diff image only if you need to. If the change is intended, run `test --update-baselines` again and review the changed baselines.
+- The scenario format, baselines, reproducibility and CI are in [visual-testing.md](./visual-testing.md). For an application with a Debug Adapter, section 3.4 there is a worked example (find the click point with `inspect tree`, then a scenario that starts with `wait adapter`).
 
 ## 4. Command reference
 
@@ -236,7 +236,7 @@ scryport wait frames [--count 3]
 - `wait adapter` waits until the Debug Adapter is `connected` and returns its `adapter` object (the same as in `status`). It fails immediately when the adapter is `closed`, with `adapter_not_connected` (or `version_mismatch` when the adapter speaks a protocol version this scryport does not support), and returns `timeout` when the state is still `waiting` at the deadline (the application has no adapter, or has not started it yet).
 - `wait frames` waits until the application has presented `--count` more frames (default 3, range 1 to 600) and returns the `frame` number it reached. The frame in which the adapter receives the request is not counted, so the wait is always at least `--count` frames long. It needs a connected adapter. Use it after input: afterwards the application's state, and the next screenshot, reflect that input (section 7).
 
-- `wait stable --mask X,Y,W,H` ignores that rectangle when it decides whether the screen changed (repeatable). Use it for an area that keeps changing, such as an animation, so that the rest of the screen can still be waited on. With `--window`, the coordinates are relative to the window's top-left corner. Without `--mask`, the whole screen counts.
+- `wait stable --mask X,Y,W,H` ignores that rectangle when it decides whether the screen changed (repeatable). Use it for an area that keeps changing, such as an animation, so that the rest of the screen can still be waited on. With `--window`, the coordinates are relative to the top-left corner of the part of the window that is captured, which is the `origin` that `screenshot --window` reports (the window's own corner unless it hangs over the edge of the screen). Without `--mask`, the whole screen counts.
 
 See section 7. `wait exit` is the only wait that also works after the application has exited.
 
@@ -284,7 +284,7 @@ Node fields: `id` (a string unique in the scene, stable while the object exists)
 scryport compare EXPECTED ACTUAL [--threshold 0] [--max-diff-pixels 0] [--mask X,Y,W,H]... [--diff PATH]
 ```
 
-Compares two PNG files (for example two screenshots). It does not use a session. A pixel differs when its largest channel difference is greater than `--threshold` (0 to 255); the images match when at most `--max-diff-pixels` pixels differ. The defaults demand identical images. Masked rectangles are not compared. `--diff PATH` writes an image of the differences (the directory must exist); it is written only when some pixel differs at all. Images of different sizes never match.
+Compares two PNG files (for example two screenshots). It does not use a session. A pixel differs when its largest channel difference is greater than `--threshold` (0 to 255); the images match when at most `--max-diff-pixels` pixels differ. The defaults demand identical images. Masked rectangles are not compared. `--diff PATH` writes an image of the differences (the directory must exist, and PATH must not be one of the two inputs: that is a `usage` error and nothing is written); it is written only when some pixel differs at all. Images of different sizes never match.
 
 ```json
 {"ok":true,"expected":"/work/before.png","actual":"/work/before.png","width":800,"height":600,"diff_pixels":0,"max_delta":0,"bbox":null,"threshold":0,"max_diff_pixels":0,"diff":null}
@@ -299,7 +299,7 @@ A mismatch exits with 6. `bbox` is `{x, y, width, height}` in image pixels, whic
 scryport test SCENARIO... [--baselines DIR] [--artifacts DIR] [--update-baselines] [--timeout 600000]
 ```
 
-Runs scenario files (or every `*.json` in a directory, in name order), one scenario after another, each on its own session that is always stopped at the end. It does not touch other sessions. `--timeout` is the deadline for the whole run (default 600000). Logs, failing screenshots and `report.json` go to `--artifacts` (default `scryport-artifacts` in the current directory; its contents are replaced on every run). Baseline paths are resolved against `--baselines`, or against the scenario file's directory. `--update-baselines` writes the baselines that are missing or do not match. Scenario paths and the default `--artifacts` are relative to the current directory, so use absolute paths when you are unsure where you are. The format is described in [visual-testing.md](./visual-testing.md).
+Runs scenario files (or every `*.json` in a directory, in name order), one scenario after another, each on its own session that is always stopped at the end. It does not touch other sessions. `--timeout` is the deadline for the whole run (default 600000). Logs, failing screenshots and `report.json` go to `--artifacts` (default `scryport-artifacts` in the current directory; its contents are replaced on every run). Baseline paths are resolved against `--baselines`, or against the scenario file's directory. `--update-baselines` writes the baselines that are missing or do not match; a baseline file that several steps or scenarios share is written once, and a later step that shows a different screen fails with `image_mismatch` (`details.reason` `baseline_conflict`). If a `test` is interrupted (Ctrl-C, SIGTERM), its sessions can keep running; see visual-testing.md section 4.5. Scenario paths and the default `--artifacts` are relative to the current directory, so use absolute paths when you are unsure where you are. The format is described in [visual-testing.md](./visual-testing.md).
 
 ```json
 {"ok":true,"passed":1,"failed":0,"errors":0,"skipped":0,"updated":0,"elapsed_ms":1827,"artifacts":"/work/scryport-artifacts","report":"/work/scryport-artifacts/report.json","scenarios":[{"name":"echo-click","file":"/work/tests/visual/echo-click.json","status":"passed","steps":6,"elapsed_ms":1826,"updated":[],"artifacts":"/work/scryport-artifacts/echo-click","failure":null}]}
