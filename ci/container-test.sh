@@ -30,6 +30,9 @@ trap 'rm -f "$envfile"' EXIT
   for var in PATH LD_LIBRARY_PATH LIBGL_DRIVERS_PATH __EGL_VENDOR_LIBRARY_FILENAMES; do
     echo "$var=$(nix develop -c printenv "$var")"
   done
+  if [ -n "${SCRYPORT_TEST_ARTIFACTS:-}" ]; then
+    echo "SCRYPORT_TEST_ARTIFACTS=$SCRYPORT_TEST_ARTIFACTS"
+  fi
   echo "HOME=/tmp"
 } >"$envfile"
 
