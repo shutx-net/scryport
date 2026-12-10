@@ -4,6 +4,7 @@
 )]
 
 mod cli;
+mod mcp;
 mod session;
 mod supervisor;
 mod visual;
