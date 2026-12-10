@@ -193,7 +193,7 @@ scryport test SCENARIO... [--baselines DIR] [--artifacts DIR] [--update-baseline
 | `--baselines DIR` | Where relative baseline paths are resolved (default: the directory of each scenario file). Use one directory per environment (section 6) |
 | `--artifacts DIR` | Where results are written. Default `scryport-artifacts` in the current directory |
 | `--update-baselines` | Write the missing or non-matching baselines |
-| `--timeout MS` | Deadline of the whole run, default 600000. `scryport test --help` prints the general `--timeout` text of all commands, but this is the value `test` uses. It may be exceeded by up to 5 s, which stopping a session can take |
+| `--timeout MS` | Deadline of the whole run, default 600000. It may be exceeded by up to 5 s, which stopping a session can take |
 | `--session NAME` | The session name to use for every scenario. By default each scenario gets `test-<pid>-<n>` |
 
 Per scenario, `test` launches the application, runs the steps in order, stops at the first step that fails, copies the session logs to the artifacts when the scenario did not pass, and stops the session. It never touches a session it did not start: if the session name is taken by a running session, that scenario is an error (`session_exists`).
