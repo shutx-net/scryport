@@ -536,18 +536,21 @@ enum {
     ST_NUMBERS,
     ST_BIG,
     ST_REENTRANT,
-    ST_NULL_STRING
+    ST_NULL_STRING,
+    ST_RAW_TEXT
 };
 
-enum { MT_OK, MT_VALUE_NO_KEY, MT_CLOSE_EXTRA, MT_UNCLOSED, MT_KEY_KEY, MT_RETURNS_ERROR, MT_NESTED, MT_NAN };
+enum { MT_OK, MT_VALUE_NO_KEY, MT_CLOSE_EXTRA, MT_UNCLOSED, MT_KEY_KEY, MT_RETURNS_ERROR, MT_NESTED, MT_NAN, MT_RAW_TEXT };
 
-enum { PR_OK, PR_NOT_OBJECT, PR_UNCLOSED, PR_TWO, PR_NOTHING, PR_KEY_OUTSIDE, PR_NO_KEY, PR_ARRAY };
+enum { PR_OK, PR_NOT_OBJECT, PR_UNCLOSED, PR_TWO, PR_NOTHING, PR_KEY_OUTSIDE, PR_NO_KEY, PR_ARRAY, PR_RAW_TEXT };
 
 static int g_state_mode;
 static int g_metrics_mode;
 static int g_props_mode;
 static const char *g_selected; /* NULL: null */
 static char *g_big;
+static const char *g_raw_text; /* the text of the ST_RAW_TEXT, MT_RAW_TEXT and PR_RAW_TEXT modes */
+static size_t g_raw_len;
 static int g_state_calls, g_scene_calls, g_metrics_calls;
 static int g_node_calls, g_props_calls, g_stop;
 
@@ -646,6 +649,12 @@ static int state_cb(scryport_json *w, void *user)
         scryport_json_object_begin(w);
         scryport_json_key(w, "a");
         RAW(w, "1 2");
+        scryport_json_object_end(w);
+        return 0;
+    case ST_RAW_TEXT:
+        scryport_json_object_begin(w);
+        scryport_json_key(w, "x");
+        scryport_json_raw(w, g_raw_text, g_raw_len);
         scryport_json_object_end(w);
         return 0;
     case ST_RAW_EMPTY:
@@ -839,6 +848,10 @@ static int metrics_cb(scryport_json *extra, void *user)
         scryport_json_key(extra, "a");
         scryport_json_double(extra, NAN);
         return 0;
+    case MT_RAW_TEXT:
+        scryport_json_key(extra, "x");
+        scryport_json_raw(extra, g_raw_text, g_raw_len);
+        return 0;
     default:
         return 1;
     }
@@ -887,6 +900,12 @@ static void write_props(scryport_scene *s, int index)
     case PR_ARRAY:
         scryport_json_array_begin(p);
         scryport_json_array_end(p);
+        break;
+    case PR_RAW_TEXT:
+        scryport_json_object_begin(p);
+        scryport_json_key(p, "x");
+        scryport_json_raw(p, g_raw_text, g_raw_len);
+        scryport_json_object_end(p);
         break;
     default:
         break;
@@ -2184,6 +2203,166 @@ static void test_numbers_do_not_depend_on_the_locale(void)
     setlocale(LC_NUMERIC, "C");
 }
 
+/* One raw number through the state, props and metrics writers: ok says whether it is accepted. */
+static void check_raw_number(const char *text, int ok)
+{
+    Rig r;
+    scryport_config c = full_config();
+    const char *line;
+    char want[512];
+
+    reset_app();
+    REQUIRE(rig_start(&r, &c));
+    g_raw_text = text;
+    g_raw_len = strlen(text);
+    snprintf(want, sizeof want, "\"x\":%s}", text);
+
+    g_state_mode = ST_RAW_TEXT;
+    line = call(&r, "Runtime.getState", NULL);
+    if (ok) {
+        CHECK_HAS(line, want);
+    } else {
+        CHECK_ERROR(line, -32000, "the application state could not be encoded");
+    }
+    g_state_mode = ST_OK;
+    g_props_mode = PR_RAW_TEXT;
+    line = call(&r, "Scene.getNode", "{\"id\":\"a\"}");
+    if (ok) {
+        CHECK_HAS(line, want);
+    } else {
+        CHECK_ERROR(line, -32000, "the props of a scene node could not be encoded");
+    }
+    g_props_mode = PR_OK;
+    g_metrics_mode = MT_RAW_TEXT;
+    line = call(&r, "Renderer.getMetrics", NULL);
+    if (ok) {
+        CHECK_HAS(line, want);
+    } else {
+        CHECK_ERROR(line, -32000, "an extra metric could not be encoded");
+    }
+    g_metrics_mode = MT_OK;
+    CHECK_HAS(call(&r, "Application.getInfo", NULL), "\"result\""); /* the connection is fine */
+    rig_stop(&r);
+}
+
+static void check_raw_numbers(void)
+{
+    static const char *const bad[] = {"1e400", "-1e309", "1e309", "1.8e308", "-1.8e308", "0.5e309", "10e308",
+                                      "1E+400", "123456789e301", "1e99999999999999999999", NULL};
+    static const char *const good[] = {"1.7976931348623157e308", "-1.7976931348623157e308", "0", "-0.5",
+                                       "1e-400", "1e308", "0e999999", "0.000e400", "123.5e-1000000", "1e-99999999999999999999",
+                                       "9007199254740993", NULL};
+    char big[512];
+    int i;
+
+    for (i = 0; bad[i] != NULL; i++) {
+        g_case = i;
+        check_raw_number(bad[i], 0);
+    }
+    for (i = 0; good[i] != NULL; i++) {
+        g_case = 100 + i;
+        check_raw_number(good[i], 1);
+    }
+    memset(big, '9', 400);
+    big[400] = '\0';
+    g_case = 200;
+    check_raw_number(big, 0);
+    big[308] = '\0'; /* 308 digits: below 1e308 */
+    g_case = 201;
+    check_raw_number(big, 1);
+    g_case = 0;
+}
+
+static void test_raw_numbers_outside_the_double_range_fail_the_request(void)
+{
+    check_raw_numbers();
+}
+
+static void test_raw_number_check_does_not_depend_on_the_locale(void)
+{
+    static const char *const names[] = {"de_DE.UTF-8", "de_DE.utf8", "fr_FR.UTF-8", "fr_FR.utf8",
+                                        "de_DE",        "fr_FR",       "nl_NL.UTF-8", "ru_RU.UTF-8", NULL};
+    int i, found = 0;
+
+    for (i = 0; names[i] != NULL && !found; i++) {
+        if (setlocale(LC_NUMERIC, names[i]) != NULL) {
+            const struct lconv *lc = localeconv();
+            found = lc != NULL && lc->decimal_point != NULL && strcmp(lc->decimal_point, ".") != 0;
+            if (!found) {
+                setlocale(LC_NUMERIC, "C");
+            }
+        }
+    }
+    if (!found) {
+        printf("scryport_test: skipping the locale assertions: no locale with a decimal comma is installed\n");
+        return;
+    }
+    check_raw_numbers();
+    setlocale(LC_NUMERIC, "C");
+}
+
+static void test_error_messages_cap_the_echoed_request_text(void)
+{
+    Rig r;
+    scryport_config c = full_config();
+    size_t n = 3000000, i;
+    char *text;
+    const char *line;
+    char want[700];
+
+    reset_app();
+    REQUIRE(rig_start(&r, &c));
+
+    /* 3,000,000 bytes of 0x7F: echoed whole, the error line would exceed 16 MiB and be dropped */
+    text = malloc(n + 1);
+    REQUIRE(text != NULL);
+    memset(text, 0x7F, n);
+    text[n] = '\0';
+    line = call(&r, text, NULL);
+    CHECK_HAS(line, "\"error\":{\"code\":-32601,\"message\":\"method not found: ");
+    CHECK_HAS(line, "\xE2\x80\xA6\"}");
+    CHECK(strlen(line) < 4096);
+    free(text);
+
+    /* a character that straddles byte 256 is dropped whole: 255 bytes, then the marker */
+    text = malloc(1024);
+    REQUIRE(text != NULL);
+    memset(text, 'a', 255);
+    strcpy(text + 255, "\xC3\xA9\xC3\xA9\xC3\xA9");
+    line = call(&r, text, NULL);
+    memset(text + 255, 0, 1);
+    snprintf(want, sizeof want, "\"message\":\"method not found: %s\xE2\x80\xA6\"}", text);
+    CHECK_HAS(line, want);
+    free(text);
+
+    /* exactly 256 bytes are echoed unchanged */
+    text = malloc(1024);
+    REQUIRE(text != NULL);
+    memset(text, 'b', 256);
+    text[256] = '\0';
+    line = call(&r, text, NULL);
+    snprintf(want, sizeof want, "\"message\":\"method not found: %s\"}", text);
+    CHECK_HAS(line, want);
+    free(text);
+
+    /* a node id of 100,000 bytes */
+    text = malloc(100000 + 16);
+    REQUIRE(text != NULL);
+    memcpy(text, "{\"id\":\"", 7);
+    for (i = 0; i < 100000; i++) {
+        text[7 + i] = 'q';
+    }
+    memcpy(text + 7 + 100000, "\"}", 3);
+    line = call(&r, "Scene.getNode", text);
+    CHECK_HAS(line, "\"error\":{\"code\":-32001,\"message\":\"no node '");
+    CHECK_HAS(line, "\xE2\x80\xA6'\"}");
+    CHECK(strlen(line) < 4096);
+    free(text);
+
+    CHECK_HAS(call(&r, "Application.getInfo", NULL), "\"result\"");
+    rig_stop(&r);
+}
+
 typedef struct Test {
     const char *name;
     void (*fn)(void);
@@ -2224,6 +2403,9 @@ int main(void)
         TEST(test_writer_misuse_fails_the_request),
         TEST(test_the_writer_accepts_valid_use),
         TEST(test_numbers_do_not_depend_on_the_locale),
+        TEST(test_raw_numbers_outside_the_double_range_fail_the_request),
+        TEST(test_raw_number_check_does_not_depend_on_the_locale),
+        TEST(test_error_messages_cap_the_echoed_request_text),
     };
     unsigned i;
     int before;

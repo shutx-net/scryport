@@ -155,9 +155,22 @@ void scryport_json_raw(scryport_json *w, const char *json, size_t length)
 #include <time.h>
 #include <unistd.h>
 
+/* Writing to a peer that went away must never raise SIGPIPE in the application (Debug Protocol
+ * section 9, rule 4): either every send() says MSG_NOSIGNAL, or the socket itself is set to
+ * SO_NOSIGPIPE (BSD, macOS). With neither there is no way to keep the promise. */
 #ifndef MSG_NOSIGNAL
-#define MSG_NOSIGNAL 0
+#ifdef SO_NOSIGPIPE
+#define SEND_FLAGS 0
+#define SOCKET_NOSIGPIPE 1
+#else
+#error "scryport: neither MSG_NOSIGNAL nor SO_NOSIGPIPE is available"
 #endif
+#else
+#define SEND_FLAGS MSG_NOSIGNAL
+#endif
+
+/* The most of the request text that an error message echoes. */
+#define MAX_ECHO 256
 
 #define ENV_SOCKET "SCRYPORT_DEBUG_SOCKET"
 
@@ -706,6 +719,107 @@ static int parse_number(Doc *d, size_t *out)
 
 static int parse_value(Doc *d, int depth, size_t *out);
 
+/* Whether the JSON number token (grammar already checked) is too large for a double. Underflow
+ * (1e-400) is not an overflow: it becomes 0 or a denormal, as in the supervisor's parser. The
+ * decimal exponent of the leading digit decides all but the values between 1e308 and 1e309, which
+ * strtod decides under the "C" locale, so an application's setlocale does not matter. */
+static int number_overflows(const char *s, size_t n)
+{
+    size_t i = 0, int_digits = 0, zeros_after_point = 0;
+    long exp10 = 0;
+    int exp_neg = 0, seen_nonzero = 0, in_frac = 0;
+    long mag;
+
+    if (i < n && s[i] == '-') {
+        i++;
+    }
+    for (; i < n && s[i] != 'e' && s[i] != 'E'; i++) {
+        if (s[i] == '.') {
+            in_frac = 1;
+        } else if (!seen_nonzero && s[i] == '0') {
+            if (in_frac) {
+                zeros_after_point++;
+            }
+        } else {
+            seen_nonzero = 1;
+            if (!in_frac) {
+                int_digits++;
+            }
+        }
+    }
+    if (!seen_nonzero) {
+        return 0;
+    }
+    if (i < n) {
+        i++; /* the 'e' */
+        if (i < n && (s[i] == '+' || s[i] == '-')) {
+            exp_neg = s[i] == '-';
+            i++;
+        }
+        for (; i < n; i++) {
+            if (exp10 < 100000000L) {
+                exp10 = exp10 * 10 + (s[i] - '0');
+            }
+        }
+        if (exp_neg) {
+            exp10 = -exp10;
+        }
+    }
+    /* The value is d.ddd * 10^mag with d the first significant digit. */
+    mag = int_digits > 0 ? (long)(int_digits > 100000000UL ? 100000000UL : int_digits) - 1 + exp10
+                         : exp10 - (long)(zeros_after_point > 100000000UL ? 100000000UL : zeros_after_point) - 1;
+    if (mag < 308) {
+        return 0;
+    }
+    if (mag > 308) {
+        return 1;
+    }
+    {
+        locale_t c = newlocale(LC_NUMERIC_MASK, "C", (locale_t)0);
+        const char *dp = ".";
+        size_t dplen = 1, k, o = 0;
+        char *copy;
+        double v;
+        int overflow;
+
+        if (c == (locale_t)0) {
+            const struct lconv *lc = localeconv();
+            if (lc != NULL && lc->decimal_point != NULL && lc->decimal_point[0] != '\0') {
+                dp = lc->decimal_point;
+                dplen = strlen(dp);
+            }
+        }
+        copy = malloc(n * dplen + 1);
+        if (copy == NULL) {
+            if (c != (locale_t)0) {
+                freelocale(c);
+            }
+            return 1; /* cannot tell: refuse */
+        }
+        for (k = 0; k < n; k++) {
+            if (s[k] == '.') {
+                memcpy(copy + o, dp, dplen);
+                o += dplen;
+            } else {
+                copy[o++] = s[k];
+            }
+        }
+        copy[o] = '\0';
+        errno = 0;
+        if (c != (locale_t)0) {
+            locale_t prev = uselocale(c);
+            v = strtod(copy, NULL);
+            uselocale(prev);
+            freelocale(c);
+        } else {
+            v = strtod(copy, NULL);
+        }
+        overflow = errno == ERANGE && (v == HUGE_VAL || v == -HUGE_VAL);
+        free(copy);
+        return overflow;
+    }
+}
+
 static int parse_literal(Doc *d, const char *word, int kind, int flag, size_t *out)
 {
     size_t n = strlen(word);
@@ -1148,6 +1262,16 @@ void scryport_json_raw(scryport_json *w, const char *json, size_t length)
         return;
     }
     rc = doc_parse(&d, json, length, &root);
+    if (rc == P_OK && w->depth + d.maxdepth <= MAX_NESTING) {
+        /* A number the supervisor's parser would reject as out of range breaks the connection for
+         * good; refuse it here like a non-finite double. */
+        for (i = 0; i < d.nv; i++) {
+            if (d.v[i].kind == J_NUM && number_overflows(json + d.v[i].a, d.v[i].b)) {
+                rc = P_SYNTAX;
+                break;
+            }
+        }
+    }
     if (rc != P_OK || w->depth + d.maxdepth > MAX_NESTING) {
         doc_free(&d);
         wr_fail(w);
@@ -1706,6 +1830,15 @@ static int connect_from_env(void)
         }
     }
 #endif
+#ifdef SOCKET_NOSIGPIPE
+    {
+        int on = 1;
+        if (setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, (socklen_t)sizeof on) != 0) {
+            close(fd);
+            return -1;
+        }
+    }
+#endif
     if (connect(fd, (const struct sockaddr *)&addr, (socklen_t)sizeof addr) != 0) {
         close(fd);
         return -1;
@@ -1750,7 +1883,7 @@ static void read_socket(Adapter *a)
 static void flush_socket(Adapter *a)
 {
     while (a->active && a->wpos < a->wbuf.len) {
-        ssize_t r = send(a->fd, a->wbuf.p + a->wpos, a->wbuf.len - a->wpos, MSG_NOSIGNAL);
+        ssize_t r = send(a->fd, a->wbuf.p + a->wpos, a->wbuf.len - a->wpos, SEND_FLAGS);
         if (r > 0) {
             a->wpos += (size_t)r;
             continue;
@@ -1875,14 +2008,26 @@ static int rpc_fail(Rpc *r, int code, const char *text)
     return code;
 }
 
-/* "<before><bytes><after>" */
+/* "<before><bytes><after>"; at most MAX_ECHO bytes of the request text, then "\u2026" if it was cut. */
 static int rpc_fail_with(Rpc *r, int code, const char *before, const char *bytes, size_t n,
                          const char *after)
 {
     r->code = code;
+    int cut = n > MAX_ECHO;
+
     r->msg.len = 0;
     buf_puts(&r->msg, before);
+    if (cut) {
+        /* Back up to the start of a UTF-8 sequence, so the echo stays valid UTF-8. */
+        n = MAX_ECHO;
+        while (n > 0 && ((unsigned char)bytes[n] & 0xC0) == 0x80) {
+            n--;
+        }
+    }
     buf_put(&r->msg, bytes, n);
+    if (cut) {
+        buf_puts(&r->msg, "\xE2\x80\xA6"); /* U+2026 */
+    }
     buf_puts(&r->msg, after);
     return code;
 }

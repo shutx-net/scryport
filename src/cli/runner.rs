@@ -940,6 +940,9 @@ fn scenario_work(s: &Setup, w: &mut Work) {
     // panic inside `launch` can leave a half-started session of ours behind, and then only if the
     // directory is one this process created (doc/phase4.md §7.4): a panic before it was made,
     // while somebody else made one of that name, leaves nothing of ours.
+    // A record left by an earlier session of the same name must not make a later panic look like
+    // ours (doc/phase4.md §7.4, final-review R1).
+    s.paths.forget_created();
     let launched = launch(sc, session, deadline);
     w.owned = match &launched {
         Ok(()) => true,
@@ -2154,5 +2157,8 @@ mod tests {
         assert!(owns_after_panic(&panicked, &mine));
         // a launch that failed without panicking cleaned up after itself
         assert!(!owns_after_panic(&failed, &mine));
+        // a record that was forgotten does not make the directory ours
+        mine.forget_created();
+        assert!(!owns_after_panic(&panicked, &mine));
     }
 }
