@@ -37,6 +37,23 @@ void scryport_poll(void) {}
 
 void scryport_shutdown(void) {}
 
+int scryport_frame_rgba(scryport_frame *frame, int32_t width, int32_t height, ptrdiff_t stride,
+                        const void *pixels)
+{
+    (void)frame;
+    (void)width;
+    (void)height;
+    (void)stride;
+    (void)pixels;
+    return -1;
+}
+
+void scryport_log(int level, const char *message)
+{
+    (void)level;
+    (void)message;
+}
+
 int scryport_node(scryport_scene *scene, const char *id, const char *type, const char *label,
                   int visible, const scryport_rect *bounds, int children)
 {
@@ -182,6 +199,14 @@ void scryport_json_raw(scryport_json *w, const char *json, size_t length)
 #define METRIC_WINDOW 60
 #define MAX_NESTING 64
 #define MAX_WAIT_FRAMES 600
+
+/* Phase 5 limits (doc/phase5.md sections 6.3 to 6.5). */
+#define MAX_FRAME_PIXELS ((uint64_t)1 << 26)        /* width * height of a captured frame */
+#define MAX_LOG_QUEUE 1000                          /* entries waiting to be sent */
+#define MAX_LOGS_PER_POLL 256                       /* entries sent by one poll */
+#define LOG_BACKLOG_LIMIT ((size_t)1024 * 1024)     /* no entry is sent while this much is unsent */
+#define MAX_LOG_MESSAGE ((size_t)65536)             /* bytes of a message, before the U+2026 */
+#define MAX_EVENTS 64                               /* events of one Input.dispatchEvent */
 
 #define PROTOCOL_VERSION 1
 
@@ -1723,6 +1748,15 @@ typedef struct Pending {
     size_t id_len;
 } Pending;
 
+/* One queued log entry. The message is already cut; invalid UTF-8 is replaced when it is written. */
+typedef struct LogEntry {
+    int level;        /* SCRYPORT_LOG_* */
+    uint64_t frame;   /* the poll count when scryport_log() was called */
+    uint64_t dropped; /* entries dropped before this one was queued, 0: none */
+    char *msg;
+    size_t len;
+} LogEntry;
+
 typedef struct Adapter {
     int active; /* 0: inert (never connected, disconnected, shut down) */
     int fd;
@@ -1732,7 +1766,14 @@ typedef struct Adapter {
     scryport_state_fn state;
     scryport_scene_fn scene;
     scryport_metrics_fn metrics;
+    scryport_capture_fn capture;
+    scryport_dispatch_fn dispatch;
+    int log_on; /* config.log: Log.subscribe is offered and scryport_log() queues */
     void *user;
+    LogEntry *logq; /* a ring of MAX_LOG_QUEUE entries, allocated by the first scryport_log() */
+    size_t log_head, log_count;
+    uint64_t log_dropped; /* entries dropped since the last one that was queued */
+    int log_subscribed;
     Buf rbuf; /* received bytes; [rstart..] is unconsumed */
     size_t rstart;
     Buf wbuf; /* bytes not yet sent; [wpos..] is unsent */
@@ -1783,6 +1824,16 @@ static void adapter_release(Adapter *a)
     free(a->pending);
     a->pending = NULL;
     a->npending = a->cap_pending = 0;
+    if (a->logq != NULL) {
+        for (i = 0; i < a->log_count; i++) {
+            free(a->logq[(a->log_head + i) % MAX_LOG_QUEUE].msg);
+        }
+        free(a->logq);
+        a->logq = NULL;
+    }
+    a->log_head = a->log_count = 0;
+    a->log_dropped = 0;
+    a->log_subscribed = 0;
     buf_free(&a->rbuf);
     buf_free(&a->wbuf);
     a->rstart = a->wpos = 0;
@@ -1939,8 +1990,9 @@ static int queue_message(Adapter *a, const char *id, size_t id_len, const char *
     return 1;
 }
 
-static void send_error(Adapter *a, const char *id, size_t id_len, int code, const char *msg,
-                       size_t msg_len)
+/* `index` >= 0 adds the error data {"index": index} (Input.dispatchEvent). */
+static void send_error_data(Adapter *a, const char *id, size_t id_len, int code, const char *msg,
+                            size_t msg_len, int64_t index)
 {
     Buf body = {NULL, 0, 0, 0};
 
@@ -1948,6 +2000,11 @@ static void send_error(Adapter *a, const char *id, size_t id_len, int code, cons
     buf_i64(&body, code);
     buf_puts(&body, ",\"message\":");
     put_json_string(&body, msg, msg_len);
+    if (index >= 0) {
+        buf_puts(&body, ",\"data\":{\"index\":");
+        buf_i64(&body, index);
+        buf_putc(&body, '}');
+    }
     buf_putc(&body, '}');
     if (body.failed) {
         connection_lost(a);
@@ -1955,6 +2012,12 @@ static void send_error(Adapter *a, const char *id, size_t id_len, int code, cons
         (void)queue_message(a, id, id_len, "error", body.p, body.len);
     }
     buf_free(&body);
+}
+
+static void send_error(Adapter *a, const char *id, size_t id_len, int code, const char *msg,
+                       size_t msg_len)
+{
+    send_error_data(a, id, id_len, code, msg, msg_len, -1);
 }
 
 static void send_result(Adapter *a, const char *id, size_t id_len, const char *result, size_t len)
@@ -1968,9 +2031,11 @@ static void send_result(Adapter *a, const char *id, size_t id_len, const char *r
 
 /* ---- requests ---- */
 
-static const char *const METHODS[] = {"Application.getInfo", "Runtime.getState",
-                                      "Scene.getTree",       "Scene.getNode",
-                                      "Renderer.getMetrics", "Renderer.waitFrames"};
+static const char *const METHODS[] = {"Application.getInfo",    "Runtime.getState",
+                                      "Scene.getTree",          "Scene.getNode",
+                                      "Renderer.getMetrics",    "Renderer.waitFrames",
+                                      "Renderer.captureFrame",  "Input.dispatchEvent",
+                                      "Log.subscribe"};
 #define N_METHODS (sizeof METHODS / sizeof METHODS[0])
 
 static int method_is(const char *m, size_t n, const char *name)
@@ -1990,6 +2055,15 @@ static int implemented(const Adapter *a, const char *m, size_t n)
     if (method_is(m, n, "Scene.getTree") || method_is(m, n, "Scene.getNode")) {
         return a->scene != NULL;
     }
+    if (method_is(m, n, "Renderer.captureFrame")) {
+        return a->capture != NULL;
+    }
+    if (method_is(m, n, "Input.dispatchEvent")) {
+        return a->dispatch != NULL;
+    }
+    if (method_is(m, n, "Log.subscribe")) {
+        return a->log_on;
+    }
     return 0;
 }
 
@@ -1998,6 +2072,7 @@ typedef struct Rpc {
     Adapter *a;
     int code;
     Buf msg;
+    int64_t index; /* the error data {"index": index} when >= 0 */
 } Rpc;
 
 static int rpc_fail(Rpc *r, int code, const char *text)
@@ -2293,6 +2368,469 @@ done:
     return rc;
 }
 
+/* ==== Renderer.captureFrame (doc/phase5.md section 6.3) ========================================== */
+
+#define MSG_FRAME_FAILED "the application failed to produce a frame"
+#define MSG_FRAME_TOO_LARGE "the frame is too large"
+#define MSG_FRAME_INVALID "the frame size is invalid"
+
+enum { FRAME_NONE, FRAME_OK, FRAME_FAILED };
+
+/* The state of one request, on the stack of m_capture. */
+struct scryport_frame {
+    const char *path;  /* NUL-terminated */
+    int state;         /* FRAME_NONE until scryport_frame_rgba() was called */
+    int file_created;  /* the file exists and goes away when the request fails */
+    int32_t width, height;
+    char error[300];   /* the message of the failure, when state is FRAME_FAILED */
+};
+
+/* Records the first failure and removes the file, if one was created. */
+static void frame_fail(scryport_frame *f, const char *text)
+{
+    if (f->state != FRAME_FAILED) {
+        (void)snprintf(f->error, sizeof f->error, "%s", text);
+    }
+    f->state = FRAME_FAILED;
+    if (f->file_created) {
+        (void)unlink(f->path);
+        f->file_created = 0;
+    }
+}
+
+static void frame_write_failed(scryport_frame *f, int err)
+{
+    char msg[300];
+
+    (void)snprintf(msg, sizeof msg, "the frame could not be written: %s", strerror(err));
+    frame_fail(f, msg);
+}
+
+static int write_all(int fd, const unsigned char *p, size_t n)
+{
+    while (n > 0) {
+        ssize_t w = write(fd, p, n);
+
+        if (w < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return -1;
+        }
+        if (w == 0) {
+            errno = EIO;
+            return -1;
+        }
+        p += (size_t)w;
+        n -= (size_t)w;
+    }
+    return 0;
+}
+
+int scryport_frame_rgba(scryport_frame *f, int32_t width, int32_t height, ptrdiff_t stride,
+                        const void *pixels)
+{
+    uint64_t row_bytes, abs_stride;
+    const unsigned char *rows = pixels;
+    int fd, err = 0;
+    int32_t y;
+
+    if (f == NULL) {
+        return -1;
+    }
+    if (f->state != FRAME_NONE) {
+        frame_fail(f, MSG_FRAME_FAILED); /* a second call fails the request */
+        return -1;
+    }
+    if (pixels == NULL) {
+        frame_fail(f, MSG_FRAME_FAILED);
+        return -1;
+    }
+    if (width < 1 || height < 1) {
+        frame_fail(f, MSG_FRAME_INVALID);
+        return -1;
+    }
+    if ((uint64_t)width * (uint64_t)height > MAX_FRAME_PIXELS) {
+        frame_fail(f, MSG_FRAME_TOO_LARGE);
+        return -1;
+    }
+    row_bytes = (uint64_t)width * 4;
+    abs_stride = stride < 0 ? (uint64_t)0 - (uint64_t)stride : (uint64_t)stride;
+    if (abs_stride < row_bytes || (height > 1 && abs_stride > (uint64_t)PTRDIFF_MAX / (uint64_t)(height - 1))) {
+        frame_fail(f, MSG_FRAME_INVALID);
+        return -1;
+    }
+    fd = open(f->path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd == -1) {
+        frame_write_failed(f, errno);
+        return -1;
+    }
+    f->file_created = 1;
+    if (stride > 0 && (uint64_t)stride == row_bytes) {
+        /* no padding between the rows: one write */
+        if (write_all(fd, rows, (size_t)row_bytes * (size_t)height) != 0) {
+            err = errno;
+        }
+    } else {
+        for (y = 0; y < height && err == 0; y++) {
+            if (write_all(fd, rows + (ptrdiff_t)y * stride, (size_t)row_bytes) != 0) {
+                err = errno;
+            }
+        }
+    }
+    if (close(fd) != 0 && err == 0 && errno != EINTR) {
+        err = errno;
+    }
+    if (err != 0) {
+        frame_write_failed(f, err);
+        return -1;
+    }
+    f->width = width;
+    f->height = height;
+    f->state = FRAME_OK;
+    return 0;
+}
+
+static int m_capture(Rpc *r, const Doc *d, size_t params, Buf *out)
+{
+    Adapter *a = r->a;
+    scryport_frame f;
+    const char *p = NULL;
+    size_t n = 0;
+    char *path;
+    int rc;
+
+    if (param_string(d, params, "path", &p, &n) != 1) {
+        return rpc_fail(r, ERR_INVALID_PARAMS, "'path' must be a string");
+    }
+    if (n > 0 && memchr(p, '\0', n) != NULL) {
+        return rpc_fail(r, ERR_INVALID_PARAMS, "'path' must not contain a NUL byte");
+    }
+    path = malloc(n + 1);
+    if (path == NULL) {
+        return rpc_oom(r);
+    }
+    if (n > 0) {
+        memcpy(path, p, n);
+    }
+    path[n] = '\0';
+    memset(&f, 0, sizeof f);
+    f.path = path;
+    rc = a->capture(&f, a->user);
+    if (f.state == FRAME_FAILED) {
+        rc = rpc_fail(r, ERR_APP_FAILED, f.error); /* the file is gone already */
+    } else if (rc != 0 || f.state != FRAME_OK) {
+        if (f.file_created) {
+            (void)unlink(path);
+        }
+        rc = rpc_fail(r, ERR_APP_FAILED, MSG_FRAME_FAILED);
+    } else {
+        buf_puts(out, "{\"frame\":");
+        buf_u64(out, a->frame);
+        buf_puts(out, ",\"width\":");
+        buf_i64(out, f.width);
+        buf_puts(out, ",\"height\":");
+        buf_i64(out, f.height);
+        buf_puts(out, ",\"format\":\"rgba8\"}");
+        rc = 0;
+    }
+    free(path);
+    return rc;
+}
+
+/* ==== Input.dispatchEvent (doc/phase5.md section 6.5) =========================================== */
+
+static const char *const EVENT_NAMES[] = {"pointer_move", "pointer_down", "pointer_up", "wheel",
+                                          "key_down",     "key_up",       "text"};
+#define N_EVENT_TYPES (sizeof EVENT_NAMES / sizeof EVENT_NAMES[0])
+
+/* The strings of one event, in the request's string pool (not NUL-terminated there). */
+typedef struct EventSrc {
+    const char *key, *text;
+    size_t key_len, text_len;
+} EventSrc;
+
+static int event_fail(Rpc *r, size_t index, const char *what)
+{
+    char msg[160];
+
+    (void)snprintf(msg, sizeof msg, "event %zu: %s", index, what);
+    rpc_fail(r, ERR_INVALID_PARAMS, msg);
+    return 0;
+}
+
+static int event_int(Rpc *r, const Doc *d, size_t ev, size_t index, const char *name, int32_t *out)
+{
+    size_t i = obj_find(d, ev, name);
+    int64_t v;
+    char what[80];
+
+    if (i == NONE || !val_int(d, i, &v) || v < INT32_MIN || v > INT32_MAX) {
+        (void)snprintf(what, sizeof what, "'%s' must be an integer from -2147483648 to 2147483647", name);
+        return event_fail(r, index, what);
+    }
+    *out = (int32_t)v;
+    return 1;
+}
+
+/* A string member that is not empty when `non_empty` and has no NUL byte (the callback gets a C
+ * string). */
+static int event_string(Rpc *r, const Doc *d, size_t ev, size_t index, const char *name, int non_empty,
+                        const char **p, size_t *n)
+{
+    size_t i = obj_find(d, ev, name);
+    char what[80];
+
+    if (i == NONE || d->v[i].kind != J_STR || (non_empty && d->v[i].b == 0)) {
+        (void)snprintf(what, sizeof what, "'%s' must be a %sstring", name, non_empty ? "non-empty " : "");
+        return event_fail(r, index, what);
+    }
+    *p = d->pool.p + d->v[i].a;
+    *n = d->v[i].b;
+    if (*n > 0 && memchr(*p, '\0', *n) != NULL) {
+        (void)snprintf(what, sizeof what, "'%s' must not contain a NUL byte", name);
+        return event_fail(r, index, what);
+    }
+    return 1;
+}
+
+/* Checks the shape of one event and reads it. Returns 1, or 0 with the -32602 error in `r`. */
+static int event_parse(Rpc *r, const Doc *d, size_t ev, size_t index, scryport_event *out, EventSrc *src)
+{
+    size_t ti, k;
+    const char *t;
+    size_t tn;
+
+    memset(out, 0, sizeof *out);
+    memset(src, 0, sizeof *src);
+    if (d->v[ev].kind != J_OBJ) {
+        return event_fail(r, index, "must be an object");
+    }
+    ti = obj_find(d, ev, "type");
+    if (ti == NONE || d->v[ti].kind != J_STR) {
+        return event_fail(r, index, "'type' must be a string");
+    }
+    t = d->pool.p + d->v[ti].a;
+    tn = d->v[ti].b;
+    for (k = 0; k < N_EVENT_TYPES; k++) {
+        if (method_is(t, tn, EVENT_NAMES[k])) {
+            break;
+        }
+    }
+    if (k == N_EVENT_TYPES) {
+        char before[64];
+
+        (void)snprintf(before, sizeof before, "event %zu: unknown type '", index);
+        rpc_fail_with(r, ERR_INVALID_PARAMS, before, t, tn, "'");
+        return 0;
+    }
+    out->type = (scryport_event_type)(k + 1);
+    switch (out->type) {
+    case SCRYPORT_EVENT_POINTER_MOVE:
+    case SCRYPORT_EVENT_POINTER_DOWN:
+    case SCRYPORT_EVENT_POINTER_UP:
+    case SCRYPORT_EVENT_WHEEL:
+        if (!event_int(r, d, ev, index, "x", &out->x) || !event_int(r, d, ev, index, "y", &out->y)) {
+            return 0;
+        }
+        if (out->type == SCRYPORT_EVENT_POINTER_DOWN || out->type == SCRYPORT_EVENT_POINTER_UP) {
+            size_t bi = obj_find(d, ev, "button");
+            const char *b = bi != NONE && d->v[bi].kind == J_STR ? d->pool.p + d->v[bi].a : NULL;
+            size_t bn = b != NULL ? d->v[bi].b : 0;
+
+            if (b != NULL && method_is(b, bn, "left")) {
+                out->button = 1;
+            } else if (b != NULL && method_is(b, bn, "middle")) {
+                out->button = 2;
+            } else if (b != NULL && method_is(b, bn, "right")) {
+                out->button = 3;
+            } else {
+                return event_fail(r, index, "'button' must be left, middle or right");
+            }
+        } else if (out->type == SCRYPORT_EVENT_WHEEL) {
+            if (!event_int(r, d, ev, index, "dx", &out->dx) || !event_int(r, d, ev, index, "dy", &out->dy)) {
+                return 0;
+            }
+        }
+        return 1;
+    case SCRYPORT_EVENT_KEY_DOWN:
+    case SCRYPORT_EVENT_KEY_UP:
+        return event_string(r, d, ev, index, "key", 1, &src->key, &src->key_len);
+    case SCRYPORT_EVENT_TEXT:
+        return event_string(r, d, ev, index, "text", 0, &src->text, &src->text_len);
+    }
+    return event_fail(r, index, "unknown type");
+}
+
+static int m_dispatch(Rpc *r, const Doc *d, size_t params, Buf *out)
+{
+    Adapter *a = r->a;
+    size_t arr = params != NONE ? obj_find(d, params, "events") : NONE;
+    size_t e, index;
+    Buf tmp = {NULL, 0, 0, 0};
+    scryport_event ev;
+    EventSrc src;
+
+    if (arr == NONE || d->v[arr].kind != J_ARR || d->v[arr].count < 1 || d->v[arr].count > MAX_EVENTS) {
+        return rpc_fail(r, ERR_INVALID_PARAMS, "'events' must be an array of 1 to 64 events");
+    }
+    /* Every event is checked before the first one is delivered. */
+    for (e = d->v[arr].first, index = 0; e != NONE; e = d->v[e].next, index++) {
+        if (!event_parse(r, d, e, index, &ev, &src)) {
+            return r->code;
+        }
+    }
+    for (e = d->v[arr].first, index = 0; e != NONE; e = d->v[e].next, index++) {
+        int handled;
+
+        (void)event_parse(r, d, e, index, &ev, &src);
+        /* The callback gets NUL-terminated copies (the request's strings are not terminated). */
+        tmp.len = 0;
+        if (src.key != NULL) {
+            buf_put(&tmp, src.key, src.key_len);
+        } else if (src.text != NULL) {
+            buf_put(&tmp, src.text, src.text_len);
+        }
+        buf_putc(&tmp, '\0');
+        if (tmp.failed) {
+            buf_free(&tmp);
+            return rpc_oom(r);
+        }
+        if (src.key != NULL) {
+            ev.key = tmp.p;
+        } else if (src.text != NULL) {
+            ev.text = tmp.p;
+        }
+        handled = a->dispatch(&ev, a->user) == 0;
+        if (!handled) {
+            char msg[100];
+
+            (void)snprintf(msg, sizeof msg, "the application did not handle event %zu (%s)", index,
+                           EVENT_NAMES[(size_t)ev.type - 1]);
+            buf_free(&tmp);
+            r->index = (int64_t)index;
+            return rpc_fail(r, ERR_APP_FAILED, msg);
+        }
+    }
+    buf_free(&tmp);
+    buf_puts(out, "{\"frame\":");
+    buf_u64(out, a->frame);
+    buf_puts(out, ",\"events\":");
+    buf_u64(out, (uint64_t)d->v[arr].count);
+    buf_putc(out, '}');
+    return 0;
+}
+
+/* ==== Log.subscribe and Log.entryAdded (doc/phase5.md section 6.4) =============================== */
+
+static int m_subscribe(Rpc *r, Buf *out)
+{
+    Adapter *a = r->a;
+
+    a->log_subscribed = 1; /* a second subscription changes nothing */
+    buf_puts(out, "{\"frame\":");
+    buf_u64(out, a->frame);
+    buf_putc(out, '}');
+    return 0;
+}
+
+static const char *const LOG_LEVELS[] = {"debug", "info", "warn", "error"};
+
+void scryport_log(int level, const char *message)
+{
+    Adapter *a = &g_adapter;
+    size_t len, keep;
+    int cut = 0;
+    LogEntry *e;
+    char *msg;
+
+    if (!a->active || !a->log_on || message == NULL) {
+        return;
+    }
+    if (a->log_count >= MAX_LOG_QUEUE) {
+        a->log_dropped++;
+        return;
+    }
+    if (a->logq == NULL) {
+        a->logq = calloc(MAX_LOG_QUEUE, sizeof *a->logq);
+        if (a->logq == NULL) {
+            a->log_dropped++;
+            return;
+        }
+    }
+    len = strlen(message);
+    keep = len;
+    if (len > MAX_LOG_MESSAGE) {
+        /* Back up to the start of a UTF-8 sequence (at most 3 bytes, the longest tail of a valid
+         * sequence), so the cut keeps whole characters and invalid input is not erased. */
+        size_t back;
+
+        keep = MAX_LOG_MESSAGE;
+        for (back = 0; back < 3 && ((unsigned char)message[keep] & 0xC0) == 0x80; back++) {
+            keep--;
+        }
+        cut = 1;
+    }
+    msg = malloc(keep + 4);
+    if (msg == NULL) {
+        a->log_dropped++;
+        return;
+    }
+    if (keep > 0) {
+        memcpy(msg, message, keep);
+    }
+    if (cut) {
+        memcpy(msg + keep, "\xE2\x80\xA6", 3); /* U+2026 */
+        keep += 3;
+    }
+    msg[keep] = '\0';
+    e = &a->logq[(a->log_head + a->log_count) % MAX_LOG_QUEUE];
+    e->level = level >= SCRYPORT_LOG_DEBUG && level <= SCRYPORT_LOG_ERROR ? level : SCRYPORT_LOG_INFO;
+    e->frame = a->frame;
+    e->dropped = a->log_dropped;
+    e->msg = msg;
+    e->len = keep;
+    a->log_dropped = 0;
+    a->log_count++;
+}
+
+/* Sends queued entries, oldest first: at most MAX_LOGS_PER_POLL, and none while LOG_BACKLOG_LIMIT bytes
+ * or more are unsent, so the entries cannot fill the backlog that ends the connection. The check is
+ * made before every entry, because one entry can be much larger than its message (escapes). */
+static void emit_logs(Adapter *a)
+{
+    size_t sent;
+
+    if (!a->log_subscribed) {
+        return;
+    }
+    for (sent = 0; sent < MAX_LOGS_PER_POLL && a->log_count > 0 && a->active; sent++) {
+        LogEntry *e = &a->logq[a->log_head];
+
+        if (a->wbuf.len - a->wpos >= LOG_BACKLOG_LIMIT) {
+            break;
+        }
+        buf_puts(&a->wbuf, "{\"jsonrpc\":\"2.0\",\"method\":\"Log.entryAdded\",\"params\":{\"frame\":");
+        buf_u64(&a->wbuf, e->frame);
+        buf_puts(&a->wbuf, ",\"level\":\"");
+        buf_puts(&a->wbuf, LOG_LEVELS[e->level]);
+        buf_puts(&a->wbuf, "\",\"message\":");
+        put_json_string(&a->wbuf, e->msg, e->len);
+        if (e->dropped > 0) {
+            buf_puts(&a->wbuf, ",\"dropped\":");
+            buf_u64(&a->wbuf, e->dropped);
+        }
+        buf_puts(&a->wbuf, "}}\n");
+        free(e->msg);
+        memset(e, 0, sizeof *e);
+        a->log_head = (a->log_head + 1) % MAX_LOG_QUEUE;
+        a->log_count--;
+        if (a->wbuf.failed || a->wbuf.len - a->wpos > MAX_WRITE_BACKLOG) {
+            connection_lost(a);
+        }
+    }
+}
+
 /* The request id as JSON text: a number keeps its text, a string is written again. False for an id
  * that is not a string, number or null. */
 static int write_id(Buf *b, const Doc *d, size_t i)
@@ -2354,6 +2892,7 @@ static void handle_line(Adapter *a, const char *line, size_t n)
 
     r.a = a;
     r.code = 0;
+    r.index = -1;
     memset(&r.msg, 0, sizeof r.msg);
     rc = doc_parse(&d, line, n, &root);
     if (rc != P_OK) {
@@ -2426,6 +2965,12 @@ static void handle_line(Adapter *a, const char *line, size_t n)
         rc = m_tree(&r, &d, params, &res);
     } else if (method_is(method, mlen, "Scene.getNode")) {
         rc = m_node(&r, &d, params, &res);
+    } else if (method_is(method, mlen, "Renderer.captureFrame")) {
+        rc = m_capture(&r, &d, params, &res);
+    } else if (method_is(method, mlen, "Input.dispatchEvent")) {
+        rc = m_dispatch(&r, &d, params, &res);
+    } else if (method_is(method, mlen, "Log.subscribe")) {
+        rc = m_subscribe(&r, &res);
     } else {
         rc = m_metrics(&r, &res);
     }
@@ -2433,7 +2978,7 @@ static void handle_line(Adapter *a, const char *line, size_t n)
         rc = rpc_oom(&r);
     }
     if (rc != 0) {
-        send_error(a, id_json, id_len, rc, r.msg.p != NULL ? r.msg.p : "", r.msg.len);
+        send_error_data(a, id_json, id_len, rc, r.msg.p != NULL ? r.msg.p : "", r.msg.len, r.index);
     } else {
         send_result(a, id_json, id_len, res.p, res.len);
     }
@@ -2530,6 +3075,9 @@ static void poll_core(Adapter *a, double interval_ms, int has_interval)
     if (a->active) {
         answer_due(a);
     }
+    if (a->active) {
+        emit_logs(a);
+    }
 }
 
 /* ---- the public API ---- */
@@ -2573,6 +3121,9 @@ void scryport_init(const scryport_config *config)
     g_adapter.state = config->state;
     g_adapter.scene = config->scene;
     g_adapter.metrics = config->metrics;
+    g_adapter.capture = config->capture;
+    g_adapter.dispatch = config->dispatch;
+    g_adapter.log_on = config->log != 0;
     g_adapter.user = config->user;
     g_adapter.active = 1;
 }

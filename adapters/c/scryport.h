@@ -13,6 +13,12 @@
  * code at all (the default is 1; it does not depend on NDEBUG).
  *
  * All strings are NUL-terminated UTF-8. Invalid UTF-8 is replaced with U+FFFD when it is written.
+ *
+ * Optional methods of Phase 5 (doc/phase5.md section 6): Renderer.captureFrame (config.capture),
+ * Input.dispatchEvent (config.dispatch) and Log.subscribe (config.log, with scryport_log()). The
+ * adapter offers a method only when its config field is set. scryport_config grew at its end: an
+ * object compiled with an older scryport.h must not be linked with a newer scryport.c or
+ * libscryport.a (rebuild it).
  */
 #ifndef SCRYPORT_H
 #define SCRYPORT_H
@@ -51,6 +57,39 @@ typedef void (*scryport_scene_fn)(scryport_scene *scene, void *user);
  * (zero or more) and do not close it. Returns 0 on success. Any other value fails the request. */
 typedef int (*scryport_metrics_fn)(scryport_json *extra, void *user);
 
+/* The frame of one Renderer.captureFrame request, owned by the adapter and valid only inside the
+ * capture callback. */
+typedef struct scryport_frame scryport_frame;
+
+/* Hands the pixels of the frame that was just presented to scryport_frame_rgba(), exactly once.
+ * Returns 0 on success. Any other return value fails the request. */
+typedef int (*scryport_capture_fn)(scryport_frame *frame, void *user);
+
+/* The kinds of input event of Input.dispatchEvent. */
+typedef enum scryport_event_type {
+    SCRYPORT_EVENT_POINTER_MOVE = 1,
+    SCRYPORT_EVENT_POINTER_DOWN = 2,
+    SCRYPORT_EVENT_POINTER_UP = 3,
+    SCRYPORT_EVENT_WHEEL = 4,
+    SCRYPORT_EVENT_KEY_DOWN = 5,
+    SCRYPORT_EVENT_KEY_UP = 6,
+    SCRYPORT_EVENT_TEXT = 7
+} scryport_event_type;
+
+/* One input event. The strings are valid only during the callback. */
+typedef struct scryport_event {
+    scryport_event_type type;
+    int32_t x, y;     /* pointer and wheel events: window pixels */
+    int32_t button;   /* pointer_down, pointer_up: 1 left, 2 middle, 3 right; else 0 */
+    int32_t dx, dy;   /* wheel: steps, dy > 0 is down, dx > 0 is right; else 0 */
+    const char *key;  /* key_down, key_up: an X keysym name; else NULL */
+    const char *text; /* text: UTF-8; else NULL */
+} scryport_event;
+
+/* Feeds one event into the application's input handling. Returns 0 when the application handled
+ * it, anything else when it did not (the remaining events of the request are then not delivered). */
+typedef int (*scryport_dispatch_fn)(const scryport_event *event, void *user);
+
 typedef struct scryport_config {
     const char *app_name;        /* NULL is "" */
     const char *app_version;     /* NULL is "" */
@@ -58,6 +97,9 @@ typedef struct scryport_config {
     scryport_scene_fn scene;     /* NULL: Scene.getTree and Scene.getNode are not offered */
     scryport_metrics_fn metrics; /* NULL: extra is {} */
     void *user;                  /* passed to every callback */
+    scryport_capture_fn capture;   /* NULL: Renderer.captureFrame is not offered */
+    scryport_dispatch_fn dispatch; /* NULL: Input.dispatchEvent is not offered */
+    int log;                       /* nonzero: Log.subscribe is offered and scryport_log() forwards */
 } scryport_config;
 
 /*
@@ -76,6 +118,45 @@ void scryport_init(const scryport_config *config);
  * callback.
  */
 void scryport_poll(void);
+
+/*
+ * Writes the frame of a Renderer.captureFrame request: raw RGBA8 pixels, 4 bytes per pixel in the
+ * order R, G, B, A, top row first. Call it exactly once, from the capture callback.
+ *
+ *   width, height  at least 1, and at most 2^26 pixels (width * height) in all
+ *   stride         the number of bytes from the start of one row to the start of the row below
+ *                  it, at least width * 4 in absolute value. It may be negative: for a buffer that
+ *                  stores the bottom row first pass the start of the top row and -(width * 4)
+ *   pixels         the first (top) row; it needs to stay valid only during the call
+ *
+ * The file is written during the call (the adapter creates it, never overwriting an existing file
+ * or following a symbolic link, and removes it again when the request fails). Returns 0 on success
+ * and -1 on failure: sizes out of range, a second call, a write error, or a NULL frame. `frame` is
+ * valid only inside the capture callback it was passed to. A callback that returns 0 without a
+ * successful call still fails the request.
+ */
+int scryport_frame_rgba(scryport_frame *frame, int32_t width, int32_t height, ptrdiff_t stride,
+                        const void *pixels);
+
+#define SCRYPORT_LOG_DEBUG 0
+#define SCRYPORT_LOG_INFO 1
+#define SCRYPORT_LOG_WARN 2
+#define SCRYPORT_LOG_ERROR 3
+
+/*
+ * Queues one log entry for the supervisor (`scryport inspect log`, `scryport wait log`). `level` is
+ * one of the SCRYPORT_LOG_* values (any other value is taken as SCRYPORT_LOG_INFO); `message` is
+ * copied. Call it after scryport_init(), from the thread that calls scryport_poll(), at any time
+ * (also from inside a callback). It does nothing when `message` is NULL, when config.log is 0, and
+ * when the adapter is not connected, so an application started outside scryport never collects
+ * entries.
+ *
+ * At most 1,000 entries wait to be sent (further ones are dropped and counted, the count is sent
+ * with the next entry that is queued), scryport_poll() sends at most 256 per call and none while 1
+ * MiB of earlier output is still unsent, and a message is cut at a UTF-8 boundary to 65,536 bytes
+ * (plus U+2026). Entries logged before the supervisor subscribes are kept and sent afterwards.
+ */
+void scryport_log(int level, const char *message);
 
 /* Closes the connection and frees everything the adapter holds. Safe to call at any time and
  * repeatedly (not from inside a callback). scryport_poll() does nothing afterwards. */
