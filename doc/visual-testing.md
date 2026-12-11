@@ -120,7 +120,7 @@ A step is an object with exactly one of `run`, `expect_screenshot` and `sleep_ms
 
 | Key | Also allowed | What it does |
 | --- | --- | --- |
-| `run` | `expect` | Runs one scryport command given as an argument array, such as `["click", "100", "100"]`. Allowed: `status`, `logs`, `windows`, `resize`, `screenshot`, `move`, `click`, `drag`, `scroll`, `key`, `type`, every `wait` and every `inspect`. `--timeout` sets the step's deadline. `--session` and `--verbose` are not allowed. A relative `--output` of `screenshot` or `inspect` is written under the scenario's artifacts directory |
+| `run` | `expect` | Runs one scryport command given as an argument array, such as `["click", "100", "100"]`. Allowed: `status`, `logs`, `windows`, `resize`, `screenshot`, `move`, `click`, `drag`, `scroll`, `key`, `type`, `dispatch`, every `wait` and every `inspect`. `--timeout` sets the step's deadline. `--session` and `--verbose` are not allowed. A relative `--output` of `screenshot` or `inspect` (`state`, `tree` and `frame`) is written under the scenario's artifacts directory |
 | `expect_screenshot` | `mask`, `threshold`, `max_diff_pixels`, `stable_ms`, `timeout_ms` | Checks the whole screen against the baseline file named by the value (section 3.3) |
 | `sleep_ms` | | Sleeps 0 to 60000 ms. For applications that animate all the time and have no Debug Adapter |
 
@@ -143,6 +143,41 @@ $ scryport test badptr.json
 (The steps were `["type", "café"]`, `["key", "ctrl+NoSuchKey"]` and `["inspect", "state", "--pointer", "camera/yaw"]`.)
 
 `test` only launches the application; it does not wait for a Debug Adapter. For an application that embeds one, start `steps` with `{"run": ["wait", "adapter"]}`, before any `inspect` step (section 3.4).
+
+The commands that use the adapter beyond `inspect state`, `tree`, `node` and `metrics` work as steps too, after the `wait adapter` step: `click --node ID` (and `move`, `scroll`) instead of computed coordinates, `dispatch EVENTS` to feed input events to the application without X, `wait log --match REGEX` and `inspect log` to wait for and read the application's own log, and `inspect frame --output frame.png` to save the application's own frame (the file lands in the scenario's artifacts directory). Two further mistakes are found at load time, as `usage` errors at `/steps/<i>/run`: the JSON of a `dispatch` step that is not valid events, and a `wait log --match` that is not a regular expression. A `wait log` step should name the entry it waits for (`--match`, and `--since` when an earlier entry could match too); if none comes before the step's deadline the step fails with `timeout`. These commands were run as steps against the C fixture started with `--ext` (`scryport launch -- scryport-c-fixture --ext`):
+
+```json
+{
+  "scenario": 1,
+  "name": "c-fixture-ext",
+  "launch": ["--width", "800", "--height", "600", "--timeout", "30000", "--", "scryport-c-fixture", "--ext"],
+  "steps": [
+    {"run": ["wait", "adapter"]},
+    {"run": ["click", "--node", "box-2"]},
+    {"run": ["wait", "log", "--match", "selected box-2"]},
+    {"run": ["inspect", "state", "--pointer", "/selected"], "expect": {"/state": "box-2"}},
+    {"run": ["dispatch", "{\"type\":\"key_down\",\"key\":\"Escape\"}"]},
+    {"run": ["wait", "log", "--since", "2", "--match", "selection cleared"]},
+    {"run": ["inspect", "state", "--pointer", "/selected"], "expect": {"/state": null}},
+    {"run": ["inspect", "frame", "--output", "frame.png"]}
+  ]
+}
+```
+
+```
+$ scryport test c-fixture-ext.json --artifacts out
+{"ok":true,"passed":1,"failed":0,"errors":0,"skipped":0,"updated":0,"elapsed_ms":327,"artifacts":"/work/out","report":"/work/out/report.json","scenarios":[{"name":"c-fixture-ext","file":"/work/c-fixture-ext.json","status":"passed","steps":8,...}]}
+[exit=0]
+$ ls out/c-fixture-ext
+frame.png
+```
+
+With `{"run": ["dispatch", "{\"type\":\"jump\"}"]}` or `["wait", "log", "--match", "("]` as the step, nothing is started:
+
+```
+{"ok":false,"error":{"code":"usage","message":"scenario /work/bad-dispatch.json: invalid value '{\"type\":\"jump\"}' for '<EVENTS>': event 0: unknown type 'jump' (pointer_move, pointer_down, pointer_up, wheel, key_down, key_up, text) (at /steps/0/run)","details":{"file":"/work/bad-dispatch.json","pointer":"/steps/0/run"}}}
+{"ok":false,"error":{"code":"usage","message":"scenario /work/bad-regex.json: invalid --match regex: regex parse error:\n    (\n    ^\nerror: unclosed group (at /steps/0/run)","details":{"file":"/work/bad-regex.json","pointer":"/steps/0/run"}}}
+```
 
 **`expect`** maps JSON Pointers (RFC 6901) to expected values. After the command succeeds, the JSON it would have printed (including `ok`) is looked up at each pointer. The step holds when every value equals the expected one. Equality is JSON equality: object key order does not matter, `1` equals `1.0`. A pointer that points at nothing is a mismatch. For example `{"/windows/0/width": 640}` or `{"/state": "cube-2"}`. A failing `expect` is `expect_mismatch`:
 

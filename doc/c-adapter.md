@@ -1,6 +1,6 @@
 # Embedding the scryport Debug Adapter in a C or C++ application
 
-This guide is for C and C++ developers (and for developers of languages that can call C functions) who want `scryport inspect` and `scryport wait frames` to work with their application. The adapter is the header `adapters/c/scryport.h` and the source `adapters/c/scryport.c` of this repository. It speaks the [Debug Protocol](./debug-protocol.md) (version 1) and implements all six of its methods under the same rules as the [Odin adapter](./odin-adapter.md); only the way you describe state and scene differs, because C has no reflection. Agents that use the result should read [agent-guide.md](./agent-guide.md). The design is in [phase4.md](./phase4.md) (section 6).
+This guide is for C and C++ developers (and for developers of languages that can call C functions) who want `scryport inspect` and `scryport wait frames` to work with their application. The adapter is the header `adapters/c/scryport.h` and the source `adapters/c/scryport.c` of this repository. It speaks the [Debug Protocol](./debug-protocol.md) (version 1) and implements its six methods under the same rules as the [Odin adapter](./odin-adapter.md); only the way you describe state and scene differs, because C has no reflection. Three more methods are optional and you switch them on in the config: the frame the application rendered (section 3.5), input events (section 3.6) and the application's log (section 3.7). Agents that use the result should read [agent-guide.md](./agent-guide.md). The design is in [phase4.md](./phase4.md) (section 6) and, for the optional methods, [phase5.md](./phase5.md) (sections 6 and 8).
 
 The adapter is optional and inert outside scryport: it does nothing unless the application was started by `scryport launch`. It has no threads and needs only libc. The application calls `scryport_poll()` once per frame, and everything (reading requests, running your callbacks, writing answers) happens inside that call.
 
@@ -35,9 +35,9 @@ $ make -C adapters/c check
 build/scryport_test
 scryport_test: skipping the locale assertions: no locale with a decimal comma is installed
 scryport_test: skipping the locale assertions: no locale with a decimal comma is installed
-scryport_test: 33 tests passed (1775 checks)
+scryport_test: 48 tests passed (3225 checks)
 build/scryport_off_test
-scryport_off_test: ok (7 checks)
+scryport_off_test: ok (8 checks)
 build/scryport_cxx_test
 scryport_cxx_test: ok (scryport-c 0.1.0)
 make check: ok
@@ -118,10 +118,13 @@ typedef struct scryport_config {
     scryport_scene_fn scene;     /* NULL: Scene.getTree and Scene.getNode are not offered */
     scryport_metrics_fn metrics; /* NULL: extra is {} */
     void *user;                  /* passed to every callback */
+    scryport_capture_fn capture;   /* NULL: Renderer.captureFrame is not offered */
+    scryport_dispatch_fn dispatch; /* NULL: Input.dispatchEvent is not offered */
+    int log;                       /* nonzero: Log.subscribe is offered and scryport_log() forwards */
 } scryport_config;
 ```
 
-Everything except the names is optional. A method is offered (listed in `methods` and answered) only when you gave what it needs. Initialise the struct with `= {0}` and set the fields you use.
+Everything except the names is optional. A method is offered (listed in `methods` and answered) only when you gave what it needs. Initialise the struct with `= {0}` and set the fields you use. The last three fields were added with the optional methods, at the end of the struct: a zero-initialised config from before them offers exactly the six methods, and nothing else has to change in your code. The struct grew, so an object file compiled with an older `scryport.h` must not be linked with a newer `scryport.c` or `libscryport.a`: rebuild everything that includes the header (take both from the same checkout).
 
 | Method | Offered when |
 | --- | --- |
@@ -130,6 +133,9 @@ Everything except the names is optional. A method is offered (listed in `methods
 | `Renderer.waitFrames` | always |
 | `Runtime.getState` | `state` is set |
 | `Scene.getTree`, `Scene.getNode` | `scene` is set |
+| `Renderer.captureFrame` | `capture` is set |
+| `Input.dispatchEvent` | `dispatch` is set |
+| `Log.subscribe` | `log` is nonzero |
 
 `app_name` and `app_version` appear in `status` as `app`. All callbacks are called inside `scryport_poll()`, on the thread that called it, with your `user` pointer. They run at a frame boundary, so they see a consistent application and need no locking.
 
@@ -263,6 +269,117 @@ static int write_metrics(scryport_json *extra, void *user) {
 
 Without a `metrics` callback `extra` is `{}`.
 
+### 3.5 The frame: `capture` and `scryport_frame_rgba`
+
+`scryport inspect frame` saves the frame the application itself rendered as a PNG. Set `config.capture` to a function that hands the pixels over. It is called inside `scryport_poll()` when the request arrives, and it calls `scryport_frame_rgba` once:
+
+```c
+int scryport_frame_rgba(scryport_frame *frame, int32_t width, int32_t height, ptrdiff_t stride,
+                        const void *pixels);
+```
+
+```c
+/* Renderer.captureFrame: hand over the pixels of the frame that was just presented. */
+static int capture(scryport_frame *frame, void *user) {
+    const app *a = user;
+    return scryport_frame_rgba(frame, WIDTH, HEIGHT, WIDTH * 4, a->pixels);
+}
+```
+
+- The pixels are RGBA8, 4 bytes per pixel in the order R, G, B, A, the top row first. `stride` is the number of bytes from the start of one row to the start of the next, at least `width * 4` in absolute value, and it may be negative: for a buffer whose bottom row comes first (what `glReadPixels` gives), pass a pointer to the start of the top row (the last row in memory) and `-(ptrdiff_t)width * 4`. `pixels` has to stay valid only during the call.
+- `scryport_frame_rgba` writes the file during the call (the supervisor names it; the adapter creates it with mode 0600 and never overwrites an existing file or follows a symbolic link) and returns 0, or -1 on failure: `width` or `height` below 1, more than 2^26 pixels (67,108,864), a row stride that cannot hold a row, `pixels` or `frame` NULL, a second call in the same request, or a write error. The callback returns 0 when it succeeded and anything else to fail the request; a callback that returns 0 without a successful call fails the request too.
+- The request fails with an `adapter_error` and one of these messages: "the application failed to produce a frame" (the callback returned non-zero, or no successful call), "the frame is too large", "the frame size is invalid", or "the frame could not be written: <reason>" (`<reason>` is the `strerror` text). An existing file or symbolic link at the path gives "File exists", and the adapter never removes a file it did not create. A file that was started is removed again when the request fails.
+- The write happens inside `poll`: 1.2 MB at 640x480, 8.3 MB at 1920x1080 (up to 256 MiB at the limit), a few milliseconds into the RAM-backed session directory. You pay it only when an agent asks for a frame.
+- Give the adapter the pixels your application rendered. For a program that draws with OpenGL, read your own render target (a framebuffer object you rendered into, or a software framebuffer), not the default framebuffer after the buffer swap: the contents of the back buffer after presenting are undefined, so such a read can give a different picture from the one the user sees. The C fixture reads its X window with `XGetImage`, which is fine for a plain Xlib program but needs the whole window on the screen: on a screen smaller than the window the call fails with `BadMatch` and Xlib's default error handler ends the program. Keep the window inside the screen, or install your own X error handler.
+
+`app`, `WIDTH`, `HEIGHT` and `pixels` belong to the program of section 5.1 (a made-up 280x44 framebuffer). The C fixture offers the same method with `--ext`, and the PNG it writes is the same as the X screenshot of its window (`compare` reports 0 differing pixels, see the runs in section 4).
+
+### 3.6 Input events: `dispatch`
+
+`scryport dispatch` hands input events to the application's own input handling without X, which is useful when a key is not on the X keyboard layout or the pointer must not move. Set `config.dispatch` to a function that takes one event at a time and feeds it into the same code your real input reaches. It is called inside `scryport_poll()`, once per event, in order:
+
+```c
+typedef struct scryport_event {
+    scryport_event_type type;
+    int32_t x, y;     /* pointer and wheel events: window pixels */
+    int32_t button;   /* pointer_down, pointer_up: 1 left, 2 middle, 3 right; else 0 */
+    int32_t dx, dy;   /* wheel: steps, dy > 0 is down, dx > 0 is right; else 0 */
+    const char *key;  /* key_down, key_up: an X keysym name; else NULL */
+    const char *text; /* text: UTF-8; else NULL */
+} scryport_event;
+```
+
+`type` is one of `SCRYPORT_EVENT_POINTER_MOVE` (1), `POINTER_DOWN`, `POINTER_UP`, `WHEEL`, `KEY_DOWN`, `KEY_UP` and `TEXT` (7). Fields a type does not use are 0 or NULL. The function returns 0 when the application handled the event and anything else when it did not. This one (from the program of section 5.1) handles a left click on a button and the Escape key, and refuses everything else:
+
+```c
+/* Input.dispatchEvent: feed one event into the same code the real input would reach. */
+static int dispatch(const scryport_event *event, void *user) {
+    app *a = user;
+    switch (event->type) {
+    case SCRYPORT_EVENT_POINTER_DOWN:
+        if (event->button != 1) {
+            return 1; /* only the left button is handled: the request fails with this event's index */
+        }
+        for (int i = 0; i < 3; i++) {
+            const scryport_rect *r = &a->buttons[i].rect;
+            if (event->x >= r->x && event->x < r->x + r->width && event->y >= r->y &&
+                event->y < r->y + r->height) {
+                a->buttons[i].pushed = 1;
+                a->last_action = a->buttons[i].label;
+                char message[64];
+                snprintf(message, sizeof message, "pushed %s", a->buttons[i].label);
+                scryport_log(SCRYPORT_LOG_INFO, message);
+            }
+        }
+        return 0;
+    case SCRYPORT_EVENT_POINTER_MOVE:
+    case SCRYPORT_EVENT_POINTER_UP:
+        return 0;
+    case SCRYPORT_EVENT_KEY_DOWN:
+        if (event->key != NULL && strcmp(event->key, "Escape") == 0) {
+            for (int i = 0; i < 3; i++) {
+                a->buttons[i].pushed = 0;
+            }
+            scryport_log(SCRYPORT_LOG_WARN, "all buttons released");
+            return 0;
+        }
+        return 1;
+    default:
+        return 1; /* wheel, text and the other keys are not handled */
+    }
+}
+```
+
+- The adapter checks the shape of every event before it delivers the first (the JSON types, the int32 range of the numbers, the button names, a non-empty `key`, no NUL byte in `key` or `text`, 1 to 64 events). A request with a bad event delivers nothing and gets `-32602` ("event 2: 'button' must be left, middle or right", ...). `scryport dispatch` has already checked the same things, and the ranges and key names, so this is a second line of defence for other clients.
+- When your function returns non-zero for an event, the adapter stops. The earlier events stay delivered, the later ones are not delivered, and the request fails with the message "the application did not handle event <i> (<type>)" and `"data": {"index": i}` (`scryport dispatch` shows it as `adapter_error`, `details.data.index`). Return 0 for every event you accept, also one that changes nothing, such as `pointer_up`.
+- `key` and `text` point into the adapter's memory and are valid only until the function returns. Copy them if you keep them.
+- Your function runs in the frame, inside `poll`, on the thread that calls it. Most applications change their state in it and draw the result in the next frame, so agents follow a `dispatch` with `scryport wait frames`.
+
+### 3.7 The log: `log` and `scryport_log`
+
+Set `config.log = 1` and call `scryport_log` wherever your application logs. `scryport inspect log` and `scryport wait log` then show the entries, numbered, also after the application exited:
+
+```c
+#define SCRYPORT_LOG_DEBUG 0
+#define SCRYPORT_LOG_INFO 1
+#define SCRYPORT_LOG_WARN 2
+#define SCRYPORT_LOG_ERROR 3
+void scryport_log(int level, const char *message);
+```
+
+```c
+scryport_log(SCRYPORT_LOG_INFO, "counter started");
+
+char message[64];
+snprintf(message, sizeof message, "pushed %s", a->buttons[i].label);
+scryport_log(SCRYPORT_LOG_INFO, message);
+```
+
+- Call it after `scryport_init`, from the thread that calls `scryport_poll`, at any time, also from inside a callback. `message` is copied. A `level` outside 0 to 3 is taken as `SCRYPORT_LOG_INFO`.
+- It does nothing when `message` is NULL, when `config.log` is 0, and when the adapter is not connected (`SCRYPORT_DEBUG_SOCKET` was not set, or the connection failed or ended), so an application started outside scryport collects nothing and the call is cheap to leave in.
+- Entries wait in a queue of at most 1,000 until `scryport_poll` sends them, at most 256 per call and none while 1 MiB or more of earlier output is still unsent (checked before each entry), so a burst cannot end the connection. When the queue is full the new entry is dropped, and the number of dropped entries is sent with the next entry that is queued (as `dropped`). Entries logged before the supervisor subscribes are kept and sent after it has. A message of more than 65,536 bytes is cut at a character boundary and ends with `…`. Invalid UTF-8 is replaced with U+FFFD.
+- The entry's `frame` is the number of `poll` calls so far, 0 before the first one. An entry reaches the supervisor in the `poll` after the call (the same `poll`, when it is made from a callback), so an agent that reads the log right after an action can be a moment early: `scryport wait log --since N --match REGEX` is the reliable way to wait for an entry.
+
 ## 4. What the methods return
 
 | Method | CLI | Result |
@@ -273,8 +390,13 @@ Without a `metrics` callback `extra` is `{}`.
 | `Scene.getNode` | `inspect node ID` | `{"frame": N, "node": {...}}`; an unknown id is error `-32001` (`node_not_found`) |
 | `Renderer.getMetrics` | `inspect metrics` | `{"frame": N, "fps", "frame_time_ms": {"last","avg","max"}, "extra": {...}}` |
 | `Renderer.waitFrames` | `wait frames` | `{"frame": M}` after `count` further polls |
+| `Renderer.captureFrame` | `inspect frame` | `{"frame": N, "width", "height", "format": "rgba8"}`; the pixels are in the file the supervisor named (section 3.5), which it turns into a PNG |
+| `Input.dispatchEvent` | `dispatch` | `{"frame": N, "events": K}` after the events were delivered (section 3.6) |
+| `Log.subscribe` | `inspect log`, `wait log` | `{"frame": N}`; then the entries follow as `Log.entryAdded` notifications (section 3.7) |
 
 `frame` is the number of `poll` calls so far, counting from 1. For `waitFrames` with `count` N, a request read in poll k is answered in poll k+N: the reading poll is not counted. Requests with bad parameters get `-32602` (messages such as "'depth' must be a positive integer" and "'count' must be an integer from 1 to 600"); unknown methods `-32601` ("method not found: <method>"). A request that echoes text from the request in its message (an unknown method, an unknown node id) echoes at most 256 bytes of it, cut at a character boundary, followed by "…" when it was cut. The supervisor never sends such requests; the cut only keeps a hostile line from producing an answer over the size cap.
+
+The methods that you did not switch on answer `-32601` ("method not found: Renderer.captureFrame", ...) and the commands report `method_not_supported`. The errors of the new ones are in sections 3.5 and 3.6; a request that is not shaped as the protocol says gets `-32602` ("'path' must be a string", "'path' must not contain a NUL byte", "'events' must be an array of 1 to 64 events").
 
 The fixture, launched and asked (the whole tree, the same cut off at depth 1, one label, one node, a missing node):
 
@@ -314,6 +436,31 @@ $ scryport stop
 ```
 
 The screenshot taken after the click shows the white frame around the blue box (`tests/c_adapter.rs` checks it pixel by pixel).
+
+With `--ext` the fixture also offers the three optional methods (`tests/c_adapter_ext.rs`). The same box, selected by node instead of coordinates, with the log, the frame and a dispatched click (the session name is `default`; a start-up entry such as `started` may arrive a moment after `wait adapter`, so the first `inspect log` can be empty):
+
+```
+$ scryport launch --width 800 --height 600 -- ./c-fixture --ext
+$ scryport wait adapter
+{"ok":true,"session":"default","adapter":{"state":"connected","reason":null,"protocol":1,"name":"scryport-c","version":"0.1.0","app":{"name":"scryport-c-fixture","version":"0.1.0"},"methods":["Application.getInfo","Runtime.getState","Scene.getTree","Scene.getNode","Renderer.getMetrics","Renderer.waitFrames","Renderer.captureFrame","Input.dispatchEvent","Log.subscribe"],"connected_at_ms":1797007290030}}
+$ scryport click --node box-2
+{"ok":true,"session":"default","position":{"x":400,"y":240},"button":"left","count":1,"node":{"id":"box-2","frame":5,"screen_bounds":{"x":340,"y":180,"width":120,"height":120}}}
+$ scryport wait log --since 1 --match 'selected box-2'
+{"ok":true,"session":"default","entry":{"seq":2,"frame":5,"time_ms":1797007290094,"level":"info","message":"selected box-2"},"last_seq":2}
+$ scryport inspect frame --output frame.png
+{"ok":true,"session":"default","path":"/work/frame.png","width":640,"height":480,"frame":15}
+$ scryport compare frame.png shot.png      # shot.png: screenshot --window of the same window
+{"ok":true,"expected":"frame.png","actual":"shot.png","width":640,"height":480,"diff_pixels":0,"max_delta":0,"bbox":null,"threshold":0,"max_diff_pixels":0,"diff":null}
+$ scryport dispatch '[{"type":"pointer_down","x":100,"y":240,"button":"left"},{"type":"pointer_up","x":100,"y":240,"button":"left"}]'
+{"ok":true,"session":"default","frame":28,"events":2}
+$ scryport dispatch '[{"type":"key_down","key":"Escape"},{"type":"text","text":"x"},{"type":"key_down","key":"Escape"}]'
+{"ok":false,"error":{"code":"adapter_error","message":"the Debug Adapter returned an error: the application did not handle event 1 (text)","details":{"code":-32000,"message":"the application did not handle event 1 (text)","data":{"index":1}}}}
+[exit=1]
+$ scryport inspect log --since 3
+{"ok":true,"session":"default","entries":[{"seq":4,"frame":34,"time_ms":1797007290551,"level":"info","message":"selection cleared"}],"last_seq":4,"missed":0,"truncated":false,"subscribed":true}
+```
+
+The failed `dispatch` delivered its first event (Escape cleared the selection, which is the `selection cleared` entry) and stopped at the `text` event, which the fixture does not handle; the third event was not delivered. Without `--ext` the same commands give `{"ok":false,"error":{"code":"method_not_supported","message":"the Debug Adapter does not support Renderer.captureFrame",...,"details":{"method":"Renderer.captureFrame"}}}` (exit 2).
 
 ## 5. A complete small example
 
@@ -422,6 +569,29 @@ $ scryport stop
 
 `screen_bounds` is `null` because this sketch has no window (it is the node's `bounds` moved by the main window's position). For a graphical application the commands are the same, without `--no-wait`.
 
+### 5.1 The same program with the optional methods
+
+`counter.c` with an `unsigned char pixels[HEIGHT][WIDTH][4]` in `app` (a made-up 280x44 framebuffer that a `draw` function fills once per frame: a button is grey, and red once it was pushed), the `capture` and `dispatch` functions of sections 3.5 and 3.6 and `config.capture = capture; config.dispatch = dispatch; config.log = 1;` was compiled with the flags of section 1 and run. Pushing the button `save` with the left button (a point inside its rectangle, window pixels), then with the right button, which `dispatch` refuses, and releasing everything with Escape:
+
+```
+$ scryport launch --no-wait -- ./counter-ext
+$ scryport inspect frame --output counter.png
+{"ok":true,"session":"default","path":"/work/counter.png","width":280,"height":44,"frame":2}
+$ scryport dispatch '{"type":"pointer_down","x":120,"y":20,"button":"left"}'
+{"ok":true,"session":"default","frame":3,"events":1}
+$ scryport dispatch '{"type":"pointer_down","x":120,"y":20,"button":"right"}'
+{"ok":false,"error":{"code":"adapter_error","message":"the Debug Adapter returned an error: the application did not handle event 0 (pointer_down)","details":{"code":-32000,"message":"the application did not handle event 0 (pointer_down)","data":{"index":0}}}}
+[exit=1]
+$ scryport dispatch '{"type":"key_down","key":"Escape"}'
+{"ok":true,"session":"default","frame":5,"events":1}
+$ scryport inspect log
+{"ok":true,"session":"default","entries":[{"seq":1,"frame":0,"time_ms":1797007290900,"level":"info","message":"counter started"},{"seq":2,"frame":3,"time_ms":1797007290916,"level":"info","message":"pushed save"},{"seq":3,"frame":5,"time_ms":1797007290948,"level":"warn","message":"all buttons released"}],"last_seq":3,"missed":0,"truncated":false,"subscribed":true}
+$ scryport inspect state
+{"ok":true,"frame":6,"state":{"frame_count":6,"last_action":"save"}}
+```
+
+Built with `-DSCRYPORT_ADAPTER=0` (section 6) the same source compiles and runs, the string `SCRYPORT_DEBUG_SOCKET` is not in the executable (`grep -c` prints 0), and scryport sees no adapter.
+
 ## 6. Enabling and disabling
 
 The adapter is on by default. Compile `scryport.c` with `-DSCRYPORT_ADAPTER=0` to turn it off:
@@ -429,7 +599,7 @@ The adapter is on by default. Compile `scryport.c` with `-DSCRYPORT_ADAPTER=0` t
 | Build | Result |
 | --- | --- |
 | default (`SCRYPORT_ADAPTER` 1) | The adapter is compiled in. It connects only when `SCRYPORT_DEBUG_SOCKET` is set. |
-| `-DSCRYPORT_ADAPTER=0` | Every function is empty. The socket code is not compiled in, and the string `SCRYPORT_DEBUG_SOCKET` is not in the executable. `scryport_node` returns 0, `scryport_skip_children` returns 1 and `scryport_node_props` returns NULL. The header is the same, so your code does not change. Use it for release builds. |
+| `-DSCRYPORT_ADAPTER=0` | Every function is empty. The socket code is not compiled in, and the string `SCRYPORT_DEBUG_SOCKET` is not in the executable. `scryport_node` returns 0, `scryport_skip_children` returns 1, `scryport_node_props` returns NULL, `scryport_frame_rgba` returns -1 and `scryport_log` does nothing (the `capture` and `dispatch` callbacks are never called). The header is the same, so your code does not change. Use it for release builds. |
 
 The default is 1, not tied to `NDEBUG` or any debug flag: a release build would silently lose the adapter otherwise. The fixture is built both ways. To check an executable, `grep -c` prints the number of matching lines:
 
@@ -460,7 +630,8 @@ When the environment variable is unset or empty (the application was started out
 - **Memory.** Only `malloc` and friends. The adapter does not use any of your allocators and never frees your memory. The strings of the config and of each node are copied. The memory of one `poll` (the request trees and the answer) is released at the end of that `poll`; the connection's buffers are released by `shutdown`. A failed allocation while handling a request is answered with `-32603` ("out of memory") and the application keeps running.
 - **Large request lines.** The parser reads a request into a tree before handling it, which in the worst case needs about 36 times the size of the line (a 16 MiB line of nothing but `0,` array elements peaked at about 590 MB in the final review). scryport's supervisor sends small requests only, so this matters only with a hostile peer; a line over 16 MiB closes the connection. If your target has little memory and you do not trust the peer, you can compile the adapter out.
 - **Behaviour on trouble.** A failed connect, a disconnect, an incoming line over 16 MiB, or a backlog of 64 MiB of unsent data makes the adapter inert for the rest of the run. The application keeps running unaffected. Sends use `MSG_NOSIGNAL` (or `SO_NOSIGPIPE` on a system that has it instead; the build stops with an `#error` if a system has neither), so a stopped supervisor cannot kill the application with `SIGPIPE`, and the socket is close-on-exec and non-blocking.
-- **Callbacks must be quick and must not block.** They run in the frame. Do not call `scryport_*` functions other than the writers and scene functions from them (`init`, `poll` and `shutdown` are ignored there).
+- **Callbacks must be quick and must not block.** They run in the frame. Do not call `scryport_*` functions other than the writers and scene functions from them (`init`, `poll` and `shutdown` are ignored there). The exceptions are `scryport_frame_rgba`, which only the `capture` callback calls, and `scryport_log`, which any callback may call.
+- **Files and memory of the optional methods.** `capture` writes a file of `width * height * 4` bytes into the session directory during `poll` and removes it when the request fails; the supervisor removes it after it has read it. `scryport_log` allocates a queue of up to 1,000 entries on the first entry (freed by `scryport_shutdown`).
 
 ## 8. C++ and other languages
 
@@ -494,13 +665,13 @@ $ scryport inspect state
 
 Exceptions must not leave a callback (the adapter is C code and does not unwind). The `methods` list shows what the config offers: this program gave no `scene`.
 
-**Other languages.** Anything that can call C functions and hand over a C function pointer can embed the adapter by linking `libscryport.a` (or compiling `scryport.c` into the build): for example Zig or Rust (`extern "C"` declarations and `extern "C" fn` callbacks). You declare the structs and functions of `scryport.h` in the language's own way (the structs are plain C structs: `scryport_rect` is four `int32_t`, `scryport_config` is two string pointers, three function pointers and one `void *`), keep the rules of sections 2 and 3 (one thread, `poll` once per frame, callbacks run inside `poll`), and link libc only. This repository does not ship bindings and tests only C and C++ callers; there is no adapter for those languages beyond this C one. For Odin applications use the [Odin adapter](./odin-adapter.md), which reports state without a hand-written writer.
+**Other languages.** Anything that can call C functions and hand over a C function pointer can embed the adapter by linking `libscryport.a` (or compiling `scryport.c` into the build): for example Zig or Rust (`extern "C"` declarations and `extern "C" fn` callbacks). You declare the structs and functions of `scryport.h` in the language's own way (the structs are plain C structs: `scryport_rect` is four `int32_t`, `scryport_event` is a type, five `int32_t` and two string pointers, `scryport_config` is two string pointers, three function pointers, one `void *`, two more function pointers and one `int`, in the order of the header), keep the rules of sections 2 and 3 (one thread, `poll` once per frame, callbacks run inside `poll`), and link libc only. This repository does not ship bindings and tests only C and C++ callers; there is no adapter for those languages beyond this C one. For Odin applications use the [Odin adapter](./odin-adapter.md), which reports state without a hand-written writer.
 
 ## 9. Security: what you expose is your responsibility
 
 `scryport inspect` returns whatever your `state`, `props` and `metrics` callbacks write, to anyone who can run it for the session. The socket is private to the user (created by the supervisor as `0600` in a `0700` session directory), and the adapter is inert outside scryport, but scryport does not filter what you report. Do not put secrets in them: tokens, passwords, keys, personal data, the contents of private documents. Report identifiers and flags rather than payloads. For production builds, compile the adapter out with `-DSCRYPORT_ADAPTER=0`.
 
-The reverse also holds: the adapter treats the supervisor's messages as input to validate (size cap, JSON syntax, nesting depth, parameter types) and never executes anything on request. It is read-only. It cannot change your state, send input or call your code except the `state`, `scene` and `metrics` callbacks.
+The same holds for the frame, the log and the input: `inspect frame` returns what your `capture` callback hands over, and `inspect log` what you pass to `scryport_log`, to anyone who can run them for the session. The reverse also holds: the adapter treats the supervisor's messages as input to validate (size cap, JSON syntax, nesting depth, parameter types) and never executes anything on request. It cannot change your state or call your code except through the callbacks you gave it: `state`, `scene`, `metrics`, and, if you set them, `capture` (read-only) and `dispatch`. `dispatch` is the one door that changes the application: an agent that can run `scryport dispatch` can feed it events, as it can already through X with `scryport click` and `scryport key`. Leave `capture`, `dispatch` and `log` unset in builds that you ship, or compile the adapter out.
 
 ## 10. Troubleshooting
 
@@ -513,6 +684,14 @@ Start with `scryport status`: the `adapter` object tells you what the supervisor
 | `closed`, `reason` `protocol_error` | The adapter wrote something that is not valid protocol (for example a mismatched copy of the files) |
 | `closed`, `reason` `version_mismatch` | The adapter reports a protocol version this scryport does not support. Update scryport or the adapter files |
 | `inspect` returns `method_not_supported` | You did not give that method what it needs (section 3). `status` lists `adapter.methods` |
+| `inspect frame`, `dispatch`, `inspect log` or `wait log` returns `method_not_supported` | `config.capture`, `config.dispatch` or `config.log` is not set (sections 3.5 to 3.7), or the program was built without them |
+| `inspect frame` is `adapter_error`: "the application failed to produce a frame" | The `capture` callback returned non-zero, or returned 0 without a successful `scryport_frame_rgba` call (a call that returned -1 counts) |
+| `inspect frame` is `adapter_error`: "the frame size is invalid" or "the frame is too large" | A width or height below 1, a `stride` smaller than `width * 4` (in absolute value), or more than 2^26 pixels |
+| `inspect frame` is `adapter_error` with `details.reason` `invalid_frame` | The adapter's answer and the file disagree: something else wrote to or removed the file in the session directory, or `scryport.c` and `scryport.h` are not from the same checkout. The message says which check failed, and `adapter.log` shows the exchange |
+| `dispatch` is `adapter_error`: "the application did not handle event <i> (<type>)" | The `dispatch` callback returned non-zero for that event (`details.data.index`). The earlier events were delivered. Return 0 for events you accept, also those that change nothing |
+| `inspect log` is empty, or lacks the start-up entries, with `subscribed` true | The entries were logged before `scryport_init`, or `config.log` is 0, or they have not arrived yet (they travel in `scryport_poll`: use `wait log`) |
+| `inspect log` shows `dropped` or `missed` | `dropped`: the application logged more than the adapter's queue of 1,000 between two polls. `missed`: the supervisor's buffer (10,000 entries, 8 MiB) pushed old entries out |
+| Crashes or odd values after updating `scryport.c` or `scryport.h` | The config struct grew (section 3). Rebuild every object that includes `scryport.h` |
 | `inspect` returns `timeout` | The application is not calling `scryport_poll` (blocked, hung, or the main loop does not reach it) |
 | `adapter_error` with code `-32000` | A callback returned non-zero or misused the writer (section 3.1): a `double` that is NaN or infinite, a missing key, an unclosed container, invalid JSON or an out-of-range number in `scryport_json_raw`. Or, with the message "result exceeds the 16 MiB message limit", the response was too large: lower `--limit` or shrink `props` |
 | `adapter_error` with `-32603` | An allocation failed inside the adapter (section 7) |

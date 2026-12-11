@@ -27,7 +27,7 @@
 
 | # | 項目 | 決定 |
 | --- | --- | --- |
-| P2-D1 | メソッドの範囲 | 読み取り系の request/response のみとする: `Application.getInfo`、`Runtime.getState`、`Scene.getTree`、`Scene.getNode`、`Renderer.getMetrics`、`Renderer.waitFrames`。イベント購読（`Log.subscribe`）、`Renderer.captureFrame`、`Input.dispatchEvent`、`Window.getBounds`（ウィンドウの位置とサイズは X11 から得られる）、アプリ独自メソッドの呼び出し、状態の変更は扱わない |
+| P2-D1 | メソッドの範囲 | 読み取り系の request/response のみとする: `Application.getInfo`、`Runtime.getState`、`Scene.getTree`、`Scene.getNode`、`Renderer.getMetrics`、`Renderer.waitFrames`。イベント購読（`Log.subscribe`）、`Renderer.captureFrame`、`Input.dispatchEvent`、`Window.getBounds`（ウィンドウの位置とサイズは X11 から得られる）、アプリ独自メソッドの呼び出し、状態の変更は扱わない（Phase 5 で `Input.dispatchEvent` に限って改めた。[phase5.md](./phase5.md) §6.2） |
 | P2-D2 | 接続の向き | supervisor が `debug.sock` で待ち受け、Adapter がクライアントとして接続する。JSON-RPC の要求は supervisor から Adapter へ送る。接続の向きと要求の向きは逆になる |
 | P2-D3 | 経路 | CLI → `ctl.sock` → supervisor → `debug.sock` → Adapter。CLI は Adapter に直接接続せず、Phase 1 と同じく状態を持たない |
 | P2-D4 | プロトコル | JSON-RPC 2.0 を 1 行 1 メッセージ（NDJSON、UTF-8）で送る。公開仕様として独自のバージョン番号を持つ。Phase 1 の CLI ↔ supervisor の内部プロトコルとは別物である |
@@ -466,9 +466,9 @@ M0 の結果（すべて完了。検証用のコードと生データはリポ�
 
 | 項目 | 決める時期 |
 | --- | --- |
-| ノードを指定した入力（`click --node ID` など） | Phase 2 では追加しない。P2-A9 の試行では、エージェントは `screen_bounds` から中心を計算して迷わずクリックできた。ノードの多いシーンや動くシーンでの試行結果を見て、Phase 3 以降で再検討する |
+| ノードを指定した入力（`click --node ID` など） | Phase 2 では追加しない。P2-A9 の試行では、エージェントは `screen_bounds` から中心を計算して迷わずクリックできた。ノードの多いシーンや動くシーンでの試行結果を見て、Phase 3 以降で再検討する（Phase 5 で `move`、`click`、`scroll` の `--node` として扱った。`drag` には加えていない。[phase5.md](./phase5.md) §5、§3.2） |
 | `launch --wait-adapter`（ウィンドウと Adapter の両方を待つ） | Phase 2 では追加しない。P2-A9 の試行では `launch` の後に `wait adapter` を 1 回呼ぶだけで済んだ |
-| イベント通知（`Log.subscribe`）、`Renderer.captureFrame`、`Input.dispatchEvent`、アプリ独自メソッドの呼び出し | Phase 3 以降 |
+| イベント通知（`Log.subscribe`）、`Renderer.captureFrame`、`Input.dispatchEvent`、アプリ独自メソッドの呼び出し | Phase 3 以降（Phase 5 で `Log.subscribe`（通知 `Log.entryAdded`）、`Renderer.captureFrame`、`Input.dispatchEvent` を任意のメソッドとして加えた。Debug Protocol の版は 1 のまま。アプリ独自メソッドの呼び出しと `Window.getBounds` は、引き続き扱わない。[phase5.md](./phase5.md) §6、§3.2、§15） |
 | Adapter の C ABI 化と他言語版、アクセシビリティツリーとの共通化 | Phase 4 |
 | Adapter の配布方法（ソースの取り込みか、パッケージ管理か） | リポジトリ公開前 |
 | フレーム数、ノード数、メッセージの上限などの暫定値 | 決定済み（`wait frames` の既定値 3、`--limit` の既定値 200、メッセージの上限 16 MiB、メトリクスの窓 60 フレーム、`adapter.log` の上限 16 MiB。§7.1、§11、§12 の M0 の結果） |
