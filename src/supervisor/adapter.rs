@@ -7,6 +7,7 @@
 //! wait for the reply with a deadline.
 //!
 //! Adapter traffic is not CLI traffic: nothing here resets the idle timer.
+use super::logbuf;
 use super::state::{Phase, Shared};
 use crate::cli::error::{CliError, ErrorCode};
 use crate::session::dir::{SessionPaths, current_uid};
@@ -42,6 +43,8 @@ pub const APP_GONE_GRACE: Duration = super::MAIN_TICK
     .saturating_add(Duration::from_millis(150));
 
 const GET_INFO: &str = "Application.getInfo";
+const LOG_SUBSCRIBE: &str = "Log.subscribe";
+const LOG_ENTRY_ADDED: &str = "Log.entryAdded";
 /// Bytes read from the socket per `read` call.
 const READ_CHUNK: usize = 64 * 1024;
 /// Bytes read per loop turn at most, so a flooding peer cannot starve the command channel.
@@ -220,7 +223,7 @@ fn not_connected(g: &MutexGuard<'_, super::state::Inner>) -> AdapterFailure {
 }
 
 /// The gate in front of every request: adapter state first, then the method list.
-fn check_request_allowed(s: &AdapterStatus, method: &str) -> Result<(), AdapterFailure> {
+pub fn check_request_allowed(s: &AdapterStatus, method: &str) -> Result<(), AdapterFailure> {
     match (s.state, s.reason) {
         (AdapterState::Connected, _) => {
             let listed = s
@@ -459,6 +462,8 @@ struct Ctx {
 
 enum Pending {
     Handshake,
+    /// The `Log.subscribe` the supervisor sent after the handshake (doc/phase5.md §6.4).
+    Subscribe,
     Request(mpsc::Sender<Reply>),
 }
 
@@ -472,6 +477,8 @@ struct Conn {
     next_id: u64,
     pending: HashMap<u64, Pending>,
     handshaken: bool,
+    /// `Log.subscribe` was sent on this connection: `Log.entryAdded` is accepted.
+    log_sub: bool,
 }
 
 /// Why a connection must be closed.
@@ -511,9 +518,17 @@ impl Closing {
 }
 
 /// A well-formed response.
-enum Message {
-    Notification,
-    Response { id: u64, outcome: Reply },
+enum Message<'a> {
+    /// A message with a method and no id. Only `Log.entryAdded` is defined; the others are
+    /// ignored.
+    Notification {
+        method: &'a str,
+        params: Option<&'a Value>,
+    },
+    Response {
+        id: u64,
+        outcome: Reply,
+    },
 }
 
 fn invalid(note: &str) -> Closing {
@@ -521,7 +536,7 @@ fn invalid(note: &str) -> Closing {
 }
 
 /// Classify one parsed line; `Err` is a protocol violation.
-fn classify(v: &Value) -> Result<Message, Closing> {
+fn classify(v: &Value) -> Result<Message<'_>, Closing> {
     let Some(obj) = v.as_object() else {
         return Err(invalid("not a JSON object"));
     };
@@ -531,7 +546,10 @@ fn classify(v: &Value) -> Result<Message, Closing> {
         return if obj.contains_key("id") {
             Err(invalid("a request from the adapter"))
         } else {
-            Ok(Message::Notification)
+            Ok(Message::Notification {
+                method: obj.get("method").and_then(Value::as_str).unwrap_or(""),
+                params: obj.get("params"),
+            })
         };
     }
     if obj.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
@@ -632,6 +650,7 @@ impl Conn {
             next_id: 1,
             pending: HashMap::new(),
             handshaken: false,
+            log_sub: false,
         }
     }
 
@@ -748,13 +767,27 @@ impl Conn {
         if line.iter().all(u8::is_ascii_whitespace) {
             return None; // empty lines are ignored
         }
-        ctx.log.message("<-", line);
         let v: Value = match serde_json::from_slice(line) {
             Ok(v) => v,
-            Err(e) => return Some(Closing::violation(format!("line is not valid JSON: {e}"))),
+            Err(e) => {
+                ctx.log.message("<-", line);
+                return Some(Closing::violation(format!("line is not valid JSON: {e}")));
+            }
         };
-        let (id, outcome) = match classify(&v) {
-            Ok(Message::Notification) => return None,
+        let message = classify(&v);
+        // `Log.entryAdded` lines are not logged: a chatty application would fill adapter.log
+        // and push the requests and responses out (doc/phase5.md §6.4).
+        if let Ok(Message::Notification {
+            method: LOG_ENTRY_ADDED,
+            params,
+        }) = message
+        {
+            self.on_log_entry(ctx, params);
+            return None;
+        }
+        ctx.log.message("<-", line);
+        let (id, outcome) = match message {
+            Ok(Message::Notification { .. }) => return None,
             Ok(Message::Response { id, outcome }) => (id, outcome),
             Err(c) => return Some(c),
         };
@@ -777,6 +810,10 @@ impl Conn {
                 }
                 None
             }
+            Some(Pending::Subscribe) => {
+                self.on_subscribe_response(ctx, outcome);
+                None
+            }
             Some(Pending::Handshake) => match handshake(outcome) {
                 Ok(info) => {
                     self.handshaken = true;
@@ -785,6 +822,17 @@ impl Conn {
                         info.protocol,
                         info.name.as_deref().unwrap_or("?")
                     ));
+                    // The subscription goes out before the status is `connected`, so a CLI
+                    // that sees `connected` can rely on it having been sent.
+                    if info
+                        .methods
+                        .as_ref()
+                        .is_some_and(|m| m.iter().any(|x| x == LOG_SUBSCRIBE))
+                    {
+                        self.log_sub = true;
+                        ctx.shared.log_subscription_requested();
+                        self.queue_request(ctx, LOG_SUBSCRIBE, json!({}), Pending::Subscribe);
+                    }
                     ctx.shared.update_adapter(|a| {
                         a.state = AdapterState::Connected;
                         a.reason = None;
@@ -795,6 +843,51 @@ impl Conn {
                 }
                 Err(c) => Some(c),
             },
+        }
+    }
+}
+
+impl Conn {
+    /// A `Log.entryAdded` notification: accepted only after `Log.subscribe` was sent on this
+    /// connection. A malformed one is dropped with a line in adapter.log; it is not a protocol
+    /// violation, which would close the connection and with it every other command.
+    fn on_log_entry(&mut self, ctx: &mut Ctx, params: Option<&Value>) {
+        if !self.log_sub {
+            return;
+        }
+        match logbuf::parse_incoming(params) {
+            Ok(entry) => ctx.shared.push_log(entry),
+            Err(why) => ctx
+                .log
+                .event(&format!("ignored a malformed {LOG_ENTRY_ADDED}: {why}")),
+        }
+    }
+
+    fn on_subscribe_response(&mut self, ctx: &mut Ctx, outcome: Reply) {
+        match outcome {
+            Ok(_) => {
+                ctx.log.event("log subscription active");
+                ctx.shared.log_subscription_active();
+            }
+            Err(AdapterFailure::Rpc {
+                code,
+                message,
+                data,
+            }) => {
+                let mut error = Map::new();
+                error.insert("code".into(), json!(code));
+                error.insert("message".into(), json!(message));
+                if let Some(d) = data {
+                    error.insert("data".into(), d);
+                }
+                let note = format!("log subscription failed with error {code}: {message}");
+                ctx.log.event(&note);
+                super::diag(format_args!("{note}"));
+                // A failed subscription accepts no entries (only Requested and Active do).
+                self.log_sub = false;
+                ctx.shared.log_subscription_failed(Value::Object(error));
+            }
+            Err(_) => {}
         }
     }
 }
@@ -818,6 +911,7 @@ impl Ctx {
                 c.note
             ));
         }
+        self.shared.log_subscription_reset();
         self.shared.update_adapter(|a| {
             a.state = AdapterState::Closed;
             a.reason = Some(c.reason);
@@ -1782,5 +1876,241 @@ mod tests {
         let path = dir.path().join("adapter.log");
         let _log = AdapterLog::new(path.clone(), 1000);
         assert!(!path.exists());
+    }
+
+    // ---- Log.subscribe and Log.entryAdded (doc/phase5.md §6.4) -------------------------------
+
+    const LOG_METHODS: [&str; 3] = ["Application.getInfo", "Scene.getTree", "Log.subscribe"];
+
+    fn entry(frame: u64, level: &str, message: &str) -> Value {
+        json!({"jsonrpc": "2.0", "method": "Log.entryAdded",
+            "params": {"frame": frame, "level": level, "message": message}})
+    }
+
+    impl Fixture {
+        /// An adapter that lists `Log.subscribe`; it has read the subscription request (id 2)
+        /// but not answered it.
+        fn subscribing(&self) -> Fake {
+            let mut f = self.connect();
+            assert_eq!(f.read_msg()["id"], 1);
+            f.send(&info_result(1, 1, &LOG_METHODS));
+            let req = f.read_msg();
+            assert_eq!(
+                (req["id"].as_u64(), req["method"].as_str()),
+                (Some(2), Some("Log.subscribe"))
+            );
+            assert_eq!(req["params"], json!({}));
+            self.wait_state(AdapterState::Connected);
+            f
+        }
+
+        /// Wait until the buffer holds an entry with `seq` and return the messages.
+        fn wait_seq(&self, seq: u64) -> Vec<String> {
+            let g = self
+                .shared
+                .wait_for(self.shared.lock(), WAIT, |i| i.logbuf.last_seq() >= seq);
+            assert!(g.logbuf.last_seq() >= seq, "no entry {seq}");
+            g.logbuf
+                .query(0, logbuf::Level::Debug, 100)
+                .entries
+                .iter()
+                .map(|e| e.message.clone())
+                .collect()
+        }
+    }
+
+    #[test]
+    fn the_subscription_is_sent_before_the_adapter_is_connected() {
+        let f = fixture();
+        let mut fake = f.connect();
+        assert_eq!(fake.read_msg()["id"], 1);
+        assert!(!f.shared.lock().logbuf.activated());
+        fake.send(&info_result(1, 1, &LOG_METHODS));
+        let status = f.wait_state(AdapterState::Connected);
+        // By the time `connected` is visible the subscription was queued and marked.
+        {
+            let g = f.shared.lock();
+            assert!(g.logbuf.activated());
+            assert_eq!(g.logbuf.subscription(), &logbuf::Subscription::Requested);
+        }
+        assert_eq!(status.info.unwrap().methods.unwrap().len(), 3);
+        let req = fake.read_msg();
+        assert_eq!(req["method"], "Log.subscribe");
+        assert_eq!(req["params"], json!({}));
+        fake.send(&json!({"jsonrpc": "2.0", "id": req["id"], "result": {"frame": 3}}));
+        let g = f.shared.wait_for(f.shared.lock(), WAIT, |i| {
+            i.logbuf.subscription() == &logbuf::Subscription::Active
+        });
+        assert_eq!(g.logbuf.subscription(), &logbuf::Subscription::Active);
+    }
+
+    #[test]
+    fn no_subscription_without_the_method() {
+        let f = fixture();
+        let mut fake = f.connected(&ALL_METHODS);
+        // Another request is the first thing the adapter sees.
+        std::thread::scope(|s| {
+            let t = s.spawn(|| f.handle.request("Scene.getTree", json!({}), deadline(8000)));
+            let req = fake.read_msg();
+            assert_eq!(req["method"], "Scene.getTree");
+            fake.send(&json!({"jsonrpc": "2.0", "id": req["id"], "result": 1}));
+            assert_eq!(t.join().unwrap().unwrap(), json!(1));
+        });
+        let g = f.shared.lock();
+        assert!(!g.logbuf.activated());
+        assert_eq!(g.logbuf.subscription(), &logbuf::Subscription::None);
+    }
+
+    #[test]
+    fn entries_are_stored_in_order_with_seq_and_time() {
+        let f = fixture();
+        let mut fake = f.subscribing();
+        fake.send(&json!({"jsonrpc": "2.0", "id": 2, "result": {"frame": 0}}));
+        fake.send(&entry(1, "info", "first"));
+        fake.send(&json!({"jsonrpc": "2.0", "method": "Log.entryAdded",
+            "params": {"frame": 9, "level": "error", "message": "second", "dropped": 3}}));
+        assert_eq!(f.wait_seq(2), ["first", "second"]);
+        let g = f.shared.lock();
+        let q = g.logbuf.query(0, logbuf::Level::Debug, 10);
+        assert_eq!(q.entries.iter().map(|e| e.seq).collect::<Vec<_>>(), [1, 2]);
+        assert_eq!(q.entries[1].dropped, Some(3));
+        assert_eq!(q.entries[1].level, logbuf::Level::Error);
+        assert!(q.entries[0].time_ms > 1_600_000_000_000);
+        assert_eq!(g.logbuf.subscription(), &logbuf::Subscription::Active);
+    }
+
+    #[test]
+    fn a_malformed_entry_is_dropped_and_the_connection_stays() {
+        let f = fixture();
+        let mut fake = f.subscribing();
+        for bad in [
+            json!({"jsonrpc": "2.0", "method": "Log.entryAdded"}),
+            json!({"jsonrpc": "2.0", "method": "Log.entryAdded", "params": [1]}),
+            json!({"jsonrpc": "2.0", "method": "Log.entryAdded",
+                "params": {"frame": 1, "level": "loud", "message": "m"}}),
+            json!({"jsonrpc": "2.0", "method": "Log.entryAdded",
+                "params": {"frame": 1, "level": "info", "message": "m", "dropped": 0}}),
+        ] {
+            fake.send(&bad);
+        }
+        fake.send(&entry(2, "warn", "good"));
+        assert_eq!(f.wait_seq(1), ["good"]);
+        assert_eq!(f.status().state, AdapterState::Connected);
+        let log = std::fs::read_to_string(&f.shared.paths.adapter_log).unwrap();
+        assert_eq!(log.matches("ignored a malformed Log.entryAdded").count(), 4);
+        assert!(log.contains("params is not an object"));
+        assert!(log.contains("level is not one of"));
+        assert!(log.contains("dropped is not an integer >= 1"));
+    }
+
+    #[test]
+    fn an_entry_before_the_subscription_is_ignored() {
+        let f = fixture();
+        let mut fake = f.connect();
+        fake.read_msg();
+        // Before the handshake finished there is no subscription ...
+        fake.send(&entry(0, "info", "too early"));
+        fake.send(&info_result(1, 1, &ALL_METHODS));
+        f.wait_state(AdapterState::Connected);
+        // ... and an adapter that does not list Log.subscribe never gets one.
+        fake.send(&entry(0, "info", "not listed"));
+        std::thread::scope(|s| {
+            let t = s.spawn(|| f.handle.request("Scene.getTree", json!({}), deadline(8000)));
+            let req = fake.read_msg();
+            fake.send(&json!({"jsonrpc": "2.0", "id": req["id"], "result": 1}));
+            assert_eq!(t.join().unwrap().unwrap(), json!(1));
+        });
+        assert_eq!(f.shared.lock().logbuf.last_seq(), 0);
+        assert_eq!(f.status().state, AdapterState::Connected);
+    }
+
+    #[test]
+    fn entry_lines_are_not_written_to_adapter_log_but_the_rest_is() {
+        let f = fixture();
+        let mut fake = f.subscribing();
+        fake.send(&json!({"jsonrpc": "2.0", "id": 2, "result": {"frame": 0}}));
+        fake.send(&entry(1, "info", "secret-entry-text"));
+        fake.send(&json!({"jsonrpc": "2.0", "method": "Log.other", "params": {"a": "other-note"}}));
+        f.wait_seq(1);
+        // Order on the wire: the entry came before the other notification, so once a request
+        // that follows is answered, both lines were processed.
+        std::thread::scope(|s| {
+            let t = s.spawn(|| f.handle.request("Scene.getTree", json!({}), deadline(8000)));
+            let req = fake.read_msg();
+            fake.send(&json!({"jsonrpc": "2.0", "id": req["id"], "result": 1}));
+            t.join().unwrap().unwrap();
+        });
+        let log = std::fs::read_to_string(&f.shared.paths.adapter_log).unwrap();
+        assert!(!log.contains("Log.entryAdded"), "{log}");
+        assert!(!log.contains("secret-entry-text"), "{log}");
+        assert!(
+            log.lines()
+                .any(|l| l.contains(" -> ") && l.contains("\"method\":\"Log.subscribe\"")),
+            "{log}"
+        );
+        assert!(
+            log.lines()
+                .any(|l| l.contains(" <- ") && l.contains("\"result\":{\"frame\":0}")),
+            "{log}"
+        );
+        assert!(log.contains("log subscription active"));
+        // Every other notification is still logged and otherwise ignored.
+        assert!(log.contains("Log.other"), "{log}");
+        assert_eq!(f.shared.lock().logbuf.last_seq(), 1);
+    }
+
+    #[test]
+    fn a_failed_subscription_is_recorded() {
+        let f = fixture();
+        let mut fake = f.subscribing();
+        fake.send(&json!({"jsonrpc": "2.0", "id": 2,
+            "error": {"code": -32601, "message": "no logs here", "data": {"a": 1}}}));
+        // An entry after the error is ignored.
+        fake.send(&entry(1, "info", "unsolicited"));
+        let g = f.shared.wait_for(f.shared.lock(), WAIT, |i| {
+            matches!(i.logbuf.subscription(), logbuf::Subscription::Failed(_))
+        });
+        assert_eq!(
+            g.logbuf.subscription(),
+            &logbuf::Subscription::Failed(
+                json!({"code": -32601, "message": "no logs here", "data": {"a": 1}})
+            )
+        );
+        assert!(g.logbuf.activated());
+        drop(g);
+        let log = std::fs::read_to_string(&f.shared.paths.adapter_log).unwrap();
+        assert!(log.contains("log subscription failed with error -32601: no logs here"));
+        assert_eq!(f.status().state, AdapterState::Connected);
+        // Order on the wire: once this request is answered the entry line was processed.
+        std::thread::scope(|s| {
+            let t = s.spawn(|| f.handle.request("Scene.getTree", json!({}), deadline(8000)));
+            let req = fake.read_msg();
+            fake.send(&json!({"jsonrpc": "2.0", "id": req["id"], "result": 1}));
+            t.join().unwrap().unwrap();
+        });
+        assert_eq!(f.shared.lock().logbuf.last_seq(), 0);
+    }
+
+    #[test]
+    fn entries_survive_a_disconnect_and_numbering_continues_on_a_new_connection() {
+        let f = fixture();
+        let mut fake = f.subscribing();
+        fake.send(&json!({"jsonrpc": "2.0", "id": 2, "result": {"frame": 0}}));
+        fake.send(&entry(1, "info", "one"));
+        fake.send(&entry(2, "info", "two"));
+        f.wait_seq(2);
+        drop(fake);
+        f.wait_state(AdapterState::Closed);
+        {
+            let g = f.shared.lock();
+            // The connection's subscription is gone, the buffer and `activated` are not.
+            assert_eq!(g.logbuf.subscription(), &logbuf::Subscription::None);
+            assert!(g.logbuf.activated());
+            assert_eq!(g.logbuf.last_seq(), 2);
+        }
+        let mut again = f.subscribing();
+        again.send(&json!({"jsonrpc": "2.0", "id": 2, "result": {"frame": 0}}));
+        again.send(&entry(1, "info", "three"));
+        assert_eq!(f.wait_seq(3), ["one", "two", "three"]);
     }
 }

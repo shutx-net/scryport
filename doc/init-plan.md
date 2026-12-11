@@ -2,7 +2,7 @@
 
 > Status: Draft / Exploratory
 > 
-> 本書は構想の記録であり、今後の調査および設計議論の起点とする。Phase 1 で確定した仕様と技術選定は [phase1.md](./phase1.md) に、Phase 2 の Debug Protocol の仕様は [phase2.md](./phase2.md) に、Phase 3 の Visual Testing の仕様は [phase3.md](./phase3.md) に定める。Phase 4 の MCP サーバーと C ABI の Debug Adapter の仕様は [phase4.md](./phase4.md) に定める。Wayland と他の OS は未定である。
+> 本書は構想の記録であり、今後の調査および設計議論の起点とする。Phase 1 で確定した仕様と技術選定は [phase1.md](./phase1.md) に、Phase 2 の Debug Protocol の仕様は [phase2.md](./phase2.md) に、Phase 3 の Visual Testing の仕様は [phase3.md](./phase3.md) に定める。Phase 4 の MCP サーバーと C ABI の Debug Adapter の仕様は [phase4.md](./phase4.md) に定める。Phase 5 のノードを指定した入力と Debug Protocol の拡張の仕様は [phase5.md](./phase5.md) に定める。Wayland と他の OS は未定である。
 
 ## 1. 背景
 
@@ -89,9 +89,11 @@ CLI を主要インターフェースとし、AI エージェントからの利�
 
 MCP サーバー（`mcp`）は [phase4.md](./phase4.md) で定めた。
 
+ノードを指定した入力（`move`、`click`、`scroll` の `--node`）と、`inspect frame`、`inspect log`、`wait log`、`dispatch` は [phase5.md](./phase5.md) で定めた。
+
 ## 7. Debug Protocol の構想
 
-トランスポート（JSON-RPC 2.0 と Unix Domain Socket）、ハンドシェイク、capability negotiation、および Phase 2 で実装するメソッド（`Application.getInfo`、`Runtime.getState`、`Scene.getTree`、`Scene.getNode`、`Renderer.getMetrics`、`Renderer.waitFrames`）は [phase2.md](./phase2.md) で定めた。下表のうち残りのメソッドとイベント形式は、今後の案である（Phase 3 と Phase 4 では扱わない。[phase3.md](./phase3.md) §3.2、[phase4.md](./phase4.md) §3.2）。
+トランスポート（JSON-RPC 2.0 と Unix Domain Socket）、ハンドシェイク、capability negotiation、および Phase 2 で実装するメソッド（`Application.getInfo`、`Runtime.getState`、`Scene.getTree`、`Scene.getNode`、`Renderer.getMetrics`、`Renderer.waitFrames`）は [phase2.md](./phase2.md) で定めた。`Renderer.captureFrame`、`Input.dispatchEvent`、`Log.subscribe` とその通知の形式は [phase5.md](./phase5.md) §6 で定めた。下表のうち残りの `Window.getBounds` は今後の案である（[phase5.md](./phase5.md) §3.2）。
 
 | メソッド（案） | 機能 |
 | --- | --- |
@@ -103,7 +105,7 @@ MCP サーバー（`mcp`）は [phase4.md](./phase4.md) で定めた。
 | `Scene.getNode` | オブジェクトの属性・状態取得 |
 | `Input.dispatchEvent` | アプリケーション側の入力イベント発行 |
 | `Runtime.getState` | アプリケーション固有の状態取得 |
-| `Log.subscribe` | ログイベントの購読（通知形式は未定） |
+| `Log.subscribe` | ログイベントの購読（通知 `Log.entryAdded`） |
 
 すべての Adapter に全メソッドの実装を要求するのではなく、対応しているメソッドを接続時に交換する（capability negotiation）。外部操作レイヤーで得られる情報と Adapter が提供する情報は区別する。
 
@@ -148,6 +150,8 @@ Phase 1 の技術選定（Rust、Linux、X11 / Xvfb、XTEST、ソフトウェア
 | 他言語の Adapter | C ABI（C11 のヘッダとソース。[phase4.md](./phase4.md) P4-D9） |
 | AI 統合 | CLI に加え、stdio の MCP サーバー（[phase4.md](./phase4.md) P4-D3、P4-D4） |
 
+Phase 5 は新しい技術を加えていない（[phase5.md](./phase5.md) P5-D2）。
+
 Wayland ネイティブアプリケーションや GPU アクセラレーションが必要なアプリケーションへの適合性は、Phase 1 の事前検証の結果を踏まえて調査する。
 
 ## 10. セキュリティと実行時の考慮事項
@@ -165,14 +169,15 @@ Wayland ネイティブアプリケーションや GPU アクセラレーショ�
 | 2 — Debug Protocol（[仕様](./phase2.md)） | IPC、プロトコル設計、Odin Adapter | 外部操作に加えて、対象アプリケーションの内部状態を取得できる |
 | 3 — Visual Testing（[仕様](./phase3.md)） | 画像差分、操作シーケンス、回帰テスト、CI 連携 | 再現可能な GUI 検証を自動化できる |
 | 4 — Extension（[仕様](./phase4.md)） | MCP サーバー、C ABI の Debug Adapter（Wayland と他 OS は未着手） | CLI に加えて MCP からも操作でき、Odin 以外の言語のアプリにも Debug Adapter を組み込める |
+| 5 — Protocol Extension（[仕様](./phase5.md)） | ノードを指定した入力、Debug Protocol の拡張（フレームの取得、ログの購読、入力イベント）、Phase 4 の残課題 | Adapter を組み込んだアプリを、ノードの ID で操作し、アプリが描いたフレームとログを得て、X を通さずに入力を渡せる |
 
 ## 12. 今後の検討事項
 
-Phase 1〜4 で決定した事項を除き、少なくとも以下を調査・議論する。
+Phase 1〜5 で決定した事項を除き、少なくとも以下を調査・議論する。
 
 - 既存の GUI 自動化ツール、ヘッドレスコンポジタ、アクセシビリティ API、GPU デバッガー、AI 向けデスクトップ操作基盤との比較と差別化。
 - GPU アクセラレーション、Vulkan、ヘッドレス Wayland への対応。
-- Debug Protocol のイベント通知とバイナリデータ転送の設計。
+- Debug Protocol のログ以外のイベント通知と、アプリ独自メソッドの呼び出し（ログの通知と画像の転送は [phase5.md](./phase5.md) で定めた）。
 - 言語ごとの Adapter の実装コストと、言語別の薄いラッパーの要否（C ABI の Adapter は [phase4.md](./phase4.md) で定めた）。
 - アクセシビリティツリーと独自シーングラフの共通化の可否、フレームワーク固有の拡張方法。
 - 時刻と乱数シードの制御、システムのフォントで文字を描くアプリでの描画環境の再現性（画像比較の許容誤差とアニメーションの扱いは [phase3.md](./phase3.md) で定めた）。

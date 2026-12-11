@@ -17,6 +17,15 @@ when SCRYPORT_ADAPTER {
 	MAX_READ_PER_POLL :: 1024 * 1024 // so a flooding peer cannot hold the frame
 	METRIC_WINDOW :: 60
 
+	// Limits of the optional methods, as in doc/phase5.md section 6.
+	MAX_FRAME_PIXELS :: 1 << 26 // width * height of a captured frame
+	MAX_LOG_QUEUE :: 1000 // entries waiting to be sent
+	MAX_LOGS_PER_POLL :: 256 // entries sent by one poll
+	LOG_BACKLOG_LIMIT :: 1024 * 1024 // no entry is sent while this much is unsent
+	MAX_LOG_MESSAGE :: 65536 // bytes of a message, before the U+2026
+	MAX_EVENTS :: 64 // events of one Input.dispatchEvent
+	MAX_ECHO :: 256 // bytes of the request's text repeated in an error message
+
 	// Linux: SOCK_CLOEXEC == O_CLOEXEC and SOCK_NONBLOCK == O_NONBLOCK (x86_64 and arm64).
 	when ODIN_OS == .Linux {
 		SOCK_CLOEXEC :: posix.O_CLOEXEC
@@ -30,6 +39,14 @@ when SCRYPORT_ADAPTER {
 	Pending_Wait :: struct {
 		due: u64, // answered in the poll whose frame is `due`
 		id:  string, // the request id as JSON text
+	}
+
+	// A log entry waiting for the supervisor.
+	Log_Entry :: struct {
+		level:   Log_Level,
+		frame:   u64, // the poll count when `log` was called
+		dropped: u64, // entries dropped before this one was queued
+		message: string, // owned by the persistent allocator, already cut
 	}
 
 	// Everything the adapter owns. All state hangs off this struct, so tests can run many adapters
@@ -57,6 +74,13 @@ when SCRYPORT_ADAPTER {
 		have_tick:    bool,
 		scratch:      virtual.Arena, // per-poll memory, reset at the end of every poll
 		scratch_live: bool,
+		capture:      Capture_Proc,
+		dispatch:     Dispatch_Proc,
+		log_on:       bool, // Config.log
+		logq:         [dynamic]Log_Entry, // [log_head:] is unsent
+		log_head:     int,
+		log_dropped:  u64, // entries dropped since the last one that was queued
+		subscribed:   bool, // Log.subscribe was answered on this connection
 	}
 
 	global: Adapter = {
@@ -113,6 +137,10 @@ when SCRYPORT_ADAPTER {
 		}
 		a.scene = cfg.scene
 		a.metrics = cfg.metrics
+		a.capture = cfg.capture
+		a.dispatch = cfg.dispatch
+		a.log_on = cfg.log
+		a.logq = make([dynamic]Log_Entry, 0, 16, pa)
 		a.rbuf = make([dynamic]byte, 0, 4096, pa)
 		a.wbuf = make([dynamic]byte, 0, 4096, pa)
 		a.pending = make([dynamic]Pending_Wait, 0, 8, pa)
@@ -144,6 +172,14 @@ when SCRYPORT_ADAPTER {
 			delete(p.id, pa)
 		}
 		delete(a.pending)
+		for i in a.log_head ..< len(a.logq) {
+			delete(a.logq[i].message, pa)
+		}
+		delete(a.logq)
+		a.logq = nil
+		a.log_head = 0
+		a.log_dropped = 0
+		a.subscribed = false
 		delete(a.rbuf)
 		delete(a.wbuf)
 		a.pending = nil
@@ -205,6 +241,9 @@ when SCRYPORT_ADAPTER {
 		process_input(a)
 		if a.active {
 			answer_due(a)
+		}
+		if a.active {
+			emit_logs(a)
 		}
 		virtual.arena_free_all(&a.scratch)
 		if !a.active && a.scratch_live {
@@ -289,6 +328,234 @@ when SCRYPORT_ADAPTER {
 		if len(a.wbuf) - a.wpos > MAX_WRITE_BACKLOG {
 			connection_lost(a)
 		}
+	}
+
+	// ---- log (doc/phase5.md section 6.4) ---------------------------------------------------------
+
+	// Queues one entry (see `log`). The message is copied with the persistent allocator.
+	@(private)
+	adapter_log :: proc(a: ^Adapter, level: Log_Level, message: string) {
+		if !a.active || !a.log_on {
+			return
+		}
+		if len(a.logq) - a.log_head >= MAX_LOG_QUEUE {
+			a.log_dropped += 1
+			return
+		}
+		keep := len(message)
+		cut := false
+		if keep > MAX_LOG_MESSAGE {
+			// Back up to the start of a UTF-8 sequence (at most 3 bytes, the longest tail of a valid
+			// sequence), so the cut keeps whole characters and invalid input is not erased.
+			keep = MAX_LOG_MESSAGE
+			for back := 0; back < 3 && message[keep] & 0xC0 == 0x80; back += 1 {
+				keep -= 1
+			}
+			cut = true
+		}
+		pa := persistent()
+		text, err := make([]byte, keep + 3 if cut else keep, pa)
+		if err != nil {
+			a.log_dropped += 1
+			return
+		}
+		copy(text, message[:keep])
+		if cut {
+			copy(text[keep:], "…")
+		}
+		entry := Log_Entry {
+			level   = level if level >= .Debug && level <= .Error else .Info,
+			frame   = a.frame,
+			dropped = a.log_dropped,
+			message = string(text),
+		}
+		if _, append_err := append(&a.logq, entry); append_err != nil {
+			delete(text, pa)
+			a.log_dropped += 1
+			return
+		}
+		a.log_dropped = 0
+	}
+
+	LOG_LEVELS := [Log_Level]string {
+		.Debug = "debug",
+		.Info  = "info",
+		.Warn  = "warn",
+		.Error = "error",
+	}
+
+	// Sends queued entries, oldest first: at most MAX_LOGS_PER_POLL, and none while LOG_BACKLOG_LIMIT bytes
+	// or more are unsent, so the entries cannot fill the backlog that ends the connection. The check is
+	// made before every entry, because one entry can be much larger than its message (escapes).
+	@(private)
+	emit_logs :: proc(a: ^Adapter) {
+		if !a.subscribed || a.log_head >= len(a.logq) {
+			return
+		}
+		pa := persistent()
+		sb := strings.builder_make(pa)
+		defer strings.builder_destroy(&sb)
+		for sent := 0; sent < MAX_LOGS_PER_POLL && a.log_head < len(a.logq) && a.active; sent += 1 {
+			if len(a.wbuf) - a.wpos >= LOG_BACKLOG_LIMIT {
+				break
+			}
+			e := a.logq[a.log_head]
+			strings.builder_reset(&sb)
+			strings.write_string(&sb, `{"jsonrpc":"2.0","method":"Log.entryAdded","params":{"frame":`)
+			strings.write_u64(&sb, e.frame)
+			strings.write_string(&sb, `,"level":"`)
+			strings.write_string(&sb, LOG_LEVELS[e.level])
+			strings.write_string(&sb, `","message":`)
+			write_json_string(&sb, e.message)
+			if e.dropped > 0 {
+				strings.write_string(&sb, `,"dropped":`)
+				strings.write_u64(&sb, e.dropped)
+			}
+			strings.write_string(&sb, `}}`)
+			delete(e.message, pa)
+			a.log_head += 1
+			queue_line(a, strings.to_string(sb)) // may end the connection, which frees the queue
+		}
+		if !a.active {
+			return
+		}
+		if a.log_head == len(a.logq) {
+			clear(&a.logq)
+			a.log_head = 0
+		} else if a.log_head >= 256 && a.log_head * 2 > len(a.logq) {
+			remove_range(&a.logq, 0, a.log_head)
+			a.log_head = 0
+		}
+	}
+
+	// ---- Renderer.captureFrame (doc/phase5.md section 6.3) ---------------------------------------
+
+	MSG_FRAME_FAILED :: "the application failed to produce a frame"
+	MSG_FRAME_TOO_LARGE :: "the frame is too large"
+	MSG_FRAME_INVALID :: "the frame size is invalid"
+
+	Frame_State :: enum {
+		None, // `frame_rgba` was not called yet
+		Ok,
+		Failed,
+	}
+
+	// The state of one `Renderer.captureFrame` request; the application receives a pointer to it.
+	Frame_Builder :: struct {
+		path:    cstring,
+		alloc:   runtime.Allocator, // the poll's scratch arena
+		live:    bool, // inside the capture callback
+		state:   Frame_State,
+		created: bool, // the file exists and goes away when the request fails
+		width:   i32,
+		height:  i32,
+		error:   string, // the message of the failure, when `state` is .Failed
+	}
+
+	// Records the first failure and removes the file, if one was created.
+	@(private)
+	frame_fail :: proc(f: ^Frame_Builder, text: string) {
+		if f.state != .Failed {
+			f.error = text
+		}
+		f.state = .Failed
+		if f.created {
+			posix.unlink(f.path)
+			f.created = false
+		}
+	}
+
+	@(private)
+	frame_write_failed :: proc(f: ^Frame_Builder, err: posix.Errno) {
+		frame_fail(f, strings.concatenate({"the frame could not be written: ", string(posix.strerror(err))}, f.alloc))
+	}
+
+	// Writes all of `p`, retrying after EINTR and short writes.
+	@(private)
+	write_all :: proc(fd: posix.FD, p: []byte) -> posix.Errno {
+		rest := p
+		for len(rest) > 0 {
+			w := posix.write(fd, raw_data(rest), c.size_t(len(rest)))
+			if w < 0 {
+				err := posix.errno()
+				if err == .EINTR {
+					continue
+				}
+				return err
+			}
+			if w == 0 {
+				return .EIO
+			}
+			rest = rest[w:]
+		}
+		return .NONE
+	}
+
+	// `frame_rgba`: checks the arguments, creates the file (never over an existing file or symlink,
+	// mode 0600, close-on-exec) and writes the rows.
+	@(private)
+	builder_frame_rgba :: proc(f: ^Frame_Builder, width, height: i32, pixels: []u8, stride: int) -> bool {
+		if f == nil || !f.live {
+			return false
+		}
+		if f.state != .None {
+			frame_fail(f, MSG_FRAME_FAILED) // a second call fails the request
+			return false
+		}
+		if raw_data(pixels) == nil {
+			frame_fail(f, MSG_FRAME_FAILED)
+			return false
+		}
+		if width < 1 || height < 1 {
+			frame_fail(f, MSG_FRAME_INVALID)
+			return false
+		}
+		if i64(width) * i64(height) > MAX_FRAME_PIXELS {
+			frame_fail(f, MSG_FRAME_TOO_LARGE)
+			return false
+		}
+		row_bytes := int(width) * 4
+		row_stride := stride if stride != 0 else row_bytes
+		rows := int(height)
+		// The last row needs only `row_bytes`; the division keeps the product from overflowing.
+		if row_stride < row_bytes || (rows > 1 && row_stride > len(pixels) / (rows - 1)) {
+			frame_fail(f, MSG_FRAME_INVALID)
+			return false
+		}
+		if (rows - 1) * row_stride + row_bytes > len(pixels) {
+			frame_fail(f, MSG_FRAME_INVALID)
+			return false
+		}
+		fd := posix.open(f.path, {.WRONLY, .CREAT, .EXCL, .NOFOLLOW, .CLOEXEC}, posix.mode_t{.IRUSR, .IWUSR})
+		if fd == -1 {
+			frame_write_failed(f, posix.errno())
+			return false
+		}
+		f.created = true
+		err: posix.Errno
+		if row_stride == row_bytes {
+			err = write_all(fd, pixels[:row_bytes * rows]) // no padding between the rows: one write
+		} else {
+			for y in 0 ..< rows {
+				err = write_all(fd, pixels[y * row_stride:][:row_bytes])
+				if err != .NONE {
+					break
+				}
+			}
+		}
+		if posix.close(fd) != .OK && err == .NONE {
+			if close_err := posix.errno(); close_err != .EINTR {
+				err = close_err
+			}
+		}
+		if err != .NONE {
+			frame_write_failed(f, err)
+			return false
+		}
+		f.width = width
+		f.height = height
+		f.state = .Ok
+		return true
 	}
 
 	// ---- socket ----------------------------------------------------------------------------------
@@ -401,6 +668,9 @@ when SCRYPORT_ADAPTER {
 	}
 
 } else {
+
+	// Disabled build: the type stays so that `Capture_Proc` can be declared.
+	Frame_Builder :: struct {}
 
 	// Disabled build: nothing but constants, so that no code and no symbol is emitted for the imports.
 	_ :: runtime.Allocator

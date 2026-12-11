@@ -1,6 +1,7 @@
 pub mod args;
 pub mod compare;
 pub mod error;
+pub mod events;
 pub mod inspect;
 pub mod launch;
 pub mod lifecycle;
@@ -201,6 +202,18 @@ fn dispatch(cli: &Cli, ctx: &Ctx) -> Result<Map<String, Value>, CliError> {
         Command::Wait {
             what: WaitCommand::Frames { count },
         } => inspect::wait_frames(ctx, *count),
+        Command::Wait {
+            what:
+                WaitCommand::Log {
+                    match_,
+                    since,
+                    level,
+                },
+        } => lifecycle::call_session(
+            ctx,
+            "wait_log",
+            json!({"match": match_, "since": since, "level": level.as_str()}),
+        ),
         Command::Inspect { what } => inspect::run(ctx, what),
         Command::Resize {
             width,
@@ -211,14 +224,18 @@ fn dispatch(cli: &Cli, ctx: &Ctx) -> Result<Map<String, Value>, CliError> {
             "resize",
             json!({"width": width, "height": height, "window": window.map(|w| w.0)}),
         ),
-        Command::Move { x, y, window } => lifecycle::call_session(
+        Command::Move { x, y, node, window } => lifecycle::call_session(
             ctx,
             "move",
-            json!({"x": x, "y": y, "window": window.map(|w| w.0)}),
+            match node {
+                Some(id) => json!({"node": id}),
+                None => json!({"x": x, "y": y, "window": window.map(|w| w.0)}),
+            },
         ),
         Command::Click {
             x,
             y,
+            node,
             button,
             count,
             hold_ms,
@@ -226,8 +243,12 @@ fn dispatch(cli: &Cli, ctx: &Ctx) -> Result<Map<String, Value>, CliError> {
         } => lifecycle::call_session(
             ctx,
             "click",
-            json!({"x": x, "y": y, "button": value_name(button), "count": count,
-                   "hold_ms": hold_ms, "window": window.map(|w| w.0)}),
+            match node {
+                Some(id) => json!({"node": id, "button": value_name(button), "count": count,
+                                   "hold_ms": hold_ms}),
+                None => json!({"x": x, "y": y, "button": value_name(button), "count": count,
+                               "hold_ms": hold_ms, "window": window.map(|w| w.0)}),
+            },
         ),
         Command::Drag {
             x1,
@@ -247,13 +268,18 @@ fn dispatch(cli: &Cli, ctx: &Ctx) -> Result<Map<String, Value>, CliError> {
             direction,
             count,
             at,
+            node,
             window,
         } => lifecycle::call_session(
             ctx,
             "scroll",
-            json!({"direction": value_name(direction), "count": count,
-                   "at": at.map(|p| json!({"x": p.x, "y": p.y})),
-                   "window": window.map(|w| w.0)}),
+            match node {
+                Some(id) => json!({"direction": value_name(direction), "count": count,
+                                   "node": id}),
+                None => json!({"direction": value_name(direction), "count": count,
+                               "at": at.map(|p| json!({"x": p.x, "y": p.y})),
+                               "window": window.map(|w| w.0)}),
+            },
         ),
         Command::Key { combo, hold_ms } => {
             lifecycle::call_session(ctx, "key", json!({"combo": combo, "hold_ms": hold_ms}))
@@ -262,6 +288,9 @@ fn dispatch(cli: &Cli, ctx: &Ctx) -> Result<Map<String, Value>, CliError> {
             // Nothing reaches the supervisor when the text has an unsupported character.
             crate::x11::keymap::validate_text(text)?;
             lifecycle::call_session(ctx, "type", json!({"text": text}))
+        }
+        Command::Dispatch { events } => {
+            lifecycle::call_session(ctx, "dispatch", json!({"events": events.0}))
         }
         Command::Supervisor { .. } => Err(CliError::internal("unexpected __supervisor command")),
         Command::Mcp => Err(CliError::internal("unexpected mcp command")),
@@ -280,11 +309,22 @@ fn run_parsed(cli: Cli) -> Result<Map<String, Value>, CliError> {
     } else {
         session::resolve_name(cli.session.as_deref())?
     };
-    if let Command::Wait {
-        what: WaitCommand::Window { title: Some(t) },
-    } = &cli.command
-    {
-        regex::Regex::new(t).map_err(|e| CliError::usage(format!("invalid --title regex: {e}")))?;
+    match &cli.command {
+        Command::Wait {
+            what: WaitCommand::Window { title: Some(t) },
+        } => {
+            regex::Regex::new(t)
+                .map_err(|e| CliError::usage(format!("invalid --title regex: {e}")))?;
+        }
+        Command::Wait {
+            what: WaitCommand::Log {
+                match_: Some(m), ..
+            },
+        } => {
+            regex::Regex::new(m)
+                .map_err(|e| CliError::usage(format!("invalid --match regex: {e}")))?;
+        }
+        _ => {}
     }
     let ctx = Ctx {
         session: name,

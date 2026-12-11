@@ -1,5 +1,5 @@
 //! The MCP tool catalogue and everything around it that needs no I/O server (doc/phase4.md
-//! §5.5-§5.7): the 26 tool definitions, the check of a call's arguments, the translation of the
+//! §5.5-§5.7): the 30 tool definitions, the check of a call's arguments, the translation of the
 //! arguments into the CLI's argument list, and the mapping of the CLI's output into a
 //! `tools/call` result.
 //!
@@ -30,6 +30,9 @@ pub enum Kind {
     Point,
     /// An array of `{"x", "y", "width", "height"}` (all integers), each passed as `X,Y,W,H`.
     Rects,
+    /// An array of JSON objects (only that is checked; the CLI checks the contents), passed as
+    /// one word: the compact JSON of the array.
+    Objects,
 }
 
 /// Where an argument goes on the CLI's command line.
@@ -119,6 +122,13 @@ const WINDOW: Arg = Arg::new(
     "Window ID, 0x-prefixed hex or decimal (see windows)",
 );
 
+const NODE: Arg = Arg::new(
+    "node",
+    Kind::Str,
+    To::Flag("node"),
+    "ID of a Debug Adapter scene node (see inspect_tree): act at the centre of its screen_bounds. Not with x, y, at or window",
+);
+
 const BUTTON: Arg = Arg::new(
     "button",
     Kind::Enum(&["left", "middle", "right"]),
@@ -137,6 +147,10 @@ const fn pos_int(name: &'static str, description: &'static str) -> Arg {
     Arg::new(name, Kind::Int, To::Positional, description).required()
 }
 
+const fn opt_int(name: &'static str, description: &'static str) -> Arg {
+    Arg::new(name, Kind::Int, To::Positional, description)
+}
+
 const fn flag_int(
     name: &'static str,
     flag: &'static str,
@@ -151,7 +165,7 @@ const fn flag_str(name: &'static str, description: &'static str) -> Arg {
 }
 
 /// The tools in the order of doc/phase4.md §5.5, which is the order of `scryport --help`.
-static CATALOGUE: [Tool; 26] = [
+static CATALOGUE: [Tool; 30] = [
     Tool {
         name: "launch",
         title: "Launch application",
@@ -288,26 +302,28 @@ static CATALOGUE: [Tool; 26] = [
     Tool {
         name: "move",
         title: "Move pointer",
-        description: "Move the pointer to screen coordinates, or to coordinates relative to the window when window is given. Same as `scryport move X Y`.",
+        description: "Move the pointer to either screen coordinates x and y (relative to the window when window is given), or the centre of the Debug Adapter scene node `node` (its screen_bounds), in which case x, y and window are not used. Same as `scryport move X Y` or `scryport move --node ID`. The result's ok means the input was sent to the display, not that the application handled it: check the effect with inspect_state, wait_log or a screenshot.",
         command: &["move"],
         session: true,
         read_only: false,
         args: &[
-            pos_int("x", "X coordinate in pixels"),
-            pos_int("y", "Y coordinate in pixels"),
+            opt_int("x", "X coordinate in pixels (with y; not with node)"),
+            opt_int("y", "Y coordinate in pixels (with x; not with node)"),
+            NODE,
             WINDOW,
         ],
     },
     Tool {
         name: "click",
         title: "Click",
-        description: "Click at screen coordinates, or at coordinates relative to the window when window is given. To click a node found by inspect_tree, use the centre of its screen_bounds without window. Same as `scryport click X Y`.",
+        description: "Click at either screen coordinates x and y (relative to the window when window is given), or the centre of the Debug Adapter scene node `node` (its screen_bounds, as found by inspect_tree), in which case x, y and window are not used. Same as `scryport click X Y` or `scryport click --node ID`. The result's ok means the input was sent to the display, not that the application handled it: check the effect with inspect_state, wait_log or a screenshot.",
         command: &["click"],
         session: true,
         read_only: false,
         args: &[
-            pos_int("x", "X coordinate in pixels"),
-            pos_int("y", "Y coordinate in pixels"),
+            opt_int("x", "X coordinate in pixels (with y; not with node)"),
+            opt_int("y", "Y coordinate in pixels (with x; not with node)"),
+            NODE,
             BUTTON,
             flag_int("count", "count", "Number of clicks (default: 1)", 1),
             flag_int(
@@ -344,7 +360,7 @@ static CATALOGUE: [Tool; 26] = [
     Tool {
         name: "scroll",
         title: "Scroll",
-        description: "Scroll the wheel. Same as `scryport scroll DIRECTION`.",
+        description: "Scroll the wheel, at the pointer's position, at `at`, or at the centre of the Debug Adapter scene node `node` (its screen_bounds), in which case at and window are not used. Same as `scryport scroll DIRECTION [--node ID]`. The result's ok means the input was sent to the display, not that the application handled it: check the effect with inspect_state, wait_log or a screenshot.",
         command: &["scroll"],
         session: true,
         read_only: false,
@@ -363,6 +379,7 @@ static CATALOGUE: [Tool; 26] = [
                 To::Flag("at"),
                 "Pointer position {x, y} to scroll at, in screen coordinates (relative to the window when window is given)",
             ),
+            NODE,
             WINDOW,
         ],
     },
@@ -397,6 +414,21 @@ static CATALOGUE: [Tool; 26] = [
         session: true,
         read_only: false,
         args: &[Arg::new("text", Kind::Str, To::Positional, "Text to type").required()],
+    },
+    Tool {
+        name: "dispatch",
+        title: "Dispatch input events",
+        description: "Send pointer, wheel, key and text events straight to the application's input handling through its Debug Adapter, not through X: the pointer and the focus do not move. Coordinates are window pixels like `bounds` in inspect_tree. Event types and fields: pointer_move {x, y}; pointer_down and pointer_up {x, y, button: left, middle or right}; wheel {x, y, dx, dy} (steps from -100 to 100, not both 0; positive dy is down, positive dx is right); key_down and key_up {key} (an X keysym name such as a, Return, Escape, Left, F5, Control_L); text {text}. The application usually handles them in its next frame: follow with wait_frames. Same as `scryport dispatch EVENTS`.",
+        command: &["dispatch"],
+        session: true,
+        read_only: false,
+        args: &[Arg::new(
+            "events",
+            Kind::Objects,
+            To::Positional,
+            "The events, in order: an array of 1 to 64 objects, each with a `type` and the fields of that type",
+        )
+        .required()],
     },
     Tool {
         name: "wait_window",
@@ -464,6 +496,32 @@ static CATALOGUE: [Tool; 26] = [
             "Number of frames to wait for, 1 to 600 (default: 3). The frame in progress when the request arrives is not counted, so the wait is at least this many frames",
             1,
         )],
+    },
+    Tool {
+        name: "wait_log",
+        title: "Wait for log entry",
+        description: "Wait until the application sends a matching log entry through its Debug Adapter (not its stdout or stderr, see logs). Entries already received count. Pass since = last_seq from inspect_log to wait only for new entries. Same as `scryport wait log`.",
+        command: &["wait", "log"],
+        session: true,
+        read_only: true,
+        args: &[
+            flag_str(
+                "match",
+                "Regular expression matched against the message (default: any entry)",
+            ),
+            flag_int(
+                "since",
+                "since",
+                "Only entries with a seq greater than this (default: 0)",
+                0,
+            ),
+            Arg::new(
+                "level",
+                Kind::Enum(&["debug", "info", "warn", "error"]),
+                To::Flag("level"),
+                "Only entries at or above this level (default: debug)",
+            ),
+        ],
     },
     Tool {
         name: "inspect_state",
@@ -539,6 +597,54 @@ static CATALOGUE: [Tool; 26] = [
         args: &[],
     },
     Tool {
+        name: "inspect_frame",
+        title: "Inspect rendered frame",
+        description: "Save the frame the application rendered, as a PNG, through its Debug Adapter, and return it as an image. Unlike screenshot, which reads the X display, this is the application's own rendering. Same as `scryport inspect frame`.",
+        command: &["inspect", "frame"],
+        session: true,
+        read_only: false,
+        args: &[
+            flag_str(
+                "output",
+                "Path of the PNG file (default: a file in the session's directory)",
+            ),
+            Arg::new(
+                "image",
+                Kind::Bool,
+                To::McpOnly,
+                "Attach the PNG to the result as an image (default: true)",
+            ),
+        ],
+    },
+    Tool {
+        name: "inspect_log",
+        title: "Inspect application log",
+        description: "Print the log entries the application sent through its Debug Adapter, numbered by seq (not its stdout or stderr, see logs). missed counts entries that were evicted from the buffer. Same as `scryport inspect log`.",
+        command: &["inspect", "log"],
+        session: true,
+        read_only: true,
+        args: &[
+            flag_int(
+                "since",
+                "since",
+                "Only entries with a seq greater than this (default: 0)",
+                0,
+            ),
+            Arg::new(
+                "level",
+                Kind::Enum(&["debug", "info", "warn", "error"]),
+                To::Flag("level"),
+                "Only entries at or above this level (default: debug)",
+            ),
+            flag_int(
+                "tail",
+                "tail",
+                "Return at most this many entries, the newest, 1 to 10000 (default: 50)",
+                1,
+            ),
+        ],
+    },
+    Tool {
         name: "compare",
         title: "Compare images",
         description: "Compare two PNG images. Same as `scryport compare EXPECTED ACTUAL`.",
@@ -612,7 +718,7 @@ static CATALOGUE: [Tool; 26] = [
     },
 ];
 
-/// The 26 tools in the order of doc/phase4.md §5.5.
+/// The 30 tools in the order of `scryport --help` (doc/phase4.md §5.5, doc/phase5.md §10.1).
 #[cfg(test)]
 pub fn catalogue() -> &'static [Tool] {
     &CATALOGUE
@@ -671,6 +777,11 @@ fn property(arg: &Arg) -> Value {
                 "items",
                 object_schema(&["x", "y", "width", "height"], "A rectangle in pixels"),
             );
+        }
+        Kind::Objects => {
+            put("type", json!("array"));
+            put("items", json!({"type": "object"}));
+            put("minItems", json!(1));
         }
     }
     if let Some(minimum) = arg.minimum {
@@ -824,6 +935,19 @@ fn render(arg: &Arg, v: &Value) -> Result<Rendered, CliError> {
             )
         }
         Kind::Point => Rendered::One(fields(name, v, &["x", "y"])?.join(",")),
+        Kind::Objects => {
+            let wrong = || {
+                bad_argument(
+                    name,
+                    format!("argument '{name}' must be an array of objects"),
+                )
+            };
+            let items = v.as_array().ok_or_else(wrong)?;
+            if !items.iter().all(Value::is_object) {
+                return Err(wrong());
+            }
+            Rendered::One(v.to_string())
+        }
         Kind::Rects => {
             let items = v.as_array().ok_or_else(|| {
                 bad_argument(
@@ -873,6 +997,18 @@ pub fn invocation(tool: &Tool, args: &Map<String, Value>) -> Result<Invocation, 
                 ));
             }
             None => {}
+        }
+    }
+
+    // `x` and `y` are positionals that follow each other, so a lone `y` would be read as `x`.
+    if matches!(tool.name, "move" | "click") {
+        for (given, missing) in [("x", "y"), ("y", "x")] {
+            if args.contains_key(given) && !args.contains_key(missing) {
+                return Err(bad_argument(
+                    missing,
+                    format!("missing required argument '{missing}'"),
+                ));
+            }
         }
     }
 
@@ -1056,7 +1192,7 @@ pub fn call_result(out: &CliOutput, image: Option<Result<Vec<u8>, String>>) -> V
 mod tests {
     use super::*;
     use crate::cli::args::{
-        Button, Cli, Command, Direction, InspectCommand, Stream, WaitCommand, WindowId,
+        Button, Cli, Command, Direction, InspectCommand, LogLevel, Stream, WaitCommand, WindowId,
     };
     use crate::cli::error::ErrorCode;
     use clap::{CommandFactory, Parser};
@@ -1095,7 +1231,7 @@ mod tests {
 
     // ---- the catalogue ----------------------------------------------------------------------
 
-    const NAMES: [&str; 26] = [
+    const NAMES: [&str; 30] = [
         "launch",
         "status",
         "sessions",
@@ -1110,15 +1246,19 @@ mod tests {
         "scroll",
         "key",
         "type",
+        "dispatch",
         "wait_window",
         "wait_stable",
         "wait_exit",
         "wait_adapter",
         "wait_frames",
+        "wait_log",
         "inspect_state",
         "inspect_tree",
         "inspect_node",
         "inspect_metrics",
+        "inspect_frame",
+        "inspect_log",
         "compare",
         "test",
         "version",
@@ -1151,7 +1291,7 @@ mod tests {
             .collect();
         // Same commands, same order, each exactly once.
         assert_eq!(tools, leaves);
-        assert_eq!(leaves.len(), 26);
+        assert_eq!(leaves.len(), 30);
     }
 
     #[test]
@@ -1177,7 +1317,7 @@ mod tests {
     #[test]
     fn definitions_have_the_documented_shape() {
         let defs = definitions();
-        assert_eq!(defs.len(), 26);
+        assert_eq!(defs.len(), 30);
         let read_only = [
             "status",
             "sessions",
@@ -1188,8 +1328,10 @@ mod tests {
             "wait_exit",
             "wait_adapter",
             "wait_frames",
+            "wait_log",
             "inspect_node",
             "inspect_metrics",
+            "inspect_log",
             "version",
         ];
         for (def, name) in defs.iter().zip(NAMES) {
@@ -1224,7 +1366,7 @@ mod tests {
             assert_eq!(props["timeout_ms"]["type"], "integer", "{name}");
             assert_eq!(props["timeout_ms"]["minimum"], 0, "{name}");
         }
-        assert_eq!(read_only.len(), 12);
+        assert_eq!(read_only.len(), 14);
         let read_only_count = catalogue().iter().filter(|t| t.read_only).count();
         assert_eq!(read_only_count, read_only.len());
     }
@@ -1257,7 +1399,11 @@ mod tests {
         assert!(launch["properties"]["env"].get("minItems").is_none());
 
         let click = schema("click");
-        assert_eq!(click["required"], json!(["x", "y"]));
+        assert_eq!(click["required"], json!([]));
+        assert_eq!(click["properties"]["x"]["type"], "integer");
+        assert_eq!(click["properties"]["node"]["type"], "string");
+        assert_eq!(schema("move")["required"], json!([]));
+        assert_eq!(schema("move")["properties"]["node"]["type"], "string");
         assert_eq!(
             click["properties"]["button"]["enum"],
             json!(["left", "middle", "right"])
@@ -1266,6 +1412,7 @@ mod tests {
 
         let scroll = schema("scroll");
         assert_eq!(scroll["required"], json!(["direction"]));
+        assert_eq!(scroll["properties"]["node"]["type"], "string");
         assert_eq!(
             scroll["properties"]["direction"]["enum"],
             json!(["up", "down", "left", "right"])
@@ -1302,8 +1449,15 @@ mod tests {
         let defs = definitions();
         let props = &defs[7]["inputSchema"]["properties"];
         assert_eq!(props["image"]["type"], "boolean");
-        // No other tool has an MCP-only argument.
-        for t in catalogue().iter().filter(|t| t.name != "screenshot") {
+        // Only inspect_frame has one as well; no other tool has an MCP-only argument.
+        let frame = find("inspect_frame").unwrap();
+        let image = frame.args.iter().find(|a| a.name == "image").unwrap();
+        assert_eq!((image.kind, image.to), (Kind::Bool, To::McpOnly));
+        assert!(!image.required);
+        for t in catalogue()
+            .iter()
+            .filter(|t| !["screenshot", "inspect_frame"].contains(&t.name))
+        {
             assert!(t.args.iter().all(|a| a.to != To::McpOnly), "{}", t.name);
         }
     }
@@ -1485,8 +1639,9 @@ mod tests {
                     assert!(matches!(
                         cli.command,
                         Command::Move {
-                            x: -5,
-                            y: -10,
+                            x: Some(-5),
+                            y: Some(-10),
+                            node: None,
                             window: Some(WindowId(1))
                         }
                     ));
@@ -1520,8 +1675,9 @@ mod tests {
                     assert!(matches!(
                         cli.command,
                         Command::Click {
-                            x: -5,
-                            y: 10,
+                            x: Some(-5),
+                            y: Some(10),
+                            node: None,
                             button: Button::Right,
                             count: 2,
                             hold_ms: 50,
@@ -1588,6 +1744,7 @@ mod tests {
                         direction,
                         count,
                         at,
+                        node,
                         window,
                     } = &cli.command
                     else {
@@ -1596,6 +1753,7 @@ mod tests {
                     assert_eq!((*direction, *count), (Direction::Down, 3));
                     let at = at.unwrap();
                     assert_eq!((at.x, at.y), (-1, 2));
+                    assert_eq!(node, &None);
                     assert_eq!(window, &Some(WindowId(2)));
                 },
             },
@@ -1619,6 +1777,35 @@ mod tests {
                         panic!("{cli:?}")
                     };
                     assert_eq!(text, "-n --x");
+                },
+            },
+            Case {
+                tool: "dispatch",
+                args: json!({
+                    "events": [
+                        {"type": "pointer_down", "x": 250, "y": 240, "button": "left"},
+                        {"type": "key_down", "key": "enter"},
+                    ],
+                    "session": "d",
+                }),
+                argv: &[
+                    "--session=d",
+                    "dispatch",
+                    "--",
+                    r#"[{"type":"pointer_down","x":250,"y":240,"button":"left"},{"type":"key_down","key":"enter"}]"#,
+                ],
+                check: |cli| {
+                    let Command::Dispatch { events } = &cli.command else {
+                        panic!("{cli:?}")
+                    };
+                    // the CLI normalizes: `enter` is `Return`
+                    assert_eq!(
+                        events.0,
+                        [
+                            json!({"type": "pointer_down", "x": 250, "y": 240, "button": "left"}),
+                            json!({"type": "key_down", "key": "Return"}),
+                        ]
+                    );
                 },
             },
             Case {
@@ -1711,6 +1898,26 @@ mod tests {
                 },
             },
             Case {
+                tool: "wait_log",
+                args: json!({"match": "-a.*", "since": 12, "level": "warn"}),
+                argv: &["wait", "log", "--match=-a.*", "--since=12", "--level=warn"],
+                check: |cli| {
+                    let Command::Wait {
+                        what:
+                            WaitCommand::Log {
+                                match_,
+                                since,
+                                level,
+                            },
+                    } = &cli.command
+                    else {
+                        panic!("{cli:?}")
+                    };
+                    assert_eq!(match_.as_deref(), Some("-a.*"));
+                    assert_eq!((*since, *level), (12, LogLevel::Warn));
+                },
+            },
+            Case {
                 tool: "inspect_state",
                 args: json!({"pointer": "/a/b", "output": "o.json"}),
                 argv: &["inspect", "state", "--pointer=/a/b", "--output=o.json"],
@@ -1792,6 +1999,34 @@ mod tests {
                             what: InspectCommand::Metrics
                         }
                     ));
+                },
+            },
+            Case {
+                tool: "inspect_frame",
+                args: json!({"output": "-f.png", "image": false}),
+                argv: &["inspect", "frame", "--output=-f.png"],
+                check: |cli| {
+                    let Command::Inspect {
+                        what: InspectCommand::Frame { output },
+                    } = &cli.command
+                    else {
+                        panic!("{cli:?}")
+                    };
+                    assert_eq!(output, &Some(PathBuf::from("-f.png")));
+                },
+            },
+            Case {
+                tool: "inspect_log",
+                args: json!({"since": 3, "level": "error", "tail": 10}),
+                argv: &["inspect", "log", "--since=3", "--level=error", "--tail=10"],
+                check: |cli| {
+                    let Command::Inspect {
+                        what: InspectCommand::Log { since, level, tail },
+                    } = &cli.command
+                    else {
+                        panic!("{cli:?}")
+                    };
+                    assert_eq!((*since, *level, *tail), (3, LogLevel::Error, 10));
                 },
             },
             Case {
@@ -1891,9 +2126,88 @@ mod tests {
         for c in cases {
             let inv = invocation(find(c.tool).unwrap(), &obj(c.args.clone())).unwrap();
             assert_eq!(inv.argv, c.argv, "{} {}", c.tool, c.args);
-            assert_eq!(inv.image, c.tool == "screenshot", "{}", c.tool);
+            // `inspect_frame` with `image: false` is the one case with an image tool and none.
+            let has_image = ["screenshot", "inspect_frame"].contains(&c.tool)
+                && c.args.get("image") != Some(&json!(false));
+            assert_eq!(inv.image, has_image, "{}", c.tool);
             (c.check)(&parse_cli(&inv.argv));
         }
+    }
+
+    #[test]
+    fn node_arguments_translate_and_parse_back_through_clap() {
+        // A node id is one `--node=<id>` word, so an id that starts with '-' stays a value.
+        let a = argv("move", json!({"node": "-box"}));
+        assert_eq!(a, ["move", "--node=-box"]);
+        let Command::Move { x, y, node, window } = parse_cli(&a).command else {
+            panic!("{a:?}")
+        };
+        assert_eq!((x, y, window), (None, None, None));
+        assert_eq!(node.as_deref(), Some("-box"));
+
+        let a = argv(
+            "click",
+            json!({"node": "box-1", "button": "middle", "session": "s"}),
+        );
+        assert_eq!(
+            a,
+            ["--session=s", "click", "--node=box-1", "--button=middle"]
+        );
+        let Command::Click {
+            x,
+            y,
+            node,
+            button,
+            window,
+            ..
+        } = parse_cli(&a).command
+        else {
+            panic!("{a:?}")
+        };
+        assert_eq!((x, y, window), (None, None, None));
+        assert_eq!(node.as_deref(), Some("box-1"));
+        assert_eq!(button, Button::Middle);
+
+        let a = argv("scroll", json!({"direction": "up", "node": "-item"}));
+        assert_eq!(a, ["scroll", "--node=-item", "--", "up"]);
+        let Command::Scroll {
+            direction,
+            at,
+            node,
+            window,
+            ..
+        } = parse_cli(&a).command
+        else {
+            panic!("{a:?}")
+        };
+        assert_eq!(direction, Direction::Up);
+        assert!(at.is_none() && window.is_none());
+        assert_eq!(node.as_deref(), Some("-item"));
+    }
+
+    #[test]
+    fn a_node_with_coordinates_is_left_to_the_cli() {
+        // The combination is the CLI's usage error, not the catalogue's.
+        for (tool, args) in [
+            ("click", json!({"node": "a", "x": 1, "y": 2})),
+            (
+                "move",
+                json!({"node": "a", "window": "0x1", "x": 1, "y": 2}),
+            ),
+            (
+                "scroll",
+                json!({"direction": "up", "node": "a", "at": {"x": 1, "y": 2}}),
+            ),
+        ] {
+            let inv = invocation(find(tool).unwrap(), &obj(args)).unwrap();
+            let e = Cli::try_parse_from(std::iter::once("scryport".to_string()).chain(inv.argv))
+                .unwrap_err();
+            assert_eq!(e.kind(), clap::error::ErrorKind::ArgumentConflict, "{tool}");
+        }
+        // Neither node nor coordinates: the CLI reports the missing arguments.
+        let a = argv("click", json!({}));
+        assert_eq!(a, ["click"]);
+        assert!(Cli::try_parse_from(["scryport", "click"]).is_err());
     }
 
     #[test]
@@ -2019,6 +2333,70 @@ mod tests {
         assert_argument_error("status", json!({"image": false}), "image");
     }
 
+    #[test]
+    fn the_events_of_dispatch_are_one_compact_json_word_after_the_dashes() {
+        let a = argv(
+            "dispatch",
+            json!({"events": [{"type": "text", "text": "-x --y"}, {"type": "pointer_move", "x": 1, "y": 2}]}),
+        );
+        assert_eq!(a[..2], ["dispatch", "--"]);
+        assert_eq!(a.len(), 3);
+        let parsed: Value = serde_json::from_str(&a[2]).unwrap();
+        assert_eq!(
+            parsed,
+            json!([{"type": "text", "text": "-x --y"}, {"type": "pointer_move", "x": 1, "y": 2}])
+        );
+        assert_eq!(a[2], serde_json::to_string(&parsed).unwrap(), "compact");
+        let Command::Dispatch { events } = parse_cli(&a).command else {
+            panic!("{a:?}")
+        };
+        assert_eq!(events.0.len(), 2);
+        // the catalogue checks only that it is an array of objects; the CLI checks the rest
+        let a = argv("dispatch", json!({"events": [{"type": "nope"}]}));
+        assert!(Cli::try_parse_from(std::iter::once("scryport".to_string()).chain(a)).is_err());
+        assert_argument_error("dispatch", json!({"events": {"type": "text"}}), "events");
+        assert_argument_error("dispatch", json!({"events": "[]"}), "events");
+        assert_argument_error("dispatch", json!({"events": [1]}), "events");
+        assert_argument_error(
+            "dispatch",
+            json!({"events": [{"type": "text"}, null]}),
+            "events",
+        );
+        assert_argument_error("dispatch", json!({}), "events");
+    }
+
+    #[test]
+    fn the_schema_of_an_array_of_objects() {
+        let defs = definitions();
+        let i = NAMES.iter().position(|n| *n == "dispatch").unwrap();
+        let schema = &defs[i]["inputSchema"];
+        assert_eq!(schema["required"], json!(["events"]));
+        let events = &schema["properties"]["events"];
+        assert_eq!(events["type"], "array");
+        assert_eq!(events["items"], json!({"type": "object"}));
+        assert_eq!(events["minItems"], 1);
+        assert!(!events["description"].as_str().unwrap().is_empty());
+        let i = NAMES.iter().position(|n| *n == "inspect_frame").unwrap();
+        let props = &defs[i]["inputSchema"]["properties"];
+        assert_eq!(props["image"]["type"], "boolean");
+        assert_eq!(props["output"]["type"], "string");
+    }
+
+    #[test]
+    fn inspect_frame_attaches_its_image_unless_told_not_to() {
+        let tool = find("inspect_frame").unwrap();
+        let inv = invocation(tool, &obj(json!({}))).unwrap();
+        assert_eq!(
+            (inv.argv.as_slice(), inv.image),
+            (&["inspect".to_string(), "frame".to_string()][..], true)
+        );
+        let inv = invocation(tool, &obj(json!({"image": false, "output": "o.png"}))).unwrap();
+        assert_eq!(inv.argv, ["inspect", "frame", "--output=o.png"]);
+        assert!(!inv.image);
+        assert_argument_error("inspect_frame", json!({"image": 1}), "image");
+        assert_argument_error("dispatch", json!({"events": [], "image": true}), "image");
+    }
+
     // ---- argument errors ---------------------------------------------------------------------
 
     #[test]
@@ -2042,7 +2420,9 @@ mod tests {
     #[test]
     fn missing_required_arguments_are_usage_errors() {
         assert_argument_error("click", json!({"x": 1}), "y");
-        assert_argument_error("click", json!({}), "x");
+        assert_argument_error("click", json!({"y": 5}), "x");
+        assert_argument_error("move", json!({"y": 5}), "x");
+        assert_argument_error("move", json!({"x": 5, "session": "s"}), "y");
         assert_argument_error("launch", json!({}), "command");
         assert_argument_error("type", json!({"session": "s"}), "text");
         assert_argument_error("key", json!({}), "combo");

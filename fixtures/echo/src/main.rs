@@ -1,5 +1,15 @@
 //! Deterministic X11 test fixture (spec §12.1): prints every input event as one JSON line on
 //! stdout and renders a palette background plus a marker at the last click.
+//!
+//! With `--adapter` it also speaks the Debug Protocol (see `adapter.rs` for its flags, such as
+//! `--adapter-nodes N`, `--adapter-odd-nodes` and `--adapter-ext`). With `--adapter-ext` the
+//! adapter hands out the frame of window 0 (the same pixels as `draw`) and the events of
+//! `Input.dispatchEvent`; a dispatched event is printed as `{"event":"dispatched",...}` and a
+//! `pointer_down` acts like a press of the X button on window 0, without the `button_press` line.
+//! It also logs through the adapter: `echo started`, one entry per X button press (`button_press
+//! <button> <x> <y>`), per X key press (`key_press 0x<keysym>`) and per dispatched event
+//! (`dispatched <type>`); `--adapter-log-burst N` logs N more debug entries (`burst <i>`) at
+//! start and `--adapter-log-rate N` logs N debug entries (`tick <frame> <i>`) every frame.
 mod adapter;
 
 use adapter::{AppView, Bounds, Node};
@@ -38,6 +48,12 @@ struct Opts {
     adapter: bool,
     adapter_cfg: adapter::Config,
     adapter_nodes: u32,
+    /// `--adapter-odd-nodes`: nodes whose bounds a node-targeted input cannot use.
+    adapter_odd_nodes: bool,
+    /// `--adapter-log-burst N`: N debug entries right after `echo started`.
+    adapter_log_burst: u32,
+    /// `--adapter-log-rate N`: N debug entries every frame.
+    adapter_log_rate: u32,
     /// An `--adapter-*` flag was given (they all require `--adapter`).
     adapter_flag: bool,
 }
@@ -76,6 +92,9 @@ fn parse_args() -> Opts {
         adapter: false,
         adapter_cfg: adapter::Config::default(),
         adapter_nodes: 0,
+        adapter_odd_nodes: false,
+        adapter_log_burst: 0,
+        adapter_log_rate: 0,
         adapter_flag: false,
     };
     let mut args = std::env::args().skip(1);
@@ -129,6 +148,22 @@ fn parse_args() -> Opts {
                 o.adapter_flag = true;
                 o.adapter_nodes = num("--adapter-nodes", value("--adapter-nodes"));
             }
+            "--adapter-odd-nodes" => {
+                o.adapter_flag = true;
+                o.adapter_odd_nodes = true;
+            }
+            "--adapter-log-burst" => {
+                o.adapter_flag = true;
+                o.adapter_log_burst = num("--adapter-log-burst", value("--adapter-log-burst"));
+            }
+            "--adapter-log-rate" => {
+                o.adapter_flag = true;
+                o.adapter_log_rate = num("--adapter-log-rate", value("--adapter-log-rate"));
+            }
+            "--adapter-ext" => {
+                o.adapter_flag = true;
+                o.adapter_cfg.ext = true;
+            }
             other => usage_exit(format!("unknown flag '{other}'")),
         }
     }
@@ -170,13 +205,51 @@ struct App {
     /// `--adapter`: also report node clicks on stdout.
     adapter_mode: bool,
     adapter_nodes: u32,
+    adapter_odd_nodes: bool,
     title: String,
     /// Input events (key, button, motion) handled so far.
     event_count: u64,
     last_clicked_node: Option<String>,
+    /// Log entries (level, message) for the adapter, handed over before each poll; only filled
+    /// with `--adapter-ext`.
+    logs: Vec<(&'static str, String)>,
+    log_enabled: bool,
     keysyms: Vec<u32>,
     per_keycode: usize,
     min_keycode: u8,
+}
+
+/// The `--adapter-odd-nodes` nodes, children of `window`: nodes a node-targeted input cannot use
+/// (no bounds, hidden, empty, off the screen, malformed) and one with fractional bounds. They
+/// carry raw bounds JSON (or none), so `hit_node` never finds them for a real press.
+fn odd_nodes() -> Vec<Node> {
+    let odd = |id: &str, visible: bool, bounds_json: Option<Value>| Node {
+        id: id.into(),
+        kind: "odd".into(),
+        parent: Some("window".into()),
+        label: Some(id.into()),
+        visible,
+        bounds: None,
+        bounds_json,
+        props: None,
+    };
+    let rect = |x: i64, y: i64, w: i64, h: i64| json!({"x": x, "y": y, "width": w, "height": h});
+    vec![
+        odd("odd-nobounds", true, None),
+        odd("odd-hidden", false, Some(rect(100, 100, 20, 20))),
+        odd("odd-empty", true, Some(rect(120, 120, 0, 10))),
+        odd("odd-offscreen", true, Some(rect(-1000, -1000, 20, 20))),
+        odd(
+            "odd-float",
+            true,
+            Some(json!({"x": 10.5, "y": 20.25, "width": 21, "height": 9.5})),
+        ),
+        odd(
+            "odd-bad",
+            true,
+            Some(json!({"x": "a", "y": 0, "width": 10, "height": 10})),
+        ),
+    ]
 }
 
 /// Bounds of the marker that follows the last click: 9x9, centred on the click.
@@ -233,7 +306,7 @@ impl App {
     }
 
     /// The scene exposed through the adapter: the main window, the click marker (after the
-    /// first click) and `--adapter-nodes` items, in that order.
+    /// first click), `--adapter-nodes` items and `--adapter-odd-nodes` nodes, in that order.
     fn scene(&self) -> Vec<Node> {
         let w = &self.wins[0];
         let (width, height) = (i32::from(w.width), i32::from(w.height));
@@ -249,6 +322,7 @@ impl App {
                 width,
                 height,
             }),
+            bounds_json: None,
             props: None,
         }];
         if let Some(c) = w.click {
@@ -259,6 +333,7 @@ impl App {
                 label: Some("marker".into()),
                 visible: true,
                 bounds: Some(marker_bounds(c)),
+                bounds_json: None,
                 props: None,
             });
         }
@@ -270,10 +345,78 @@ impl App {
                 label: Some(format!("item {i}")),
                 visible: true,
                 bounds: Some(item_bounds(i, self.adapter_nodes, width, height)),
+                bounds_json: None,
                 props: Some(json!({"index": i})),
             });
         }
+        if self.adapter_odd_nodes {
+            nodes.extend(odd_nodes());
+        }
         nodes
+    }
+
+    /// The frame of window 0 as RGBA8, the pixels `draw` puts on the X window: the background
+    /// and the 9x9 marker of the last click, clipped to the window.
+    fn frame_pixels(&self) -> (u32, u32, Vec<u8>) {
+        let w = &self.wins[0];
+        let (width, height) = (usize::from(w.width), usize::from(w.height));
+        let rgb = |c: u32| [(c >> 16) as u8, (c >> 8) as u8, c as u8, 255];
+        let background = rgb(self.background());
+        let marker = rgb(MARKER);
+        let mut pixels = Vec::with_capacity(width * height * 4);
+        for y in 0..height {
+            for x in 0..width {
+                let in_marker = w.click.is_some_and(|(cx, cy)| {
+                    (i64::from(cx) - 4..i64::from(cx) + 5).contains(&(x as i64))
+                        && (i64::from(cy) - 4..i64::from(cy) + 5).contains(&(y as i64))
+                });
+                pixels.extend_from_slice(if in_marker { &marker } else { &background });
+            }
+        }
+        (u32::from(w.width), u32::from(w.height), pixels)
+    }
+
+    /// An event of `Input.dispatchEvent`: printed as a `dispatched` line; a `pointer_down` also
+    /// presses at its point on window 0 like an X button press of buttons 1-3 (the node hit
+    /// before the marker moves, the click marker, a redraw, the event count and the
+    /// `node_click` line), but prints no `button_press` line.
+    fn handle_dispatched(&mut self, ev: &Value) -> Result<(), Box<dyn std::error::Error>> {
+        let kind = ev.get("type").and_then(Value::as_str).unwrap_or("?");
+        self.log("info", format!("dispatched {kind}"));
+        let mut line = Map::new();
+        line.insert("event".into(), json!("dispatched"));
+        if let Some(fields) = ev.as_object() {
+            line.extend(fields.iter().map(|(k, v)| (k.clone(), v.clone())));
+        }
+        emit(Value::Object(line));
+        if ev.get("type").and_then(Value::as_str) != Some("pointer_down") {
+            return Ok(());
+        }
+        let clamp = |key: &str| {
+            let n = ev.get(key).and_then(Value::as_i64).unwrap_or(0);
+            n.clamp(i64::from(i16::MIN), i64::from(i16::MAX)) as i16
+        };
+        let (x, y) = (clamp("x"), clamp("y"));
+        self.event_count += 1;
+        // before the marker moves
+        let hit = self.hit_node(x, y);
+        self.last_clicked_node.clone_from(&hit);
+        self.wins[0].click = Some((x, y));
+        self.draw(&self.wins[0])?;
+        self.conn.flush()?;
+        if self.adapter_mode
+            && let Some(id) = hit
+        {
+            emit(json!({"event": "node_click", "id": id}));
+        }
+        Ok(())
+    }
+
+    /// Queue a log entry for the adapter (a no-op without `--adapter-ext`).
+    fn log(&mut self, level: &'static str, message: String) {
+        if self.log_enabled {
+            self.logs.push((level, message));
+        }
     }
 
     /// The node under a press at window coordinates: the marker (drawn on top) before the items.
@@ -454,6 +597,12 @@ impl App {
                 if let Some(i) = self.index_of(e.event) {
                     let win = self.wins[i].index;
                     self.event_count += 1;
+                    if press {
+                        self.log(
+                            "info",
+                            format!("button_press {} {} {}", e.detail, e.event_x, e.event_y),
+                        );
+                    }
                     let mut hit = None;
                     if press && (1..=3).contains(&e.detail) {
                         if i == 0 {
@@ -493,6 +642,9 @@ impl App {
                     self.event_count += 1;
                     let state = u16::from(e.state);
                     let sym = self.keysym(e.detail, state);
+                    if press {
+                        self.log("info", format!("key_press 0x{sym:x}"));
+                    }
                     let ch = (0x20..=0x7E)
                         .contains(&sym)
                         .then(|| char::from(sym as u8).to_string());
@@ -539,6 +691,10 @@ impl AppView for App {
     fn nodes(&self) -> Vec<Node> {
         self.scene()
     }
+
+    fn frame(&self) -> Option<(u32, u32, Vec<u8>)> {
+        Some(self.frame_pixels())
+    }
 }
 
 fn run(o: Opts) -> Result<(), Box<dyn std::error::Error>> {
@@ -558,9 +714,12 @@ fn run(o: Opts) -> Result<(), Box<dyn std::error::Error>> {
         animate: o.animate,
         adapter_mode: o.adapter,
         adapter_nodes: o.adapter_nodes,
+        adapter_odd_nodes: o.adapter_odd_nodes,
         title: o.title.clone(),
         event_count: 0,
         last_clicked_node: None,
+        logs: Vec::new(),
+        log_enabled: o.adapter && o.adapter_cfg.ext,
         keysyms: map.keysyms,
         per_keycode: usize::from(map.keysyms_per_keycode),
         min_keycode: min,
@@ -594,8 +753,18 @@ fn run(o: Opts) -> Result<(), Box<dyn std::error::Error>> {
     } else {
         None
     };
+    if let Some(a) = adapter.as_mut()
+        && app.log_enabled
+    {
+        // The handshake happens in a later poll, so these are queued before the subscription.
+        a.log("info", "echo started");
+        for i in 0..o.adapter_log_burst {
+            a.log("debug", &format!("burst {i}"));
+        }
+    }
     let mut next_anim = Instant::now() + ANIM_PERIOD;
     let mut next_frame = Instant::now();
+    let mut loop_frame: u64 = 0;
     loop {
         while let Some(ev) = app.conn.poll_for_event()? {
             app.handle(ev)?;
@@ -613,8 +782,22 @@ fn run(o: Opts) -> Result<(), Box<dyn std::error::Error>> {
         }
         if o.adapter {
             // 16 ms frame loop: events, animation, then one adapter poll per frame
+            loop_frame += 1;
             if let Some(a) = adapter.as_mut() {
-                a.poll(&app);
+                for (level, message) in app.logs.drain(..) {
+                    a.log(level, &message);
+                }
+                for i in 0..o.adapter_log_rate {
+                    a.log("debug", &format!("tick {loop_frame} {i}"));
+                }
+            }
+            if adapter.is_none() {
+                // Started outside scryport: logs never pile up (doc/phase5.md §6.4).
+                app.logs.clear();
+            }
+            let events = adapter.as_mut().map(|a| a.poll(&app)).unwrap_or_default();
+            for ev in &events {
+                app.handle_dispatched(ev)?;
             }
             next_frame += FRAME_PERIOD;
             let now = Instant::now();

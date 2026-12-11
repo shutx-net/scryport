@@ -1,3 +1,4 @@
+use crate::cli::events::Events;
 use crate::visual::diff::{DEFAULT_MAX_DIFF_PIXELS, DEFAULT_THRESHOLD, parse_mask};
 use crate::x11::capture::Rect;
 use clap::{Parser, Subcommand, ValueEnum, value_parser};
@@ -28,6 +29,27 @@ pub struct Cli {
 pub enum Stream {
     Stdout,
     Stderr,
+}
+
+/// A log level (doc/phase5.md §7.1): `--level` selects the entries at or above it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum LogLevel {
+    Debug,
+    Info,
+    Warn,
+    Error,
+}
+
+impl LogLevel {
+    /// The spelling `--level` takes, also used in the supervisor request.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            LogLevel::Debug => "debug",
+            LogLevel::Info => "info",
+            LogLevel::Warn => "warn",
+            LogLevel::Error => "error",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -144,16 +166,26 @@ pub enum Command {
     /// Move the pointer
     #[command(allow_negative_numbers = true)]
     Move {
-        x: i32,
-        y: i32,
+        #[arg(required_unless_present = "node")]
+        x: Option<i32>,
+        #[arg(required_unless_present = "node")]
+        y: Option<i32>,
+        /// Debug Adapter scene node: act at the centre of its screen_bounds
+        #[arg(long, allow_hyphen_values = true, conflicts_with_all = ["x", "y", "window"])]
+        node: Option<String>,
         #[arg(long, value_parser = parse_window_id)]
         window: Option<WindowId>,
     },
     /// Click
     #[command(allow_negative_numbers = true)]
     Click {
-        x: i32,
-        y: i32,
+        #[arg(required_unless_present = "node")]
+        x: Option<i32>,
+        #[arg(required_unless_present = "node")]
+        y: Option<i32>,
+        /// Debug Adapter scene node: act at the centre of its screen_bounds
+        #[arg(long, allow_hyphen_values = true, conflicts_with_all = ["x", "y", "window"])]
+        node: Option<String>,
         #[arg(long, value_enum, default_value_t = Button::Left)]
         button: Button,
         #[arg(long, default_value_t = 1, value_parser = value_parser!(u32).range(1..))]
@@ -187,6 +219,9 @@ pub enum Command {
         /// Pointer position as X,Y
         #[arg(long, value_parser = parse_point, allow_hyphen_values = true)]
         at: Option<Point>,
+        /// Debug Adapter scene node: scroll at the centre of its screen_bounds
+        #[arg(long, allow_hyphen_values = true, conflicts_with_all = ["at", "window"])]
+        node: Option<String>,
         #[arg(long, value_parser = parse_window_id)]
         window: Option<WindowId>,
     },
@@ -198,6 +233,12 @@ pub enum Command {
     },
     /// Type text
     Type { text: String },
+    /// Send input events to the application through its Debug Adapter, not through X
+    Dispatch {
+        /// One event object or an array of 1 to 64, such as '{"type":"key_down","key":"Return"}'
+        #[arg(value_parser = crate::cli::events::parse_events, allow_hyphen_values = true, value_name = "EVENTS")]
+        events: Events,
+    },
     /// Wait for a condition
     Wait {
         #[command(subcommand)]
@@ -246,6 +287,17 @@ pub enum Command {
     /// Print the version
     Version,
     /// Serve the commands as MCP tools over stdio (JSON-RPC on stdin and stdout)
+    // --session and --timeout are global (and still parsed here, which makes them a usage error
+    // for `mcp`, doc/phase4.md I-24), but they do not apply: the template leaves them out of the
+    // help (doc/phase5.md §10.4).
+    #[command(help_template = "\
+{about-with-newline}
+{usage-heading} {usage}
+
+Options:
+      --verbose  Print diagnostics to stderr
+  -h, --help     Print help
+")]
     Mcp,
     /// Internal: run the detached session supervisor
     #[command(name = "__supervisor", hide = true)]
@@ -284,6 +336,19 @@ pub enum WaitCommand {
         /// Frames to wait for, counted after the one that receives the request
         #[arg(long, default_value_t = 3, value_parser = value_parser!(u32).range(1..=600))]
         count: u32,
+    },
+    /// Wait for a log entry the application sent through its Debug Adapter (not its
+    /// stdout/stderr, see `logs`)
+    Log {
+        /// Regular expression matched against the message
+        #[arg(long = "match", value_name = "REGEX", allow_hyphen_values = true)]
+        match_: Option<String>,
+        /// Only entries with a number greater than this (use `last_seq` of `inspect log`)
+        #[arg(long, default_value_t = 0)]
+        since: u64,
+        /// Only entries at or above this level
+        #[arg(long, value_enum, default_value_t = LogLevel::Debug)]
+        level: LogLevel,
     },
 }
 
@@ -327,6 +392,25 @@ pub enum InspectCommand {
     },
     /// Print frame rate and frame-time metrics
     Metrics,
+    /// Save the frame the application rendered, as a PNG, through its Debug Adapter
+    Frame {
+        /// Write the PNG here (default: a file in the session's shots directory)
+        #[arg(long, value_name = "PATH")]
+        output: Option<PathBuf>,
+    },
+    /// Print the log entries the application sent through its Debug Adapter (not its
+    /// stdout/stderr, see `logs`)
+    Log {
+        /// Only entries with a number greater than this
+        #[arg(long, default_value_t = 0)]
+        since: u64,
+        /// Only entries at or above this level
+        #[arg(long, value_enum, default_value_t = LogLevel::Debug)]
+        level: LogLevel,
+        /// Return at most this many entries (the newest)
+        #[arg(long, default_value_t = 50, value_parser = value_parser!(u32).range(1..=10000))]
+        tail: u32,
+    },
 }
 
 #[cfg(test)]
@@ -424,6 +508,35 @@ mod tests {
         );
     }
 
+    fn help_of(args: &[&str]) -> String {
+        let e = parse(args).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::DisplayHelp, "{args:?}");
+        e.to_string()
+    }
+
+    #[test]
+    fn the_mcp_help_lists_only_its_own_flags() {
+        for args in [&["mcp", "--help"][..], &["help", "mcp"]] {
+            let h = help_of(args);
+            assert!(h.contains("--verbose"), "{h}");
+            assert!(h.contains("--help"), "{h}");
+            assert!(!h.contains("--session"), "{h}");
+            assert!(!h.contains("--timeout"), "{h}");
+        }
+        for args in [&["--help"][..], &["click", "--help"]] {
+            let h = help_of(args);
+            assert!(h.contains("--session") && h.contains("--timeout"), "{h}");
+        }
+    }
+
+    #[test]
+    fn the_mcp_still_parses_the_global_flags_for_the_usage_error() {
+        let cli = parse(&["mcp", "--session=x"]).unwrap();
+        assert_eq!(cli.session.as_deref(), Some("x"));
+        assert!(matches!(cli.command, Command::Mcp));
+        assert_eq!(parse(&["--timeout", "5", "mcp"]).unwrap().timeout, Some(5));
+    }
+
     #[test]
     fn global_flags_anywhere() {
         let cli = parse(&["status", "--session", "x", "--timeout", "99", "--verbose"]).unwrap();
@@ -486,16 +599,18 @@ mod tests {
         assert!(matches!(
             cmd(&["move", "-5", "-10", "--window", "0x400001"]),
             Command::Move {
-                x: -5,
-                y: -10,
+                x: Some(-5),
+                y: Some(-10),
+                node: None,
                 window: Some(WindowId(0x400001))
             }
         ));
         assert!(matches!(
             cmd(&["click", "-1", "2"]),
             Command::Click {
-                x: -1,
-                y: 2,
+                x: Some(-1),
+                y: Some(2),
+                node: None,
                 button: Button::Left,
                 count: 1,
                 hold_ms: 50,
@@ -584,6 +699,86 @@ mod tests {
             ErrorKind::ValueValidation
         );
         assert_eq!(kind(&["scroll", "sideways"]), ErrorKind::InvalidValue);
+    }
+
+    #[test]
+    fn node_targets() {
+        assert!(matches!(
+            cmd(&["move", "--node", "a"]),
+            Command::Move {
+                x: None,
+                y: None,
+                node: Some(n),
+                window: None
+            } if n == "a"
+        ));
+        assert!(matches!(
+            cmd(&["click", "--node", "box-1", "--button", "right", "--count", "2"]),
+            Command::Click {
+                x: None,
+                y: None,
+                node: Some(n),
+                button: Button::Right,
+                count: 2,
+                ..
+            } if n == "box-1"
+        ));
+        assert!(matches!(
+            cmd(&["scroll", "down", "--node", "n", "--count", "3"]),
+            Command::Scroll {
+                direction: Direction::Down,
+                count: 3,
+                at: None,
+                node: Some(n),
+                window: None
+            } if n == "n"
+        ));
+        // A node id may start with '-'.
+        assert!(matches!(
+            cmd(&["click", "--node", "-x"]),
+            Command::Click { node: Some(n), .. } if n == "-x"
+        ));
+        assert!(matches!(
+            cmd(&["move", "--node=-x"]),
+            Command::Move { node: Some(n), .. } if n == "-x"
+        ));
+        // The old forms have no node.
+        assert!(matches!(
+            cmd(&["move", "1", "2"]),
+            Command::Move {
+                x: Some(1),
+                y: Some(2),
+                node: None,
+                ..
+            }
+        ));
+        assert!(matches!(
+            cmd(&["scroll", "up"]),
+            Command::Scroll { node: None, .. }
+        ));
+    }
+
+    #[test]
+    fn node_target_combinations_are_usage_errors() {
+        for args in [
+            &["move", "--node", "a", "1", "2"][..],
+            &["move", "--node", "a", "1"],
+            &["move", "--node", "a", "--window", "0x1"],
+            &["click", "--node", "a", "1", "2"],
+            &["click", "--node", "a", "--window", "0x1"],
+            &["scroll", "down", "--node", "a", "--at", "1,2"],
+            &["scroll", "down", "--node", "a", "--window", "0x1"],
+        ] {
+            assert_eq!(kind(args), ErrorKind::ArgumentConflict, "{args:?}");
+        }
+        for args in [&["move"][..], &["move", "5"], &["click"], &["click", "5"]] {
+            assert_eq!(kind(args), ErrorKind::MissingRequiredArgument, "{args:?}");
+        }
+        // `--node` is not an option of drag.
+        assert_eq!(
+            kind(&["drag", "1", "2", "3", "4", "--node", "a"]),
+            ErrorKind::UnknownArgument
+        );
     }
 
     #[test]
@@ -914,6 +1109,66 @@ mod tests {
     }
 
     #[test]
+    fn inspect_frame_takes_an_optional_output() {
+        assert!(matches!(
+            cmd(&["inspect", "frame"]),
+            Command::Inspect {
+                what: InspectCommand::Frame { output: None }
+            }
+        ));
+        match cmd(&["inspect", "frame", "--output", "f.png"]) {
+            Command::Inspect {
+                what: InspectCommand::Frame { output },
+            } => assert_eq!(output, Some(PathBuf::from("f.png"))),
+            c => panic!("{c:?}"),
+        }
+        assert_eq!(
+            kind(&["inspect", "frame", "extra"]),
+            ErrorKind::UnknownArgument
+        );
+    }
+
+    #[test]
+    fn dispatch_takes_one_events_argument_checked_at_parse_time() {
+        match cmd(&["dispatch", r#"{"type":"key_down","key":"enter"}"#]) {
+            Command::Dispatch { events } => {
+                assert_eq!(
+                    events.0,
+                    [serde_json::json!({"type": "key_down", "key": "Return"})]
+                );
+            }
+            c => panic!("{c:?}"),
+        }
+        match cmd(&[
+            "dispatch",
+            r#"[{"type":"pointer_move","x":1,"y":2},{"type":"text","text":"é"}]"#,
+        ]) {
+            Command::Dispatch { events } => assert_eq!(events.0.len(), 2),
+            c => panic!("{c:?}"),
+        }
+        assert_eq!(kind(&["dispatch"]), ErrorKind::MissingRequiredArgument);
+        assert_eq!(kind(&["dispatch", "nope"]), ErrorKind::ValueValidation);
+        assert_eq!(
+            kind(&["dispatch", r#"{"type":"zoom"}"#]),
+            ErrorKind::ValueValidation
+        );
+        // one value only: a second word is not another list of events
+        assert_eq!(
+            kind(&[
+                "dispatch",
+                r#"{"type":"text","text":"a"}"#,
+                r#"{"type":"text","text":"b"}"#
+            ]),
+            ErrorKind::UnknownArgument
+        );
+        // after `--`, as the MCP server writes it
+        assert!(matches!(
+            cmd(&["dispatch", "--", r#"[{"type":"text","text":"a"}]"#]),
+            Command::Dispatch { .. }
+        ));
+    }
+
+    #[test]
     fn wait_frames_count_range() {
         assert!(matches!(
             cmd(&["wait", "frames"]),
@@ -940,6 +1195,78 @@ mod tests {
                 "{bad}"
             );
         }
+    }
+
+    #[test]
+    fn wait_log_options_and_defaults() {
+        match cmd(&["wait", "log"]) {
+            Command::Wait {
+                what:
+                    WaitCommand::Log {
+                        match_,
+                        since,
+                        level,
+                    },
+            } => {
+                assert_eq!((match_, since, level), (None, 0, LogLevel::Debug));
+            }
+            c => panic!("{c:?}"),
+        }
+        match cmd(&[
+            "wait", "log", "--match", "-x", "--since", "7", "--level", "warn",
+        ]) {
+            Command::Wait {
+                what:
+                    WaitCommand::Log {
+                        match_,
+                        since,
+                        level,
+                    },
+            } => {
+                assert_eq!(match_.as_deref(), Some("-x"));
+                assert_eq!((since, level), (7, LogLevel::Warn));
+            }
+            c => panic!("{c:?}"),
+        }
+        assert_eq!(
+            kind(&["wait", "log", "--level", "trace"]),
+            ErrorKind::InvalidValue
+        );
+        assert_eq!(
+            kind(&["wait", "log", "--since", "-1"]),
+            ErrorKind::UnknownArgument
+        );
+        assert_eq!(kind(&["wait", "log", "x"]), ErrorKind::UnknownArgument);
+    }
+
+    #[test]
+    fn inspect_log_options_and_defaults() {
+        match cmd(&["inspect", "log"]) {
+            Command::Inspect {
+                what: InspectCommand::Log { since, level, tail },
+            } => assert_eq!((since, level, tail), (0, LogLevel::Debug, 50)),
+            c => panic!("{c:?}"),
+        }
+        match cmd(&[
+            "inspect", "log", "--since", "12", "--level", "error", "--tail", "10000",
+        ]) {
+            Command::Inspect {
+                what: InspectCommand::Log { since, level, tail },
+            } => assert_eq!((since, level, tail), (12, LogLevel::Error, 10000)),
+            c => panic!("{c:?}"),
+        }
+        for bad in ["0", "10001", "x"] {
+            assert_eq!(
+                kind(&["inspect", "log", "--tail", bad]),
+                ErrorKind::ValueValidation,
+                "{bad}"
+            );
+        }
+        assert_eq!(
+            kind(&["inspect", "log", "--level", "loud"]),
+            ErrorKind::InvalidValue
+        );
+        assert_eq!(kind(&["inspect", "log", "x"]), ErrorKind::UnknownArgument);
     }
 
     #[test]

@@ -57,6 +57,12 @@ static int write_metrics(scryport_json* extra, void*)
     return 0;
 }
 
+static int capture_frame(scryport_frame* frame, void*)
+{
+    static const unsigned char pixels[2 * 2 * 4] = {};
+    return scryport_frame_rgba(frame, 2, 2, 8, pixels);
+}
+
 int main()
 {
     unsetenv("SCRYPORT_DEBUG_SOCKET");
@@ -69,8 +75,20 @@ int main()
     config.scene = write_scene;
     config.metrics = write_metrics;
     config.user = &counter;
+    config.capture = capture_frame;
+    config.dispatch = [](const scryport_event* event, void* user) -> int {
+        int* count = static_cast<int*>(user);
+        if (event->type == SCRYPORT_EVENT_KEY_DOWN && event->key == nullptr) {
+            return 1;
+        }
+        *count += 1;
+        return 0;
+    };
+    config.log = 1;
 
     scryport_init(&config);
+    scryport_log(SCRYPORT_LOG_INFO, "inert: nothing is connected");
+    scryport_log(SCRYPORT_LOG_ERROR, nullptr);
     scryport_poll();
     scryport_poll();
 
@@ -96,6 +114,15 @@ int main()
     scryport_json_bool(no_writer, 0);
     scryport_json_null(no_writer);
     scryport_json_raw(no_writer, "null", 4);
+
+    // Without a request there is no frame; the call must be refused, not crash.
+    if (scryport_frame_rgba(nullptr, 1, 1, 4, "abcd") != -1) {
+        return 1;
+    }
+    const scryport_event event = {SCRYPORT_EVENT_TEXT, 0, 0, 0, 0, 0, nullptr, "x"};
+    if (event.type != SCRYPORT_EVENT_TEXT || SCRYPORT_LOG_WARN != 2) {
+        return 1;
+    }
 
     scryport_shutdown();
     scryport_shutdown();

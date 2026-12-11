@@ -1078,7 +1078,8 @@ fn resolve_outputs(cmd: &mut Command, dir: &Path) {
                 }
                 | InspectCommand::Tree {
                     output: Some(p), ..
-                },
+                }
+                | InspectCommand::Frame { output: Some(p) },
         } => fix(p),
         _ => {}
     }
@@ -1770,6 +1771,22 @@ mod tests {
             Command::Inspect {
                 what: InspectCommand::Tree { output, .. },
             } => assert_eq!(output, Some(PathBuf::from("/art/s/t.json"))),
+            c => panic!("{c:?}"),
+        }
+        let mut c = cli(&["inspect", "frame", "--output", "f.png"]);
+        resolve_outputs(&mut c.command, dir);
+        match c.command {
+            Command::Inspect {
+                what: InspectCommand::Frame { output },
+            } => assert_eq!(output, Some(PathBuf::from("/art/s/f.png"))),
+            c => panic!("{c:?}"),
+        }
+        let mut c = cli(&["inspect", "frame", "--output", "/abs/f.png"]);
+        resolve_outputs(&mut c.command, dir);
+        match c.command {
+            Command::Inspect {
+                what: InspectCommand::Frame { output },
+            } => assert_eq!(output, Some(PathBuf::from("/abs/f.png"))),
             c => panic!("{c:?}"),
         }
     }

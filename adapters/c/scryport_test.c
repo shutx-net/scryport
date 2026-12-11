@@ -27,6 +27,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
@@ -110,6 +111,22 @@ static void sleep_ms(long ms)
 
 static int disabled_calls;
 
+static int disabled_capture(scryport_frame *frame, void *user)
+{
+    (void)frame;
+    (void)user;
+    disabled_calls++;
+    return 0;
+}
+
+static int disabled_dispatch(const scryport_event *event, void *user)
+{
+    (void)event;
+    (void)user;
+    disabled_calls++;
+    return 0;
+}
+
 static int disabled_state(scryport_json *out, void *user)
 {
     (void)out;
@@ -151,6 +168,9 @@ int main(void)
     memset(&config, 0, sizeof config);
     config.app_name = "off";
     config.state = disabled_state;
+    config.capture = disabled_capture;
+    config.dispatch = disabled_dispatch;
+    config.log = 1;
     scryport_init(&config);
     scryport_poll();
     scryport_poll();
@@ -161,6 +181,9 @@ int main(void)
     scryport_end_children(NULL);
     scryport_json_object_begin(NULL);
     scryport_json_raw(NULL, "1", 1);
+    CHECK_INT(scryport_frame_rgba(NULL, 1, 1, 4, "abcd"), -1);
+    scryport_log(SCRYPORT_LOG_INFO, "nothing");
+    scryport_log(7, NULL);
     sleep_ms(2);
     fd = accept(lfd, NULL, NULL);
     CHECK_INT(fd, -1); /* the compiled-out adapter never connects */
@@ -2363,6 +2386,995 @@ static void test_error_messages_cap_the_echoed_request_text(void)
     rig_stop(&r);
 }
 
+/* ==== Phase 5: Renderer.captureFrame, Input.dispatchEvent, Log ================================= */
+
+static scryport_config ext_config(scryport_capture_fn capture, scryport_dispatch_fn dispatch, int log)
+{
+    scryport_config c = full_config();
+    c.capture = capture;
+    c.dispatch = dispatch;
+    c.log = log;
+    return c;
+}
+
+/* ---- the capture callback ---- */
+
+enum {
+    CAP_PADDED,        /* stride 16: four bytes of padding after each row */
+    CAP_TIGHT,         /* stride 12 */
+    CAP_NEGATIVE,      /* bottom row first in memory, stride -12 */
+    CAP_NEGATIVE_PAD,  /* bottom row first, stride -16 */
+    CAP_TOO_LARGE,     /* 10,000 x 10,000 with a tiny buffer */
+    CAP_ONE_TOO_MANY,  /* 2^26 + 1 pixels */
+    CAP_ZERO_WIDTH,
+    CAP_NEGATIVE_HEIGHT,
+    CAP_SHORT_STRIDE,
+    CAP_STRIDE_MAX,    /* a stride whose rows do not fit in the address space */
+    CAP_STRIDE_MIN,
+    CAP_NULL_PIXELS,
+    CAP_RETURNS_1,     /* returns 1 without calling scryport_frame_rgba */
+    CAP_NO_CALL,       /* returns 0 without calling scryport_frame_rgba */
+    CAP_TWICE,         /* two valid calls */
+    CAP_OK_THEN_1      /* one valid call, then returns 1 */
+};
+
+static int g_cap_mode;
+static int g_cap_calls;
+
+/* The image: 3 x 2 pixels, bytes 1..12 in the top row and 101..112 in the bottom row. */
+static void image_rows(unsigned char *top, unsigned char *bottom)
+{
+    int i;
+    for (i = 0; i < 12; i++) {
+        top[i] = (unsigned char)(1 + i);
+        bottom[i] = (unsigned char)(101 + i);
+    }
+}
+
+static int cap_cb(scryport_frame *f, void *user)
+{
+    unsigned char buf[64];
+    unsigned char top[12], bottom[12];
+    int rc;
+
+    (void)user;
+    g_cap_calls++;
+    memset(buf, 0xEE, sizeof buf);
+    image_rows(top, bottom);
+    switch (g_cap_mode) {
+    case CAP_PADDED:
+        memcpy(buf, top, 12);
+        memcpy(buf + 16, bottom, 12);
+        return scryport_frame_rgba(f, 3, 2, 16, buf);
+    case CAP_TIGHT:
+        memcpy(buf, top, 12);
+        memcpy(buf + 12, bottom, 12);
+        return scryport_frame_rgba(f, 3, 2, 12, buf);
+    case CAP_NEGATIVE:
+        memcpy(buf, bottom, 12);
+        memcpy(buf + 12, top, 12);
+        return scryport_frame_rgba(f, 3, 2, -12, buf + 12);
+    case CAP_NEGATIVE_PAD:
+        memcpy(buf, bottom, 12);
+        memcpy(buf + 16, top, 12);
+        return scryport_frame_rgba(f, 3, 2, -16, buf + 16);
+    case CAP_TOO_LARGE:
+        return scryport_frame_rgba(f, 10000, 10000, 40000, buf);
+    case CAP_ONE_TOO_MANY:
+        return scryport_frame_rgba(f, 67108865, 1, (ptrdiff_t)67108865 * 4, buf);
+    case CAP_ZERO_WIDTH:
+        return scryport_frame_rgba(f, 0, 2, 12, buf);
+    case CAP_NEGATIVE_HEIGHT:
+        return scryport_frame_rgba(f, 3, -1, 12, buf);
+    case CAP_SHORT_STRIDE:
+        return scryport_frame_rgba(f, 3, 2, 8, buf);
+    case CAP_STRIDE_MAX:
+        return scryport_frame_rgba(f, 2, 33554432, PTRDIFF_MAX, buf);
+    case CAP_STRIDE_MIN:
+        return scryport_frame_rgba(f, 2, 2, PTRDIFF_MIN, buf);
+    case CAP_NULL_PIXELS:
+        return scryport_frame_rgba(f, 3, 2, 12, NULL);
+    case CAP_RETURNS_1:
+        return 1;
+    case CAP_NO_CALL:
+        return 0;
+    case CAP_TWICE:
+        memcpy(buf, top, 12);
+        memcpy(buf + 12, bottom, 12);
+        rc = scryport_frame_rgba(f, 3, 2, 12, buf);
+        return rc != 0 ? rc : scryport_frame_rgba(f, 3, 2, 12, buf);
+    case CAP_OK_THEN_1:
+        memcpy(buf, top, 12);
+        memcpy(buf + 12, bottom, 12);
+        (void)scryport_frame_rgba(f, 3, 2, 12, buf);
+        return 1;
+    default:
+        return 1;
+    }
+}
+
+static int path_exists(const char *path)
+{
+    struct stat st;
+    return lstat(path, &st) == 0;
+}
+
+/* The whole file, or NULL. */
+static unsigned char *read_all(const char *path, size_t *n)
+{
+    FILE *f = fopen(path, "rb");
+    unsigned char *p;
+    long len;
+
+    if (f == NULL) {
+        return NULL;
+    }
+    if (fseek(f, 0, SEEK_END) != 0 || (len = ftell(f)) < 0 || fseek(f, 0, SEEK_SET) != 0) {
+        fclose(f);
+        return NULL;
+    }
+    p = malloc((size_t)len + 1);
+    if (p == NULL || fread(p, 1, (size_t)len, f) != (size_t)len) {
+        free(p);
+        fclose(f);
+        return NULL;
+    }
+    fclose(f);
+    *n = (size_t)len;
+    return p;
+}
+
+static void capture_params(const Rig *r, const char *name, char *out, size_t cap)
+{
+    snprintf(out, cap, "{\"path\":\"%s/%s\"}", r->dir, name);
+}
+
+static void test_capture_writes_the_pixels_top_row_first(void)
+{
+    static const int modes[] = {CAP_PADDED, CAP_TIGHT, CAP_NEGATIVE, CAP_NEGATIVE_PAD};
+    unsigned char want[24];
+    Rig r;
+    scryport_config c = ext_config(cap_cb, NULL, 0);
+    mode_t old = umask(0);
+    unsigned i;
+
+    image_rows(want, want + 12);
+    reset_app();
+    g_cap_calls = 0;
+    REQUIRE(rig_start(&r, &c));
+    for (i = 0; i < sizeof modes / sizeof modes[0]; i++) {
+        char name[32], params[400], path[400], frame_text[80];
+        const char *line;
+        unsigned char *got;
+        size_t n = 0;
+        struct stat st;
+
+        g_case = (int)i;
+        g_cap_mode = modes[i];
+        snprintf(name, sizeof name, "f%u.rgba", i);
+        capture_params(&r, name, params, sizeof params);
+        snprintf(path, sizeof path, "%s/%s", r.dir, name);
+        line = call(&r, "Renderer.captureFrame", params);
+        snprintf(frame_text, sizeof frame_text, "\"result\":{\"frame\":%u,\"width\":3,\"height\":2,\"format\":\"rgba8\"}}",
+                 i + 1);
+        CHECK_HAS(line, frame_text);
+        got = read_all(path, &n);
+        REQUIRE(got != NULL);
+        CHECK_INT(n, 24);
+        CHECK(n == 24 && memcmp(got, want, 24) == 0);
+        free(got);
+        CHECK_INT(stat(path, &st), 0);
+        CHECK_INT(st.st_mode & 0777, 0600);
+        unlink(path);
+    }
+    g_case = 0;
+    CHECK_INT(g_cap_calls, 4);
+    CHECK_HAS(call(&r, "Application.getInfo", NULL), "\"result\"");
+    rig_stop(&r);
+    umask(old);
+}
+
+static void test_capture_never_writes_to_an_existing_file_or_a_symlink(void)
+{
+    Rig r;
+    scryport_config c = ext_config(cap_cb, NULL, 0);
+    char file[400], link[400], target[400], params[500];
+    unsigned char *got;
+    size_t n = 0;
+    struct stat st;
+    FILE *f;
+    const char *line;
+
+    reset_app();
+    g_cap_calls = 0;
+    g_cap_mode = CAP_TIGHT;
+    REQUIRE(rig_start(&r, &c));
+    snprintf(file, sizeof file, "%s/existing.rgba", r.dir);
+    snprintf(link, sizeof link, "%s/link.rgba", r.dir);
+    snprintf(target, sizeof target, "%s/target.rgba", r.dir);
+    f = fopen(file, "wb");
+    REQUIRE(f != NULL);
+    fputs("keep", f);
+    fclose(f);
+    f = fopen(target, "wb");
+    REQUIRE(f != NULL);
+    fputs("keep", f);
+    fclose(f);
+    REQUIRE(symlink(target, link) == 0);
+
+    capture_params(&r, "existing.rgba", params, sizeof params);
+    line = call(&r, "Renderer.captureFrame", params);
+    CHECK_HAS(line, "\"error\":{\"code\":-32000,\"message\":\"the frame could not be written: ");
+    got = read_all(file, &n);
+    REQUIRE(got != NULL);
+    CHECK_INT(n, 4);
+    CHECK(n == 4 && memcmp(got, "keep", 4) == 0);
+    free(got);
+
+    capture_params(&r, "link.rgba", params, sizeof params);
+    line = call(&r, "Renderer.captureFrame", params);
+    CHECK_HAS(line, "\"error\":{\"code\":-32000,\"message\":\"the frame could not be written: ");
+    got = read_all(target, &n);
+    REQUIRE(got != NULL);
+    CHECK_INT(n, 4);
+    CHECK(n == 4 && memcmp(got, "keep", 4) == 0);
+    free(got);
+    CHECK_INT(lstat(link, &st), 0);
+    CHECK(S_ISLNK(st.st_mode)); /* the link is still there, and so are the files it was aimed at */
+    CHECK_INT(g_cap_calls, 2);
+    CHECK_HAS(call(&r, "Application.getInfo", NULL), "\"result\"");
+
+    unlink(file);
+    unlink(link);
+    unlink(target);
+    rig_stop(&r);
+}
+
+static void test_capture_failures_are_errors_and_leave_no_file(void)
+{
+    static const struct {
+        int mode;
+        const char *message;
+    } cases[] = {
+        {CAP_TOO_LARGE, "the frame is too large"},
+        {CAP_ONE_TOO_MANY, "the frame is too large"},
+        {CAP_ZERO_WIDTH, "the frame size is invalid"},
+        {CAP_NEGATIVE_HEIGHT, "the frame size is invalid"},
+        {CAP_SHORT_STRIDE, "the frame size is invalid"},
+        {CAP_STRIDE_MAX, "the frame size is invalid"},
+        {CAP_STRIDE_MIN, "the frame size is invalid"},
+        {CAP_NULL_PIXELS, "the application failed to produce a frame"},
+        {CAP_RETURNS_1, "the application failed to produce a frame"},
+        {CAP_NO_CALL, "the application failed to produce a frame"},
+        {CAP_TWICE, "the application failed to produce a frame"},
+        {CAP_OK_THEN_1, "the application failed to produce a frame"},
+    };
+    Rig r;
+    scryport_config c = ext_config(cap_cb, NULL, 0);
+    char params[400], path[400];
+    unsigned i;
+
+    reset_app();
+    g_cap_calls = 0;
+    REQUIRE(rig_start(&r, &c));
+    snprintf(path, sizeof path, "%s/fail.rgba", r.dir);
+    capture_params(&r, "fail.rgba", params, sizeof params);
+    for (i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        g_case = (int)i;
+        g_cap_mode = cases[i].mode;
+        CHECK_ERROR(call(&r, "Renderer.captureFrame", params), -32000, cases[i].message);
+        CHECK(!path_exists(path));
+    }
+    g_case = 0;
+    CHECK_INT(g_cap_calls, (int)(sizeof cases / sizeof cases[0]));
+
+    /* a file that cannot be created (the directory does not exist) */
+    {
+        char bad[400];
+        const char *line;
+        snprintf(bad, sizeof bad, "{\"path\":\"%s/missing-dir/f.rgba\"}", r.dir);
+        g_cap_mode = CAP_TIGHT;
+        line = call(&r, "Renderer.captureFrame", bad);
+        CHECK_HAS(line, "\"error\":{\"code\":-32000,\"message\":\"the frame could not be written: ");
+    }
+
+    /* and the connection works as before */
+    CHECK_HAS(call(&r, "Application.getInfo", NULL), "\"result\"");
+    rig_stop(&r);
+}
+
+static void test_capture_path_must_be_a_string(void)
+{
+    static const char *const bad[] = {"{}", "null", "{\"path\":5}", "{\"path\":null}", "{\"path\":[\"a\"]}"};
+    Rig r;
+    scryport_config c = ext_config(cap_cb, NULL, 0);
+    unsigned i;
+
+    reset_app();
+    g_cap_calls = 0;
+    g_cap_mode = CAP_TIGHT;
+    REQUIRE(rig_start(&r, &c));
+    for (i = 0; i < sizeof bad / sizeof bad[0]; i++) {
+        g_case = (int)i;
+        CHECK_ERROR(call(&r, "Renderer.captureFrame", bad[i]), -32602, "'path' must be a string");
+    }
+    g_case = 0;
+    CHECK_ERROR(call(&r, "Renderer.captureFrame", "{\"path\":\"a\\u0000b\"}"), -32602,
+                "'path' must not contain a NUL byte");
+    CHECK_INT(g_cap_calls, 0);
+    rig_stop(&r);
+}
+
+/* ---- the dispatch callback ---- */
+
+typedef struct Rec {
+    int type, x, y, button, dx, dy;
+    int has_key, has_text;
+    char key[40];
+    char text[80];
+} Rec;
+
+#define MAX_REC 80
+
+static Rec g_rec[MAX_REC];
+static int g_nrec;
+static int g_fail_at = -1; /* the index of the call that returns 1 */
+static int g_dispatch_logs;
+
+static int dispatch_cb(const scryport_event *e, void *user)
+{
+    int index = g_nrec++;
+
+    (void)user;
+    if (index < MAX_REC) {
+        Rec *r = &g_rec[index];
+        memset(r, 0, sizeof *r);
+        r->type = (int)e->type;
+        r->x = e->x;
+        r->y = e->y;
+        r->button = e->button;
+        r->dx = e->dx;
+        r->dy = e->dy;
+        if (e->key != NULL) {
+            r->has_key = 1;
+            snprintf(r->key, sizeof r->key, "%s", e->key);
+        }
+        if (e->text != NULL) {
+            r->has_text = 1;
+            snprintf(r->text, sizeof r->text, "%s", e->text);
+        }
+    }
+    if (g_dispatch_logs) {
+        scryport_log(SCRYPORT_LOG_INFO, "dispatched");
+    }
+    return index == g_fail_at ? 1 : 0;
+}
+
+static void reset_dispatch(void)
+{
+    memset(g_rec, 0, sizeof g_rec);
+    g_nrec = 0;
+    g_fail_at = -1;
+    g_dispatch_logs = 0;
+}
+
+static void test_dispatch_delivers_the_events_in_order(void)
+{
+    Rig r;
+    scryport_config c = ext_config(NULL, dispatch_cb, 0);
+    const char *line;
+    char many[8000];
+    size_t n, i;
+
+    reset_app();
+    reset_dispatch();
+    REQUIRE(rig_start(&r, &c));
+    line = call(&r, "Input.dispatchEvent",
+                "{\"events\":["
+                "{\"type\":\"pointer_move\",\"x\":10,\"y\":-20},"
+                "{\"type\":\"pointer_down\",\"x\":250,\"y\":240,\"button\":\"left\",\"extra\":true},"
+                "{\"type\":\"pointer_up\",\"x\":250,\"y\":240,\"button\":\"right\"},"
+                "{\"type\":\"pointer_down\",\"x\":0,\"y\":0,\"button\":\"middle\"},"
+                "{\"type\":\"wheel\",\"x\":1,\"y\":2,\"dx\":-3,\"dy\":4},"
+                "{\"type\":\"key_down\",\"key\":\"Return\",\"x\":9},"
+                "{\"type\":\"key_up\",\"key\":\"Control_L\"},"
+                "{\"type\":\"text\",\"text\":\"a\\u3042\\n\"},"
+                "{\"type\":\"pointer_move\",\"x\":2147483647,\"y\":-2147483648}"
+                "]}");
+    CHECK_STR(line, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"frame\":1,\"events\":9}}");
+    REQUIRE(g_nrec == 9);
+    CHECK_INT(g_rec[0].type, SCRYPORT_EVENT_POINTER_MOVE);
+    CHECK_INT(g_rec[0].x, 10);
+    CHECK_INT(g_rec[0].y, -20);
+    CHECK_INT(g_rec[0].button, 0);
+    CHECK_INT(g_rec[1].type, SCRYPORT_EVENT_POINTER_DOWN);
+    CHECK_INT(g_rec[1].x, 250);
+    CHECK_INT(g_rec[1].y, 240);
+    CHECK_INT(g_rec[1].button, 1);
+    CHECK_INT(g_rec[2].type, SCRYPORT_EVENT_POINTER_UP);
+    CHECK_INT(g_rec[2].button, 3);
+    CHECK_INT(g_rec[3].button, 2);
+    CHECK_INT(g_rec[4].type, SCRYPORT_EVENT_WHEEL);
+    CHECK_INT(g_rec[4].x, 1);
+    CHECK_INT(g_rec[4].y, 2);
+    CHECK_INT(g_rec[4].dx, -3);
+    CHECK_INT(g_rec[4].dy, 4);
+    CHECK_INT(g_rec[5].type, SCRYPORT_EVENT_KEY_DOWN);
+    CHECK_INT(g_rec[5].has_key, 1);
+    CHECK_INT(g_rec[5].has_text, 0);
+    CHECK_STR(g_rec[5].key, "Return");
+    CHECK_INT(g_rec[5].x, 0); /* a field the type does not use is not passed on */
+    CHECK_INT(g_rec[6].type, SCRYPORT_EVENT_KEY_UP);
+    CHECK_STR(g_rec[6].key, "Control_L");
+    CHECK_INT(g_rec[7].type, SCRYPORT_EVENT_TEXT);
+    CHECK_INT(g_rec[7].has_text, 1);
+    CHECK_INT(g_rec[7].has_key, 0);
+    CHECK_STR(g_rec[7].text, "a\xE3\x81\x82\n");
+    CHECK_INT(g_rec[8].x, 2147483647);
+    CHECK_INT(g_rec[8].y, -2147483647 - 1);
+
+    /* 64 events are the most */
+    reset_dispatch();
+    n = (size_t)snprintf(many, sizeof many, "{\"events\":[");
+    for (i = 0; i < 64; i++) {
+        n += (size_t)snprintf(many + n, sizeof many - n, "%s{\"type\":\"pointer_move\",\"x\":%zu,\"y\":0}", i > 0 ? "," : "", i);
+    }
+    snprintf(many + n, sizeof many - n, "]}");
+    line = call(&r, "Input.dispatchEvent", many);
+    CHECK_HAS(line, "\"result\":{\"frame\":2,\"events\":64}}");
+    CHECK_INT(g_nrec, 64);
+    CHECK_INT(g_rec[63].x, 63);
+    rig_stop(&r);
+}
+
+static void test_dispatch_rejects_a_malformed_request_without_delivering_anything(void)
+{
+    static const char *const bad_int = "'%s' must be an integer from -2147483648 to 2147483647";
+    static const struct {
+        const char *params;
+        const char *message; /* with %s for the integer cases: see below */
+        const char *field;   /* the field name that fills the %s, or NULL */
+    } cases[] = {
+        {"{}", "'events' must be an array of 1 to 64 events", NULL},
+        {"null", "'events' must be an array of 1 to 64 events", NULL},
+        {"{\"events\":[]}", "'events' must be an array of 1 to 64 events", NULL},
+        {"{\"events\":{}}", "'events' must be an array of 1 to 64 events", NULL},
+        {"{\"events\":\"x\"}", "'events' must be an array of 1 to 64 events", NULL},
+        {"{\"events\":[5]}", "event 0: must be an object", NULL},
+        {"{\"events\":[{}]}", "event 0: 'type' must be a string", NULL},
+        {"{\"events\":[{\"type\":3}]}", "event 0: 'type' must be a string", NULL},
+        {"{\"events\":[{\"type\":\"zoom\"}]}", "event 0: unknown type 'zoom'", NULL},
+        {"{\"events\":[{\"type\":\"pointer_move\",\"x\":1}]}", "event 0: ", "y"},
+        {"{\"events\":[{\"type\":\"pointer_move\",\"y\":1}]}", "event 0: ", "x"},
+        {"{\"events\":[{\"type\":\"pointer_move\",\"x\":1.5,\"y\":1}]}", "event 0: ", "x"},
+        {"{\"events\":[{\"type\":\"pointer_move\",\"x\":\"1\",\"y\":1}]}", "event 0: ", "x"},
+        {"{\"events\":[{\"type\":\"pointer_move\",\"x\":2147483648,\"y\":1}]}", "event 0: ", "x"},
+        {"{\"events\":[{\"type\":\"pointer_move\",\"x\":1,\"y\":-2147483649}]}", "event 0: ", "y"},
+        {"{\"events\":[{\"type\":\"pointer_move\",\"x\":1e2,\"y\":1}]}", "event 0: ", "x"},
+        {"{\"events\":[{\"type\":\"pointer_down\",\"x\":1,\"y\":1,\"button\":\"fourth\"}]}",
+         "event 0: 'button' must be left, middle or right", NULL},
+        {"{\"events\":[{\"type\":\"pointer_up\",\"x\":1,\"y\":1}]}",
+         "event 0: 'button' must be left, middle or right", NULL},
+        {"{\"events\":[{\"type\":\"pointer_up\",\"x\":1,\"y\":1,\"button\":1}]}",
+         "event 0: 'button' must be left, middle or right", NULL},
+        {"{\"events\":[{\"type\":\"wheel\",\"x\":1,\"y\":1,\"dx\":1}]}", "event 0: ", "dy"},
+        {"{\"events\":[{\"type\":\"wheel\",\"x\":1,\"y\":1,\"dy\":1}]}", "event 0: ", "dx"},
+        {"{\"events\":[{\"type\":\"key_down\"}]}", "event 0: 'key' must be a non-empty string", NULL},
+        {"{\"events\":[{\"type\":\"key_up\",\"key\":\"\"}]}", "event 0: 'key' must be a non-empty string", NULL},
+        {"{\"events\":[{\"type\":\"key_up\",\"key\":5}]}", "event 0: 'key' must be a non-empty string", NULL},
+        {"{\"events\":[{\"type\":\"key_up\",\"key\":\"a\\u0000b\"}]}", "event 0: 'key' must not contain a NUL byte", NULL},
+        {"{\"events\":[{\"type\":\"text\"}]}", "event 0: 'text' must be a string", NULL},
+        {"{\"events\":[{\"type\":\"text\",\"text\":5}]}", "event 0: 'text' must be a string", NULL},
+        {"{\"events\":[{\"type\":\"text\",\"text\":\"a\\u0000\"}]}", "event 0: 'text' must not contain a NUL byte", NULL},
+        /* the second event is the bad one: the first is not delivered either */
+        {"{\"events\":[{\"type\":\"pointer_move\",\"x\":1,\"y\":2},{\"type\":\"key_down\"}]}",
+         "event 1: 'key' must be a non-empty string", NULL},
+    };
+    Rig r;
+    scryport_config c = ext_config(NULL, dispatch_cb, 0);
+    char *big;
+    size_t i, n;
+
+    reset_app();
+    reset_dispatch();
+    REQUIRE(rig_start(&r, &c));
+    for (i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        char want[200];
+
+        g_case = (int)i;
+        if (cases[i].field != NULL) {
+            char what[100];
+            snprintf(what, sizeof what, bad_int, cases[i].field);
+            snprintf(want, sizeof want, "%s%s", cases[i].message, what);
+        } else {
+            snprintf(want, sizeof want, "%s", cases[i].message);
+        }
+        CHECK_ERROR(call(&r, "Input.dispatchEvent", cases[i].params), -32602, want);
+        CHECK_INT(g_nrec, 0);
+    }
+    g_case = 0;
+
+    /* 65 events */
+    big = malloc(8000);
+    REQUIRE(big != NULL);
+    n = (size_t)snprintf(big, 8000, "{\"events\":[");
+    for (i = 0; i < 65; i++) {
+        n += (size_t)snprintf(big + n, 8000 - n, "%s{\"type\":\"pointer_move\",\"x\":0,\"y\":0}", i > 0 ? "," : "");
+    }
+    snprintf(big + n, 8000 - n, "]}");
+    CHECK_ERROR(call(&r, "Input.dispatchEvent", big), -32602, "'events' must be an array of 1 to 64 events");
+    CHECK_INT(g_nrec, 0);
+    free(big);
+
+    /* params that are not an object */
+    CHECK_ERROR(call(&r, "Input.dispatchEvent", "[1]"), -32602, "params must be an object");
+    CHECK_INT(g_nrec, 0);
+    CHECK_HAS(call(&r, "Application.getInfo", NULL), "\"result\"");
+    rig_stop(&r);
+}
+
+static void test_dispatch_stops_at_the_first_event_the_application_did_not_handle(void)
+{
+    Rig r;
+    scryport_config c = ext_config(NULL, dispatch_cb, 0);
+    const char *line;
+    static const char events[] =
+        "{\"events\":[{\"type\":\"pointer_move\",\"x\":1,\"y\":2},{\"type\":\"key_down\",\"key\":\"a\"},"
+        "{\"type\":\"text\",\"text\":\"zz\"}]}";
+
+    reset_app();
+    reset_dispatch();
+    REQUIRE(rig_start(&r, &c));
+    g_fail_at = 1;
+    line = call(&r, "Input.dispatchEvent", events);
+    CHECK_HAS(line,
+              "\"error\":{\"code\":-32000,\"message\":\"the application did not handle event 1 (key_down)\","
+              "\"data\":{\"index\":1}}}");
+    CHECK_INT(g_nrec, 2); /* the first was delivered, the third was not */
+    CHECK_INT(g_rec[0].x, 1);
+
+    reset_dispatch();
+    g_fail_at = 0;
+    line = call(&r, "Input.dispatchEvent", events);
+    CHECK_HAS(line,
+              "\"error\":{\"code\":-32000,\"message\":\"the application did not handle event 0 (pointer_move)\","
+              "\"data\":{\"index\":0}}}");
+    CHECK_INT(g_nrec, 1);
+
+    reset_dispatch();
+    line = call(&r, "Input.dispatchEvent", events);
+    CHECK_HAS(line, "\"result\":{\"frame\":3,\"events\":3}}");
+    CHECK_STR(g_rec[2].text, "zz");
+    rig_stop(&r);
+}
+
+/* ---- the methods that are offered ---- */
+
+static void test_the_new_methods_are_offered_only_when_configured(void)
+{
+    static const char head[] =
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocol\":1,\"adapter\":{\"name\":\"scryport-c\","
+        "\"version\":\"0.1.0\"},\"app\":{\"name\":\"demo\",\"version\":\"1.2.3\"},\"methods\":["
+        "\"Application.getInfo\",\"Runtime.getState\",\"Scene.getTree\",\"Scene.getNode\","
+        "\"Renderer.getMetrics\",\"Renderer.waitFrames\"";
+    static const struct {
+        int capture, dispatch, log;
+        const char *tail;
+        const char *hidden; /* a method that must not exist */
+    } cases[] = {
+        {1, 1, 1, ",\"Renderer.captureFrame\",\"Input.dispatchEvent\",\"Log.subscribe\"]}}", NULL},
+        {1, 0, 0, ",\"Renderer.captureFrame\"]}}", "Input.dispatchEvent"},
+        {0, 1, 0, ",\"Input.dispatchEvent\"]}}", "Renderer.captureFrame"},
+        {0, 0, 1, ",\"Log.subscribe\"]}}", "Renderer.captureFrame"},
+        {1, 0, 1, ",\"Renderer.captureFrame\",\"Log.subscribe\"]}}", "Input.dispatchEvent"},
+        {0, 0, 0, "]}}", "Log.subscribe"},
+    };
+    unsigned i;
+
+    for (i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        Rig r;
+        scryport_config c = ext_config(cases[i].capture ? cap_cb : NULL, cases[i].dispatch ? dispatch_cb : NULL,
+                                       cases[i].log);
+        char want[900];
+        char msg[80];
+
+        g_case = (int)i;
+        reset_app();
+        REQUIRE(rig_start(&r, &c));
+        snprintf(want, sizeof want, "%s%s", head, cases[i].tail);
+        CHECK_STR(call(&r, "Application.getInfo", NULL), want);
+        if (cases[i].hidden != NULL) {
+            snprintf(msg, sizeof msg, "method not found: %s", cases[i].hidden);
+            CHECK_ERROR(call(&r, cases[i].hidden, "{}"), -32601, msg);
+        }
+        rig_stop(&r);
+    }
+    g_case = 0;
+}
+
+/* ---- the log ---- */
+
+/* Sends Log.subscribe and polls once. The response (and the entries that followed it) wait in the rig. */
+static void subscribe(Rig *r)
+{
+    char req[128];
+
+    r->next_id++;
+    snprintf(req, sizeof req, "{\"jsonrpc\":\"2.0\",\"id\":%d,\"method\":\"Log.subscribe\",\"params\":{}}", r->next_id);
+    send_line(r, req);
+    step(r);
+}
+
+/* Takes every line that arrived and then polls up to `polls` more times; returns the number of
+ * Log.entryAdded lines and, in *with_dropped, how many of them carried `dropped`. */
+static int collect_entries(Rig *r, int polls, int *with_dropped)
+{
+    int got = 0, k;
+
+    *with_dropped = 0;
+    for (k = 0; k <= polls; k++) {
+        while (pop_line(r)) {
+            if (strstr(r->line, "\"method\":\"Log.entryAdded\"") != NULL) {
+                got++;
+                if (strstr(r->line, "\"dropped\":") != NULL) {
+                    (*with_dropped)++;
+                }
+            }
+        }
+        if (k < polls) {
+            step(r);
+        }
+    }
+    return got;
+}
+
+static void test_log_entries_wait_for_the_subscription_and_keep_their_order(void)
+{
+    Rig r;
+    scryport_config c = ext_config(NULL, NULL, 1);
+
+    reset_app();
+    scryport_log(SCRYPORT_LOG_INFO, "before init"); /* no adapter yet: ignored */
+    REQUIRE(rig_start(&r, &c));
+    scryport_log(SCRYPORT_LOG_INFO, "first");
+    step(&r); /* frame 1 */
+    scryport_log(SCRYPORT_LOG_WARN, "second");
+    scryport_log(SCRYPORT_LOG_ERROR, "third");
+    scryport_log(SCRYPORT_LOG_DEBUG, "fourth");
+    scryport_log(SCRYPORT_LOG_INFO, NULL); /* ignored */
+    step(&r);                              /* frame 2: nothing is sent before the subscription */
+    CHECK_INT(lines_waiting(&r), 0);
+
+    subscribe(&r); /* frame 3 */
+    REQUIRE(pop_line(&r));
+    CHECK_STR(r.line, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"frame\":3}}");
+    REQUIRE(pop_line(&r));
+    CHECK_STR(r.line,
+              "{\"jsonrpc\":\"2.0\",\"method\":\"Log.entryAdded\",\"params\":{\"frame\":0,\"level\":\"info\","
+              "\"message\":\"first\"}}");
+    REQUIRE(pop_line(&r));
+    CHECK_STR(r.line,
+              "{\"jsonrpc\":\"2.0\",\"method\":\"Log.entryAdded\",\"params\":{\"frame\":1,\"level\":\"warn\","
+              "\"message\":\"second\"}}");
+    REQUIRE(pop_line(&r));
+    CHECK_STR(r.line,
+              "{\"jsonrpc\":\"2.0\",\"method\":\"Log.entryAdded\",\"params\":{\"frame\":1,\"level\":\"error\","
+              "\"message\":\"third\"}}");
+    REQUIRE(pop_line(&r));
+    CHECK_STR(r.line,
+              "{\"jsonrpc\":\"2.0\",\"method\":\"Log.entryAdded\",\"params\":{\"frame\":1,\"level\":\"debug\","
+              "\"message\":\"fourth\"}}");
+    CHECK_INT(lines_waiting(&r), 0);
+
+    /* a second subscription answers again and replays nothing */
+    subscribe(&r); /* frame 4 */
+    REQUIRE(pop_line(&r));
+    CHECK_STR(r.line, "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"frame\":4}}");
+    CHECK_INT(lines_waiting(&r), 0);
+
+    /* later entries go out in the next poll, with the frame of the call */
+    scryport_log(SCRYPORT_LOG_INFO, "later \"quoted\"\n");
+    CHECK_INT(lines_waiting(&r), 0);
+    step(&r);
+    REQUIRE(pop_line(&r));
+    CHECK_STR(r.line,
+              "{\"jsonrpc\":\"2.0\",\"method\":\"Log.entryAdded\",\"params\":{\"frame\":4,\"level\":\"info\","
+              "\"message\":\"later \\\"quoted\\\"\\n\"}}");
+    CHECK_INT(lines_waiting(&r), 0);
+    rig_stop(&r);
+}
+
+static void test_log_entries_are_sent_256_per_poll(void)
+{
+    Rig r;
+    scryport_config c = ext_config(NULL, NULL, 1);
+    char msg[32];
+    int i;
+
+    reset_app();
+    REQUIRE(rig_start(&r, &c));
+    for (i = 0; i < 300; i++) {
+        snprintf(msg, sizeof msg, "m%d", i);
+        scryport_log(SCRYPORT_LOG_INFO, msg);
+    }
+    subscribe(&r);
+    REQUIRE(pop_line(&r));
+    CHECK_HAS(r.line, "\"result\":{\"frame\":1}}");
+    CHECK_INT(lines_waiting(&r), 256);
+    for (i = 0; i < 256; i++) {
+        char want[48];
+        g_case = i;
+        REQUIRE(pop_line(&r));
+        snprintf(want, sizeof want, "\"message\":\"m%d\"}}", i);
+        CHECK_HAS(r.line, want);
+    }
+    g_case = 0;
+    step(&r);
+    CHECK_INT(lines_waiting(&r), 44);
+    for (i = 256; i < 300; i++) {
+        char want[48];
+        g_case = i;
+        REQUIRE(pop_line(&r));
+        snprintf(want, sizeof want, "\"message\":\"m%d\"}}", i);
+        CHECK_HAS(r.line, want);
+    }
+    g_case = 0;
+    step(&r);
+    CHECK_INT(lines_waiting(&r), 0);
+    rig_stop(&r);
+}
+
+static void test_log_queue_holds_1000_and_counts_what_it_drops(void)
+{
+    Rig r;
+    scryport_config c = ext_config(NULL, NULL, 1);
+    int i, dropped_lines;
+
+    reset_app();
+    REQUIRE(rig_start(&r, &c));
+    for (i = 0; i < 1005; i++) {
+        scryport_log(SCRYPORT_LOG_INFO, "x");
+    }
+    subscribe(&r);
+    CHECK_INT(collect_entries(&r, 6, &dropped_lines), 1000);
+    CHECK_INT(dropped_lines, 0); /* nothing is said about the 5 until another entry is queued */
+
+    scryport_log(SCRYPORT_LOG_WARN, "after");
+    scryport_log(SCRYPORT_LOG_WARN, "after 2");
+    step(&r);
+    REQUIRE(pop_line(&r));
+    CHECK_HAS(r.line, "\"level\":\"warn\",\"message\":\"after\",\"dropped\":5}}");
+    REQUIRE(pop_line(&r));
+    CHECK_HAS(r.line, "\"message\":\"after 2\"}}"); /* the count is sent once */
+
+    /* the same while subscribed: 1,200 in one frame keep 1,000 */
+    for (i = 0; i < 1200; i++) {
+        scryport_log(SCRYPORT_LOG_INFO, "y");
+    }
+    CHECK_INT(collect_entries(&r, 6, &dropped_lines), 1000);
+    CHECK_INT(dropped_lines, 0);
+    scryport_log(SCRYPORT_LOG_INFO, "z");
+    step(&r);
+    REQUIRE(pop_line(&r));
+    CHECK_HAS(r.line, "\"message\":\"z\",\"dropped\":200}}");
+    rig_stop(&r);
+}
+
+static void test_log_messages_are_cut_and_cleaned(void)
+{
+    Rig r;
+    scryport_config c = ext_config(NULL, NULL, 1);
+    char *big, *want;
+    size_t i;
+
+    reset_app();
+    REQUIRE(rig_start(&r, &c));
+    subscribe(&r);
+    REQUIRE(pop_line(&r));
+
+    /* 70,000 ASCII bytes are cut to 65,536 plus U+2026 */
+    big = malloc(70100);
+    want = malloc(70100);
+    REQUIRE(big != NULL && want != NULL);
+    memset(big, 'a', 70000);
+    big[70000] = '\0';
+    scryport_log(SCRYPORT_LOG_INFO, big);
+    step(&r);
+    REQUIRE(pop_line(&r));
+    memcpy(want, "\"message\":\"", 11);
+    memset(want + 11, 'a', 65536);
+    strcpy(want + 11 + 65536, "\xE2\x80\xA6\"}}");
+    CHECK_HAS(r.line, want);
+    CHECK_INT(strlen(r.line), strlen("{\"jsonrpc\":\"2.0\",\"method\":\"Log.entryAdded\",\"params\":{\"frame\":1,\"level\":\"info\",") +
+                                  strlen(want));
+
+    /* exactly 65,536 bytes stay whole */
+    big[65536] = '\0';
+    scryport_log(SCRYPORT_LOG_INFO, big);
+    step(&r);
+    REQUIRE(pop_line(&r));
+    strcpy(want + 11 + 65536, "\"}}");
+    CHECK_HAS(r.line, want);
+
+    /* three-byte characters: 65,536 = 21,845 * 3 + 1, so the cut falls inside a character and goes back */
+    for (i = 0; i < 23334; i++) {
+        memcpy(big + i * 3, "\xE3\x81\x82", 3);
+    }
+    big[23334 * 3] = '\0';
+    scryport_log(SCRYPORT_LOG_INFO, big);
+    step(&r);
+    REQUIRE(pop_line(&r));
+    memcpy(want, "\"message\":\"", 11);
+    for (i = 0; i < 21845; i++) {
+        memcpy(want + 11 + i * 3, "\xE3\x81\x82", 3);
+    }
+    strcpy(want + 11 + 21845 * 3, "\xE2\x80\xA6\"}}");
+    CHECK_HAS(r.line, want);
+    free(big);
+    free(want);
+
+    /* a character that ends exactly at the limit is kept */
+    {
+        char *m = malloc(65536 + 8);
+        char *w = malloc(65536 + 64);
+        REQUIRE(m != NULL && w != NULL);
+        memset(m, 'b', 65534);
+        memcpy(m + 65534, "\xC3\xA9", 2); /* two bytes ending at 65,536 */
+        memcpy(m + 65536, "tail", 5);
+        scryport_log(SCRYPORT_LOG_INFO, m);
+        step(&r);
+        REQUIRE(pop_line(&r));
+        memcpy(w, "\"message\":\"", 11);
+        memset(w + 11, 'b', 65534);
+        strcpy(w + 11 + 65534, "\xC3\xA9\xE2\x80\xA6\"}}");
+        CHECK_HAS(r.line, w);
+        free(m);
+        free(w);
+    }
+
+    /* a run of stray continuation bytes is cut after at most 3 bytes of backing up, not erased */
+    {
+        char *m = malloc(70001);
+        REQUIRE(m != NULL);
+        memset(m, 0x80, 70000);
+        m[70000] = '\0';
+        scryport_log(SCRYPORT_LOG_INFO, m);
+        step(&r);
+        REQUIRE(pop_line(&r));
+        CHECK(strlen(r.line) > 3 * 65000);
+        CHECK_HAS(r.line, "\xEF\xBF\xBD\xE2\x80\xA6\"}}");
+        free(m);
+    }
+
+    /* invalid UTF-8 becomes U+FFFD, a level out of range is info */
+    scryport_log(9, "a\xFF\xC3z");
+    scryport_log(-1, "neg");
+    step(&r);
+    REQUIRE(pop_line(&r));
+    CHECK_HAS(r.line, "\"level\":\"info\",\"message\":\"a\xEF\xBF\xBD\xEF\xBF\xBDz\"}}");
+    REQUIRE(pop_line(&r));
+    CHECK_HAS(r.line, "\"level\":\"info\",\"message\":\"neg\"}}");
+
+    /* an empty message is an entry */
+    scryport_log(SCRYPORT_LOG_INFO, "");
+    step(&r);
+    REQUIRE(pop_line(&r));
+    CHECK_HAS(r.line, "\"message\":\"\"}}");
+    rig_stop(&r);
+}
+
+static void test_log_is_a_no_op_when_it_is_not_configured_or_not_connected(void)
+{
+    Rig r;
+    scryport_config off = ext_config(NULL, NULL, 0);
+    scryport_config on = ext_config(NULL, NULL, 1);
+
+    reset_app();
+    /* config.log == 0: no Log.subscribe, and scryport_log() keeps nothing */
+    REQUIRE(rig_start(&r, &off));
+    scryport_log(SCRYPORT_LOG_INFO, "ignored");
+    CHECK_ERROR(call(&r, "Log.subscribe", "{}"), -32601, "method not found: Log.subscribe");
+    step(&r);
+    CHECK_INT(lines_waiting(&r), 0);
+    rig_stop(&r);
+
+    /* not started by scryport: nothing is connected, nothing is collected */
+    unsetenv(ENV_SOCKET);
+    scryport_init(&on);
+    scryport_log(SCRYPORT_LOG_INFO, "nobody listens");
+    scryport_poll();
+    scryport_log(SCRYPORT_LOG_INFO, "still nobody");
+    scryport_shutdown();
+    scryport_log(SCRYPORT_LOG_INFO, "after shutdown");
+
+    /* a lost connection frees the queue and later entries are ignored */
+    REQUIRE(rig_start(&r, &on));
+    scryport_log(SCRYPORT_LOG_INFO, "queued");
+    scryport_log(SCRYPORT_LOG_INFO, "queued 2");
+    close(r.cfd);
+    r.cfd = -1;
+    scryport_poll();
+    CHECK_INT(find_adapter_fd(&r), -1);
+    scryport_log(SCRYPORT_LOG_INFO, "after the loss");
+    scryport_poll();
+    scryport_shutdown();
+    rig_stop(&r);
+}
+
+static void test_log_waits_while_a_megabyte_is_unsent(void)
+{
+    enum { COUNT = 120, SIZE = 65000 };
+    Rig r;
+    scryport_config c = ext_config(NULL, NULL, 1);
+    char *msg;
+    int i, k;
+
+    reset_app();
+    msg = malloc(SIZE + 1);
+    REQUIRE(msg != NULL);
+    REQUIRE(rig_start(&r, &c));
+    for (i = 0; i < COUNT; i++) {
+        memset(msg, 'x', SIZE);
+        msg[SIZE] = '\0';
+        snprintf(msg, 16, "%d:", i); /* the index leads the message */
+        msg[strlen(msg)] = 'x';
+        scryport_log(SCRYPORT_LOG_INFO, msg);
+    }
+    send_line(&r, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"Log.subscribe\",\"params\":{}}");
+    /* nobody reads: the adapter stops adding entries once a megabyte is waiting */
+    for (k = 0; k < 20; k++) {
+        scryport_poll();
+    }
+    drain(&r);
+    CHECK(lines_waiting(&r) >= 2);
+    CHECK(lines_waiting(&r) < COUNT + 1);
+
+    /* a reader gets all of them, in order, and the connection survives */
+    for (k = 0; k < 3000 && lines_waiting(&r) < COUNT + 1 && !r.eof; k++) {
+        step(&r);
+    }
+    CHECK(!r.eof);
+    CHECK_INT(lines_waiting(&r), COUNT + 1);
+    REQUIRE(pop_line(&r));
+    CHECK_HAS(r.line, "\"id\":1,\"result\":{\"frame\":");
+    for (i = 0; i < COUNT; i++) {
+        char want[48];
+        g_case = i;
+        REQUIRE(pop_line(&r));
+        snprintf(want, sizeof want, "\"message\":\"%d:x", i);
+        CHECK_HAS(r.line, want);
+    }
+    g_case = 0;
+    free(msg);
+    rig_stop(&r);
+}
+
+static void test_a_callback_can_log(void)
+{
+    Rig r;
+    scryport_config c = ext_config(NULL, dispatch_cb, 1);
+
+    reset_app();
+    reset_dispatch();
+    g_dispatch_logs = 1;
+    REQUIRE(rig_start(&r, &c));
+    subscribe(&r);
+    REQUIRE(pop_line(&r));
+    send_line(&r, "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"Input.dispatchEvent\",\"params\":{\"events\":["
+                  "{\"type\":\"pointer_move\",\"x\":1,\"y\":1},{\"type\":\"key_down\",\"key\":\"a\"}]}}");
+    step(&r); /* frame 2 */
+    REQUIRE(pop_line(&r));
+    CHECK_STR(r.line, "{\"jsonrpc\":\"2.0\",\"id\":9,\"result\":{\"frame\":2,\"events\":2}}");
+    REQUIRE(pop_line(&r));
+    CHECK_STR(r.line,
+              "{\"jsonrpc\":\"2.0\",\"method\":\"Log.entryAdded\",\"params\":{\"frame\":2,\"level\":\"info\","
+              "\"message\":\"dispatched\"}}");
+    REQUIRE(pop_line(&r));
+    CHECK_HAS(r.line, "\"message\":\"dispatched\"}}");
+    CHECK_INT(lines_waiting(&r), 0);
+    rig_stop(&r);
+}
+
 typedef struct Test {
     const char *name;
     void (*fn)(void);
@@ -2406,6 +3418,21 @@ int main(void)
         TEST(test_raw_numbers_outside_the_double_range_fail_the_request),
         TEST(test_raw_number_check_does_not_depend_on_the_locale),
         TEST(test_error_messages_cap_the_echoed_request_text),
+        TEST(test_the_new_methods_are_offered_only_when_configured),
+        TEST(test_capture_writes_the_pixels_top_row_first),
+        TEST(test_capture_never_writes_to_an_existing_file_or_a_symlink),
+        TEST(test_capture_failures_are_errors_and_leave_no_file),
+        TEST(test_capture_path_must_be_a_string),
+        TEST(test_dispatch_delivers_the_events_in_order),
+        TEST(test_dispatch_rejects_a_malformed_request_without_delivering_anything),
+        TEST(test_dispatch_stops_at_the_first_event_the_application_did_not_handle),
+        TEST(test_log_entries_wait_for_the_subscription_and_keep_their_order),
+        TEST(test_log_entries_are_sent_256_per_poll),
+        TEST(test_log_queue_holds_1000_and_counts_what_it_drops),
+        TEST(test_log_messages_are_cut_and_cleaned),
+        TEST(test_log_is_a_no_op_when_it_is_not_configured_or_not_connected),
+        TEST(test_log_waits_while_a_megabyte_is_unsent),
+        TEST(test_a_callback_can_log),
     };
     unsigned i;
     int before;

@@ -101,7 +101,7 @@
 | --- | --- |
 | Wayland、Windows、macOS | 利用者の決定（P4-D1） |
 | 操作の記録（対話的な操作からシナリオを作る機能） | MCP、C の Adapter、積み残しのどれにも要らない。P3-A9 では、エージェントは手順書だけでシナリオを書けた |
-| `click --node`、`Renderer.captureFrame`、`Input.dispatchEvent`、`Log.subscribe`、アプリ独自メソッド | Debug Protocol を変えない（P4-D12）。C の Adapter は版 1 のメソッドだけを実装する。必要性は Phase 2 §13、Phase 3 §3.2 のまま |
+| `click --node`、`Renderer.captureFrame`、`Input.dispatchEvent`、`Log.subscribe`、アプリ独自メソッド | Debug Protocol を変えない（P4-D12）。C の Adapter は版 1 のメソッドだけを実装する。必要性は Phase 2 §13、Phase 3 §3.2 のまま（Phase 5 で扱った。`click --node` は `move`、`click`、`scroll` の `--node`、残りは任意のメソッドとして加えた。アプリ独自メソッドは扱わない。[phase5.md](./phase5.md)） |
 | MCP の resources、prompts、logging（2026-07-28 で非推奨）、progress、subscriptions、tasks 拡張、補完、Streamable HTTP | ツールだけで CLI の機能をすべて公開できる。サーバーの診断は stderr に出す（MCP が stdio で勧める方法） |
 | MCP のツールの `outputSchema` | 結果は CLI の JSON で、形はコマンドとエラーで変わり、`agent-guide.md` が説明している |
 | Zig、Rust などの言語別の Adapter のパッケージ | C の関数として呼べる（P4-D9）。CI で確かめるのは C と C++ からの利用である |
@@ -617,6 +617,6 @@ P4-A12 の試行結果（2026-12-10）:
 | MCP の Streamable HTTP の転送 | リモートで使う要望があれば検討する。認可の設計が要る |
 | C の Adapter の配布（パッケージ管理、共有ライブラリ） | リポジトリ公開前（Phase 2 §13 の Adapter の配布方法と同じ） |
 | Zig、Rust などの言語別の薄いラッパー | 利用者の要望があれば検討する |
-| §11.1 の「通していない経路」（SIGKILL への切り替え、標準出力の書き込みの失敗、C の Adapter の 64 MiB と窓の押し出しなど）のテスト | 時計や相手を差し替えられる形にしてから加える。必要になったときに検討する |
+| §11.1 の「通していない経路」（SIGKILL への切り替え、標準出力の書き込みの失敗、C の Adapter の 64 MiB と窓の押し出しなど）のテスト | 時計や相手を差し替えられる形にしてから加える。必要になったときに検討する（Phase 5 で、SIGKILL への切り替えと標準出力の書き込みの失敗のテストを加えた。[phase5.md](./phase5.md) §10.5、§13.1。C の Adapter の 64 MiB と窓の押し出しは、引き続きテストしていない） |
 | 取り消した `launch` が残しうるセッション | `launch` の中断を CLI で扱うかは、要望があれば検討する（今は `sessions` と `stop`。§3.2、§5.9） |
 | C の Adapter の要求解析器のメモリ（行の最大約 36 倍。§2.1 I-35） | 巨大な行を送る相手を想定する利用の要望があれば、解析の方式を見直す |
