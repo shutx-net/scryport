@@ -146,6 +146,26 @@
         system: pkgs: {
           scryport = self.packages.${system}.scryport;
           c-adapter = self.packages.${system}.c-adapter;
+          # The Odin adapter (adapters/odin/scryport): `odin check -vet` with the adapter enabled and
+          # compiled out, and its unit tests, so that the required `test` job verifies it (the raylib
+          # fixture that embeds it only runs in a continue-on-error job).
+          odin-adapter =
+            pkgs.runCommand "scryport-odin-adapter-test"
+              {
+                nativeBuildInputs = [ pkgs.odin ];
+                src = lib.fileset.toSource {
+                  root = ./.;
+                  fileset = ./adapters/odin;
+                };
+              }
+              ''
+                export HOME=$TMPDIR
+                cd $src
+                odin check adapters/odin/scryport -collection:scryport=adapters/odin -no-entry-point -vet
+                odin check adapters/odin/scryport -collection:scryport=adapters/odin -no-entry-point -vet -define:SCRYPORT_ADAPTER=false
+                odin test adapters/odin/scryport -collection:scryport=adapters/odin -define:ODIN_TEST_FANCY=false -out:$TMPDIR/scryport_test
+                touch $out
+              '';
           fmt =
             pkgs.runCommand "scryport-fmt"
               {

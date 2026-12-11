@@ -903,6 +903,851 @@ when SCRYPORT_ADAPTER {
 		testing.expect(t, posix.fcntl(fd, .GETFL) & c.int(posix.O_NONBLOCK) != 0)
 	}
 
+	// ---- the optional methods of Phase 5 (doc/phase5.md section 6) --------------------------------
+
+	// What the test callbacks recorded or are told to do (tests run in threads, so these are thread-local).
+	Cap_Mode :: enum {
+		Once, // one frame_rgba call, then true
+		Skip, // no frame_rgba call, true
+		Twice, // two frame_rgba calls, then true
+		Fail_After, // one frame_rgba call, then false
+		Fail_Without, // false without a frame_rgba call
+	}
+
+	Cap_State :: struct {
+		w, h:   i32,
+		pixels: []u8,
+		stride: int,
+		mode:   Cap_Mode,
+		ok:     bool, // the result of the first frame_rgba call
+		ok2:    bool, // the result of the second one
+		calls:  int,
+	}
+
+	@(thread_local)
+	cap_state: Cap_State
+
+	capture_cb :: proc(f: ^Frame_Builder) -> bool {
+		cap_state.calls += 1
+		switch cap_state.mode {
+		case .Skip:
+			return true
+		case .Once:
+			cap_state.ok = frame_rgba(f, cap_state.w, cap_state.h, cap_state.pixels, cap_state.stride)
+			return true
+		case .Twice:
+			cap_state.ok = frame_rgba(f, cap_state.w, cap_state.h, cap_state.pixels, cap_state.stride)
+			cap_state.ok2 = frame_rgba(f, cap_state.w, cap_state.h, cap_state.pixels, cap_state.stride)
+			return true
+		case .Fail_After:
+			cap_state.ok = frame_rgba(f, cap_state.w, cap_state.h, cap_state.pixels, cap_state.stride)
+			return false
+		case .Fail_Without:
+			return false
+		}
+		return true
+	}
+
+	// The events the dispatch callback received (strings copied), and what it answers.
+	@(thread_local)
+	disp_seen: [dynamic]Event
+	@(thread_local)
+	disp_refuse_at: int // the index of the call that returns false; -1: none
+	@(thread_local)
+	disp_adapter: ^Adapter // when set, the callback logs through it
+
+	dispatch_cb :: proc(e: Event) -> bool {
+		copy := e
+		copy.key = strings.clone(e.key)
+		copy.text = strings.clone(e.text)
+		append(&disp_seen, copy)
+		if disp_adapter != nil {
+			adapter_log(disp_adapter, .Warn, "from the callback")
+		}
+		return len(disp_seen) - 1 != disp_refuse_at
+	}
+
+	ext_config :: proc() -> Config {
+		return Config{app_name = "ext", capture = capture_cb, dispatch = dispatch_cb, log = true}
+	}
+
+	// Sends one request, runs one poll and returns every message the poll queued.
+	exchange :: proc(r: ^Rig, method: string, params := "{}") -> [dynamic]json.Object {
+		r.next += 1
+		line := strings.concatenate(
+			{`{"jsonrpc":"2.0","id":`, itoa(r.next), `,"method":"`, method, `","params":`, params, "}\n"},
+		)
+		feed(&r.a, line)
+		step(&r.a)
+		return take(&r.a)
+	}
+
+	error_message :: proc(m: json.Object) -> string {
+		e, ok := m["error"].(json.Object)
+		if !ok {
+			return ""
+		}
+		return e["message"].(json.String)
+	}
+
+	method_names :: proc(m: json.Object) -> [dynamic]string {
+		names: [dynamic]string
+		for v in result_of(m)["methods"].(json.Array) {
+			append(&names, v.(json.String))
+		}
+		return names
+	}
+
+	expect_methods :: proc(t: ^testing.T, got: [dynamic]string, want: []string, loc := #caller_location) {
+		ok := len(got) == len(want)
+		for i in 0 ..< min(len(got), len(want)) {
+			ok &&= got[i] == want[i]
+		}
+		testing.expectf(t, ok, "methods %v, want %v", got[:], want, loc = loc)
+	}
+
+	// A fresh temporary directory (removed by `tmp_remove`).
+	tmp_dir :: proc(t: ^testing.T) -> string {
+		base := "/tmp"
+		if env := posix.getenv("TMPDIR"); env != nil && len(env) > 0 {
+			base = string(env)
+		}
+		template := transmute([]byte)strings.concatenate({base, "/scryport-odin-XXXXXX", "\x00"})
+		res := posix.mkdtemp(raw_data(template))
+		testing.expect(t, res != nil)
+		return string(res)
+	}
+
+	tmp_remove :: proc(dir: string, names: ..string) {
+		for name in names {
+			posix.unlink(strings.clone_to_cstring(strings.concatenate({dir, "/", name})))
+		}
+		posix.rmdir(strings.clone_to_cstring(dir))
+	}
+
+	file_in :: proc(dir, name: string) -> string {
+		return strings.concatenate({dir, "/", name})
+	}
+
+	file_exists :: proc(path: string) -> bool {
+		st: posix.stat_t
+		return posix.lstat(strings.clone_to_cstring(path), &st) == .OK
+	}
+
+	read_file :: proc(path: string) -> (data: []byte, ok: bool) {
+		fd := posix.open(strings.clone_to_cstring(path), {})
+		if fd == -1 {
+			return nil, false
+		}
+		defer posix.close(fd)
+		out: [dynamic]byte
+		chunk: [4096]byte
+		for {
+			n := posix.read(fd, raw_data(chunk[:]), len(chunk))
+			if n <= 0 {
+				break
+			}
+			append(&out, ..chunk[:n])
+		}
+		return out[:], true
+	}
+
+	write_file :: proc(path, text: string) {
+		fd := posix.open(strings.clone_to_cstring(path), {.WRONLY, .CREAT}, posix.mode_t{.IRUSR, .IWUSR})
+		if fd != -1 {
+			posix.write(fd, raw_data(text), c.size_t(len(text)))
+			posix.close(fd)
+		}
+	}
+
+	numbered_bytes :: proc(n: int) -> []u8 {
+		out := make([]u8, n)
+		for i in 0 ..< n {
+			out[i] = u8(i)
+		}
+		return out
+	}
+
+	capture_request :: proc(r: ^Rig, path: string) -> json.Object {
+		cap_state.calls = 0
+		params := strings.concatenate({`{"path":"`, path, `"}`})
+		msgs := exchange(r, "Renderer.captureFrame", params)
+		if len(msgs) != 1 {
+			return {}
+		}
+		return msgs[0]
+	}
+
+	@(test)
+	the_optional_methods_are_offered_only_when_configured :: proc(t: ^testing.T) {
+		arena: virtual.Arena
+		context.allocator = test_arena(t, &arena)
+		defer virtual.arena_destroy(&arena)
+		core_methods := []string {
+			"Application.getInfo",
+			"Renderer.getMetrics",
+			"Renderer.waitFrames",
+		}
+
+		// No new field: exactly the methods of Phase 2.
+		bare: Rig
+		rig_start(t, &bare, Config{app_name = "bare"})
+		defer rig_stop(&bare)
+		expect_methods(t, method_names(call(t, &bare, "Application.getInfo")), core_methods)
+		for name in ([]string{"Renderer.captureFrame", "Input.dispatchEvent", "Log.subscribe"}) {
+			m := call(t, &bare, name)
+			testing.expect_value(t, error_code(m), ERR_METHOD_NOT_FOUND)
+			testing.expect_value(t, error_message(m), strings.concatenate({"method not found: ", name}))
+		}
+
+		// All of them, in the order of doc/phase5.md section 6.1.
+		full: Rig
+		cfg := full_config()
+		cfg.capture = capture_cb
+		cfg.dispatch = dispatch_cb
+		cfg.log = true
+		rig_start(t, &full, cfg, &test_state)
+		defer rig_stop(&full)
+		expect_methods(
+			t,
+			method_names(call(t, &full, "Application.getInfo")),
+			{
+				"Application.getInfo",
+				"Runtime.getState",
+				"Scene.getTree",
+				"Scene.getNode",
+				"Renderer.getMetrics",
+				"Renderer.waitFrames",
+				"Renderer.captureFrame",
+				"Input.dispatchEvent",
+				"Log.subscribe",
+			},
+		)
+
+		// One at a time.
+		only_dispatch: Rig
+		rig_start(t, &only_dispatch, Config{app_name = "d", dispatch = dispatch_cb})
+		defer rig_stop(&only_dispatch)
+		expect_methods(
+			t,
+			method_names(call(t, &only_dispatch, "Application.getInfo")),
+			{"Application.getInfo", "Renderer.getMetrics", "Renderer.waitFrames", "Input.dispatchEvent"},
+		)
+		only_log: Rig
+		rig_start(t, &only_log, Config{app_name = "l", log = true})
+		defer rig_stop(&only_log)
+		expect_methods(
+			t,
+			method_names(call(t, &only_log, "Application.getInfo")),
+			{"Application.getInfo", "Renderer.getMetrics", "Renderer.waitFrames", "Log.subscribe"},
+		)
+	}
+
+	@(test)
+	capture_frame_writes_the_pixels :: proc(t: ^testing.T) {
+		arena: virtual.Arena
+		context.allocator = test_arena(t, &arena)
+		defer virtual.arena_destroy(&arena)
+		dir := tmp_dir(t)
+		defer tmp_remove(dir, "tight.rgba", "padded.rgba")
+		r: Rig
+		rig_start(t, &r, ext_config())
+		defer rig_stop(&r)
+
+		// Tight rows: 3 x 2 pixels.
+		cap_state = {
+			w      = 3,
+			h      = 2,
+			pixels = numbered_bytes(24),
+		}
+		path := file_in(dir, "tight.rgba")
+		m := capture_request(&r, path)
+		testing.expect_value(t, error_code(m), 0)
+		res := result_of(m)
+		testing.expect_value(t, res["frame"].(json.Integer), 1)
+		testing.expect_value(t, res["width"].(json.Integer), 3)
+		testing.expect_value(t, res["height"].(json.Integer), 2)
+		testing.expect_value(t, res["format"].(json.String), "rgba8")
+		testing.expect(t, cap_state.ok)
+		data, ok := read_file(path)
+		testing.expect(t, ok)
+		testing.expect_value(t, len(data), 24)
+		testing.expect(t, slice_equal(data, cap_state.pixels))
+		st: posix.stat_t
+		testing.expect(t, posix.stat(strings.clone_to_cstring(path), &st) == .OK)
+		testing.expect(t, .IRUSR in st.st_mode && .IWUSR in st.st_mode)
+		testing.expect_value(t, st.st_mode & (posix.S_IRWXG + posix.S_IRWXO), posix.mode_t{})
+
+		// An explicit stride: 2 x 3 pixels, rows 12 bytes apart; the padding is not written. The buffer
+		// ends with the last row (12 * 2 + 8 bytes).
+		cap_state = {
+			w      = 2,
+			h      = 3,
+			pixels = numbered_bytes(32),
+			stride = 12,
+		}
+		path = file_in(dir, "padded.rgba")
+		m = capture_request(&r, path)
+		testing.expect_value(t, error_code(m), 0)
+		testing.expect_value(t, result_of(m)["frame"].(json.Integer), 2)
+		data, ok = read_file(path)
+		testing.expect(t, ok)
+		want := make([dynamic]u8)
+		for y in 0 ..< 3 {
+			append(&want, ..cap_state.pixels[y * 12:][:8])
+		}
+		testing.expect_value(t, len(data), 24)
+		testing.expect(t, slice_equal(data, want[:]))
+	}
+
+	slice_equal :: proc(a, b: []u8) -> bool {
+		if len(a) != len(b) {
+			return false
+		}
+		for i in 0 ..< len(a) {
+			if a[i] != b[i] {
+				return false
+			}
+		}
+		return true
+	}
+
+	@(test)
+	capture_frame_never_writes_over_an_existing_file :: proc(t: ^testing.T) {
+		arena: virtual.Arena
+		context.allocator = test_arena(t, &arena)
+		defer virtual.arena_destroy(&arena)
+		dir := tmp_dir(t)
+		defer tmp_remove(dir, "keep.rgba", "link.rgba")
+		r: Rig
+		rig_start(t, &r, ext_config())
+		defer rig_stop(&r)
+		cap_state = {
+			w      = 1,
+			h      = 1,
+			pixels = numbered_bytes(4),
+		}
+
+		keep := file_in(dir, "keep.rgba")
+		write_file(keep, "keep")
+		m := capture_request(&r, keep)
+		testing.expect_value(t, error_code(m), ERR_APP_FAILED)
+		testing.expect_value(t, error_message(m), "the frame could not be written: File exists")
+		data, _ := read_file(keep)
+		testing.expect_value(t, string(data), "keep")
+
+		// A symlink, whatever it points at, is not followed.
+		link := file_in(dir, "link.rgba")
+		testing.expect(t, posix.symlink(strings.clone_to_cstring(keep), strings.clone_to_cstring(link)) == .OK)
+		m = capture_request(&r, link)
+		testing.expect_value(t, error_code(m), ERR_APP_FAILED)
+		testing.expect(t, strings.has_prefix(error_message(m), "the frame could not be written: "))
+		data, _ = read_file(keep)
+		testing.expect_value(t, string(data), "keep")
+
+		// A missing directory.
+		m = capture_request(&r, file_in(dir, "nope/f.rgba"))
+		testing.expect_value(t, error_code(m), ERR_APP_FAILED)
+		testing.expect_value(t, error_message(m), "the frame could not be written: No such file or directory")
+	}
+
+	@(test)
+	capture_frame_failures_leave_no_file :: proc(t: ^testing.T) {
+		arena: virtual.Arena
+		context.allocator = test_arena(t, &arena)
+		defer virtual.arena_destroy(&arena)
+		dir := tmp_dir(t)
+		defer tmp_remove(dir, "f.rgba")
+		r: Rig
+		rig_start(t, &r, ext_config())
+		defer rig_stop(&r)
+		path := file_in(dir, "f.rgba")
+
+		Case :: struct {
+			name:    string,
+			state:   Cap_State,
+			message: string,
+		}
+		pixels4 := numbered_bytes(4)
+		cases := []Case {
+			{"zero width", {w = 0, h = 1, pixels = pixels4}, MSG_FRAME_INVALID},
+			{"zero height", {w = 1, h = 0, pixels = pixels4}, MSG_FRAME_INVALID},
+			{"negative width", {w = -1, h = 1, pixels = pixels4}, MSG_FRAME_INVALID},
+			{"too many pixels", {w = 8193, h = 8193, pixels = pixels4}, MSG_FRAME_TOO_LARGE},
+			{"a huge width", {w = max(i32), h = max(i32), pixels = pixels4}, MSG_FRAME_TOO_LARGE},
+			{"stride below a row", {w = 2, h = 2, pixels = numbered_bytes(32), stride = 4}, MSG_FRAME_INVALID},
+			{"negative stride", {w = 1, h = 2, pixels = numbered_bytes(32), stride = -4}, MSG_FRAME_INVALID},
+			{"buffer too short", {w = 2, h = 3, pixels = numbered_bytes(31), stride = 12}, MSG_FRAME_INVALID},
+			{"tight buffer too short", {w = 2, h = 2, pixels = numbered_bytes(15)}, MSG_FRAME_INVALID},
+			{"a huge stride", {w = 1, h = 4, pixels = numbered_bytes(64), stride = max(int) / 2}, MSG_FRAME_INVALID},
+			{"no pixels", {w = 1, h = 1}, MSG_FRAME_FAILED},
+			{"no frame_rgba call", {mode = .Skip}, MSG_FRAME_FAILED},
+			{"callback false without a frame", {mode = .Fail_Without}, MSG_FRAME_FAILED},
+			{"callback false after a frame", {w = 1, h = 1, pixels = pixels4, mode = .Fail_After}, MSG_FRAME_FAILED},
+			{"a second frame_rgba call", {w = 1, h = 1, pixels = pixels4, mode = .Twice}, MSG_FRAME_FAILED},
+		}
+		for c in cases {
+			cap_state = c.state
+			m := capture_request(&r, path)
+			testing.expectf(t, error_code(m) == ERR_APP_FAILED, "%s: code %d", c.name, error_code(m))
+			testing.expectf(t, error_message(m) == c.message, "%s: message '%s'", c.name, error_message(m))
+			testing.expectf(t, !file_exists(path), "%s: the file is left behind", c.name)
+			testing.expectf(t, cap_state.calls == 1, "%s: %d callback calls", c.name, cap_state.calls)
+		}
+
+		// The adapter is still fine afterwards.
+		cap_state = {
+			w      = 1,
+			h      = 1,
+			pixels = pixels4,
+		}
+		m := capture_request(&r, path)
+		testing.expect_value(t, error_code(m), 0)
+		testing.expect(t, file_exists(path))
+	}
+
+	@(test)
+	capture_frame_checks_its_parameters :: proc(t: ^testing.T) {
+		arena: virtual.Arena
+		context.allocator = test_arena(t, &arena)
+		defer virtual.arena_destroy(&arena)
+		r: Rig
+		rig_start(t, &r, ext_config())
+		defer rig_stop(&r)
+		cap_state = {
+			w      = 1,
+			h      = 1,
+			pixels = numbered_bytes(4),
+		}
+		for params in ([]string{`{}`, `{"path":5}`, `{"path":null}`, `{"path":["a"]}`}) {
+			m := call(t, &r, "Renderer.captureFrame", params)
+			testing.expect_value(t, error_code(m), ERR_INVALID_PARAMS)
+			testing.expect_value(t, error_message(m), "'path' must be a string")
+		}
+		m := call(t, &r, "Renderer.captureFrame", `{"path":"/tmp/a\u0000b"}`)
+		testing.expect_value(t, error_code(m), ERR_INVALID_PARAMS)
+		testing.expect_value(t, error_message(m), "'path' must not contain a NUL byte")
+		testing.expect_value(t, cap_state.calls, 0) // the application was not asked
+
+		// frame_rgba outside a capture callback does nothing.
+		testing.expect(t, !frame_rgba(nil, 1, 1, cap_state.pixels))
+		idle: Frame_Builder
+		testing.expect(t, !frame_rgba(&idle, 1, 1, cap_state.pixels))
+	}
+
+	@(test)
+	log_entries_queued_before_the_subscription_follow_its_response :: proc(t: ^testing.T) {
+		arena: virtual.Arena
+		context.allocator = test_arena(t, &arena)
+		defer virtual.arena_destroy(&arena)
+		r: Rig
+		rig_start(t, &r, ext_config())
+		defer rig_stop(&r)
+
+		adapter_log(&r.a, .Debug, "one")
+		step(&r.a)
+		step(&r.a)
+		adapter_log(&r.a, .Warn, "tw\"o\n")
+		adapter_log(&r.a, Log_Level(9), "three") // not a level: info
+		adapter_log(&r.a, .Error, "four")
+		testing.expect_value(t, len(take(&r.a)), 0) // nothing is sent before the subscription
+
+		msgs := exchange(&r, "Log.subscribe")
+		testing.expect_value(t, len(msgs), 5)
+		testing.expect_value(t, msgs[0]["id"].(json.Integer), 1)
+		testing.expect_value(t, result_of(msgs[0])["frame"].(json.Integer), 3)
+		Want :: struct {
+			frame:   i64,
+			level:   string,
+			message: string,
+		}
+		want := []Want{{0, "debug", "one"}, {2, "warn", "tw\"o\n"}, {2, "info", "three"}, {2, "error", "four"}}
+		for w, i in want {
+			m := msgs[i + 1]
+			testing.expect(t, "id" not_in m)
+			testing.expect_value(t, m["jsonrpc"].(json.String), "2.0")
+			testing.expect_value(t, m["method"].(json.String), "Log.entryAdded")
+			p := m["params"].(json.Object)
+			testing.expect_value(t, p["frame"].(json.Integer), json.Integer(w.frame))
+			testing.expect_value(t, p["level"].(json.String), w.level)
+			testing.expect_value(t, p["message"].(json.String), w.message)
+			testing.expect(t, "dropped" not_in p)
+		}
+
+		// Subscribing again changes nothing; later entries go out in the poll that follows them.
+		adapter_log(&r.a, .Info, "five")
+		msgs = exchange(&r, "Log.subscribe")
+		testing.expect_value(t, len(msgs), 2)
+		testing.expect_value(t, result_of(msgs[0])["frame"].(json.Integer), 4)
+		testing.expect_value(t, msgs[1]["params"].(json.Object)["message"].(json.String), "five")
+		testing.expect_value(t, msgs[1]["params"].(json.Object)["frame"].(json.Integer), 3)
+		step(&r.a)
+		testing.expect_value(t, len(take(&r.a)), 0)
+	}
+
+	@(test)
+	log_sends_at_most_256_entries_per_poll :: proc(t: ^testing.T) {
+		arena: virtual.Arena
+		context.allocator = test_arena(t, &arena)
+		defer virtual.arena_destroy(&arena)
+		r: Rig
+		rig_start(t, &r, ext_config())
+		defer rig_stop(&r)
+		for i in 0 ..< 600 {
+			adapter_log(&r.a, .Info, itoa(i))
+		}
+		msgs := exchange(&r, "Log.subscribe")
+		testing.expect_value(t, len(msgs), 1 + 256)
+		step(&r.a)
+		testing.expect_value(t, len(take(&r.a)), 256)
+		step(&r.a)
+		rest := take(&r.a)
+		testing.expect_value(t, len(rest), 600 - 512)
+		testing.expect_value(t, rest[0]["params"].(json.Object)["message"].(json.String), "512")
+		testing.expect_value(t, rest[len(rest) - 1]["params"].(json.Object)["message"].(json.String), "599")
+		testing.expect_value(t, len(r.a.logq) - r.a.log_head, 0)
+	}
+
+	@(test)
+	log_queue_holds_1000_entries_and_counts_the_dropped_ones :: proc(t: ^testing.T) {
+		arena: virtual.Arena
+		context.allocator = test_arena(t, &arena)
+		defer virtual.arena_destroy(&arena)
+		r: Rig
+		rig_start(t, &r, ext_config())
+		defer rig_stop(&r)
+		for i in 0 ..< 1005 {
+			adapter_log(&r.a, .Info, itoa(i))
+		}
+		testing.expect_value(t, len(r.a.logq) - r.a.log_head, 1000)
+		msgs := exchange(&r, "Log.subscribe")
+		testing.expect_value(t, len(msgs), 257)
+		// There is room again: the first entry queued after the overflow carries the count.
+		adapter_log(&r.a, .Info, "late")
+		adapter_log(&r.a, .Info, "later")
+		seen := make([dynamic]json.Object)
+		append(&seen, ..msgs[1:])
+		for _ in 0 ..< 5 {
+			step(&r.a)
+			append(&seen, ..take(&r.a)[:])
+		}
+		testing.expect_value(t, len(seen), 1002)
+		for m, i in seen {
+			p := m["params"].(json.Object)
+			switch i {
+			case 1000:
+				testing.expect_value(t, p["message"].(json.String), "late")
+				testing.expect_value(t, p["dropped"].(json.Integer), 5)
+			case:
+				testing.expect(t, "dropped" not_in p)
+				if i < 1000 {
+					testing.expect_value(t, p["message"].(json.String), itoa(i))
+				}
+			}
+		}
+		// A second overflow is counted again from zero.
+		for i in 0 ..< 1003 {
+			adapter_log(&r.a, .Info, itoa(i))
+		}
+		step(&r.a)
+		testing.expect_value(t, len(take(&r.a)), 256)
+		adapter_log(&r.a, .Info, "after")
+		for _ in 0 ..< 5 {
+			step(&r.a)
+		}
+		last := take(&r.a)
+		testing.expect_value(t, last[len(last) - 1]["params"].(json.Object)["dropped"].(json.Integer), 3)
+	}
+
+	@(test)
+	log_messages_are_cut_at_65536_bytes_and_cleaned :: proc(t: ^testing.T) {
+		arena: virtual.Arena
+		context.allocator = test_arena(t, &arena)
+		defer virtual.arena_destroy(&arena)
+		r: Rig
+		rig_start(t, &r, ext_config())
+		defer rig_stop(&r)
+		a := strings.repeat("a", 65535)
+		adapter_log(&r.a, .Info, strings.repeat("a", 65536)) // exactly at the limit: unchanged
+		adapter_log(&r.a, .Info, strings.concatenate({strings.repeat("a", 65536), "b"}))
+		adapter_log(&r.a, .Info, strings.concatenate({a, "é"})) // the cut would split the 2 bytes
+		adapter_log(&r.a, .Info, strings.concatenate({strings.repeat("a", 65533), "あ", "zz"})) // 3 bytes ending at 65536
+		adapter_log(&r.a, .Info, strings.concatenate({strings.repeat("a", 65534), "あ"})) // 3 bytes, split by the cut
+		adapter_log(&r.a, .Info, "a\xffb\xc3")
+		adapter_log(&r.a, .Info, "")
+		msgs := exchange(&r, "Log.subscribe")
+		testing.expect_value(t, len(msgs), 8)
+		message :: proc(m: json.Object) -> string {
+			return m["params"].(json.Object)["message"].(json.String)
+		}
+		testing.expect_value(t, len(message(msgs[1])), 65536)
+		testing.expect_value(t, message(msgs[2]), strings.concatenate({strings.repeat("a", 65536), "…"}))
+		testing.expect_value(t, message(msgs[3]), strings.concatenate({a, "…"}))
+		testing.expect_value(t, message(msgs[4]), strings.concatenate({strings.repeat("a", 65533), "あ", "…"}))
+		testing.expect_value(t, message(msgs[5]), strings.concatenate({strings.repeat("a", 65534), "…"}))
+		testing.expect_value(t, message(msgs[6]), "a�b�")
+		testing.expect_value(t, message(msgs[7]), "")
+	}
+
+	@(test)
+	log_does_nothing_when_the_adapter_is_off :: proc(t: ^testing.T) {
+		arena: virtual.Arena
+		context.allocator = test_arena(t, &arena)
+		defer virtual.arena_destroy(&arena)
+
+		// Config.log is false: nothing is kept and Log.subscribe is not offered.
+		off: Rig
+		rig_start(t, &off, Config{app_name = "off", capture = capture_cb})
+		defer rig_stop(&off)
+		adapter_log(&off.a, .Info, "x")
+		testing.expect_value(t, len(off.a.logq), 0)
+		testing.expect_value(t, error_code(call(t, &off, "Log.subscribe")), ERR_METHOD_NOT_FOUND)
+
+		// The public procedure with the adapter never initialised.
+		log(.Info, "x")
+		testing.expect_value(t, len(global.logq), 0)
+
+		// After the connection was lost (or the adapter was shut down).
+		on: Rig
+		rig_start(t, &on, ext_config())
+		defer rig_stop(&on)
+		adapter_log(&on.a, .Info, "kept until the loss")
+		testing.expect_value(t, len(on.a.logq), 1)
+		connection_lost(&on.a)
+		adapter_log(&on.a, .Info, "x")
+		testing.expect_value(t, len(on.a.logq), 0)
+		step(&on.a)
+		adapter_close(&on.a)
+		adapter_log(&on.a, .Info, "x")
+		testing.expect_value(t, len(on.a.logq), 0)
+	}
+
+	// The unsent bytes are checked before every entry: an entry full of control characters is six
+	// times as large as its message, so 256 of them would pass the 64 MiB limit that ends the connection.
+	@(test)
+	log_stops_when_one_mebibyte_is_unsent :: proc(t: ^testing.T) {
+		arena: virtual.Arena
+		context.allocator = test_arena(t, &arena)
+		defer virtual.arena_destroy(&arena)
+		r: Rig
+		rig_start(t, &r, ext_config())
+		defer rig_stop(&r)
+		padding := strings.repeat("\x01", 65530)
+		numbered :: proc(i: int, padding: string) -> string {
+			digits := itoa(1000000 + i)
+			return strings.concatenate({digits[1:], padding}) // 6 digits, then the padding: 65,536 bytes
+		}
+		for i in 0 ..< 20 {
+			adapter_log(&r.a, .Info, numbered(i, padding))
+		}
+		feed(&r.a, `{"jsonrpc":"2.0","id":1,"method":"Log.subscribe","params":{}}` + "\n")
+		step(&r.a)
+		unsent := len(r.a.wbuf) - r.a.wpos
+		// Each entry takes about 393,300 bytes: the third one is the first to start above 1 MiB.
+		testing.expect(t, unsent >= LOG_BACKLOG_LIMIT)
+		testing.expect(t, unsent < LOG_BACKLOG_LIMIT + 400_000, "more entries went out than the limit allows")
+		testing.expect_value(t, len(r.a.logq) - r.a.log_head, 17)
+		first := take(&r.a)
+		testing.expect_value(t, len(first), 1 + 3)
+
+		// Nothing is lost: the rest follows once the backlog is gone.
+		count := 0
+		for _ in 0 ..< 20 {
+			step(&r.a)
+			unsent = len(r.a.wbuf) - r.a.wpos
+			testing.expect(t, unsent < LOG_BACKLOG_LIMIT + 400_000)
+			for m in take(&r.a) {
+				message := m["params"].(json.Object)["message"].(json.String)
+				testing.expect_value(t, message, numbered(3 + count, padding))
+				count += 1
+			}
+		}
+		testing.expect_value(t, count, 17)
+		testing.expect(t, r.a.active)
+	}
+
+	@(test)
+	dispatch_event_delivers_the_events_in_order :: proc(t: ^testing.T) {
+		arena: virtual.Arena
+		context.allocator = test_arena(t, &arena)
+		defer virtual.arena_destroy(&arena)
+		r: Rig
+		rig_start(t, &r, ext_config())
+		defer rig_stop(&r)
+		disp_seen = nil
+		disp_refuse_at = -1
+		disp_adapter = nil
+		m := call(
+			t,
+			&r,
+			"Input.dispatchEvent",
+			`{"events":[{"type":"pointer_move","x":-5,"y":2147483647},{"type":"pointer_down","x":250,"y":240,"button":"left"},{"type":"pointer_up","x":250,"y":240,"button":"right","extra":[1,2]},{"type":"wheel","x":1,"y":2,"dx":-3,"dy":4,"key":"ignored"},{"type":"key_down","key":"Return","text":"ignored"},{"type":"key_up","key":"Control_L"},{"type":"text","text":"日本語 \"q\"\n"},{"type":"text","text":""},{"type":"pointer_down","x":0,"y":0,"button":"middle"}]}`,
+		)
+		testing.expect_value(t, error_code(m), 0)
+		testing.expect_value(t, result_of(m)["frame"].(json.Integer), 1)
+		testing.expect_value(t, result_of(m)["events"].(json.Integer), 9)
+		want := []Event {
+			{type = .Pointer_Move, x = -5, y = 2147483647},
+			{type = .Pointer_Down, x = 250, y = 240, button = .Left},
+			{type = .Pointer_Up, x = 250, y = 240, button = .Right},
+			{type = .Wheel, x = 1, y = 2, dx = -3, dy = 4},
+			{type = .Key_Down, key = "Return"},
+			{type = .Key_Up, key = "Control_L"},
+			{type = .Text, text = "日本語 \"q\"\n"},
+			{type = .Text},
+			{type = .Pointer_Down, button = .Middle},
+		}
+		testing.expect_value(t, len(disp_seen), len(want))
+		for w, i in want {
+			if i < len(disp_seen) {
+				testing.expectf(t, disp_seen[i] == w, "event %d: got %v, want %v", i, disp_seen[i], w)
+			}
+		}
+
+		// 64 events are fine, 65 and none are not.
+		disp_seen = nil
+		events := strings.repeat(`{"type":"pointer_move","x":1,"y":1},`, 63)
+		m = call(t, &r, "Input.dispatchEvent", strings.concatenate({`{"events":[`, events, `{"type":"text","text":"z"}]}`}))
+		testing.expect_value(t, result_of(m)["events"].(json.Integer), 64)
+		testing.expect_value(t, len(disp_seen), 64)
+		disp_seen = nil
+		for params in ([]string {
+				`{"events":[]}`,
+				`{}`,
+				`null`,
+				`{"events":{}}`,
+				`{"events":"x"}`,
+				strings.concatenate({`{"events":[`, events, `{"type":"text","text":"y"},{"type":"text","text":"z"}]}`}),
+			}) {
+			m = call(t, &r, "Input.dispatchEvent", params)
+			testing.expect_value(t, error_code(m), ERR_INVALID_PARAMS)
+			testing.expect_value(t, error_message(m), "'events' must be an array of 1 to 64 events")
+		}
+		testing.expect_value(t, len(disp_seen), 0)
+	}
+
+	@(test)
+	dispatch_event_checks_every_event_before_delivering_any :: proc(t: ^testing.T) {
+		arena: virtual.Arena
+		context.allocator = test_arena(t, &arena)
+		defer virtual.arena_destroy(&arena)
+		r: Rig
+		rig_start(t, &r, ext_config())
+		defer rig_stop(&r)
+		disp_seen = nil
+		disp_refuse_at = -1
+		disp_adapter = nil
+		Case :: struct {
+			event:   string,
+			message: string,
+		}
+		int_range := "from -2147483648 to 2147483647"
+		long_type := strings.repeat("x", 300)
+		cases := []Case {
+			{`5`, "event 1: must be an object"},
+			{`null`, "event 1: must be an object"},
+			{`{}`, "event 1: 'type' must be a string"},
+			{`{"type":3}`, "event 1: 'type' must be a string"},
+			{`{"type":"zoom"}`, "event 1: unknown type 'zoom'"},
+			{`{"type":"Text"}`, "event 1: unknown type 'Text'"},
+			{`{"type":"pointer_move","y":1}`, strings.concatenate({"event 1: 'x' must be an integer ", int_range})},
+			{`{"type":"pointer_move","x":1}`, strings.concatenate({"event 1: 'y' must be an integer ", int_range})},
+			{`{"type":"pointer_move","x":1.5,"y":1}`, strings.concatenate({"event 1: 'x' must be an integer ", int_range})},
+			{`{"type":"pointer_move","x":"1","y":1}`, strings.concatenate({"event 1: 'x' must be an integer ", int_range})},
+			{`{"type":"pointer_move","x":2147483648,"y":1}`, strings.concatenate({"event 1: 'x' must be an integer ", int_range})},
+			{`{"type":"pointer_move","x":1,"y":-2147483649}`, strings.concatenate({"event 1: 'y' must be an integer ", int_range})},
+			{`{"type":"pointer_move","x":1,"y":99999999999999999999}`, strings.concatenate({"event 1: 'y' must be an integer ", int_range})},
+			{`{"type":"pointer_down","x":1,"y":1}`, "event 1: 'button' must be left, middle or right"},
+			{`{"type":"pointer_up","x":1,"y":1,"button":"Left"}`, "event 1: 'button' must be left, middle or right"},
+			{`{"type":"pointer_up","x":1,"y":1,"button":1}`, "event 1: 'button' must be left, middle or right"},
+			{`{"type":"wheel","x":1,"y":1,"dx":1}`, strings.concatenate({"event 1: 'dy' must be an integer ", int_range})},
+			{`{"type":"wheel","x":1,"y":1,"dy":1}`, strings.concatenate({"event 1: 'dx' must be an integer ", int_range})},
+			{`{"type":"key_down"}`, "event 1: 'key' must be a non-empty string"},
+			{`{"type":"key_up","key":""}`, "event 1: 'key' must be a non-empty string"},
+			{`{"type":"key_up","key":7}`, "event 1: 'key' must be a non-empty string"},
+			{`{"type":"key_down","key":"a\u0000b"}`, "event 1: 'key' must not contain a NUL byte"},
+			{`{"type":"text"}`, "event 1: 'text' must be a string"},
+			{`{"type":"text","text":true}`, "event 1: 'text' must be a string"},
+			{`{"type":"text","text":"a\u0000"}`, "event 1: 'text' must not contain a NUL byte"},
+			{
+				strings.concatenate({`{"type":"`, long_type, `"}`}),
+				strings.concatenate({"event 1: unknown type '", strings.repeat("x", 256), "…'"}),
+			},
+		}
+		for c in cases {
+			params := strings.concatenate({`{"events":[{"type":"text","text":"first"},`, c.event, `]}`})
+			m := call(t, &r, "Input.dispatchEvent", params)
+			testing.expectf(t, error_code(m) == ERR_INVALID_PARAMS, "%s: code %d", c.event, error_code(m))
+			testing.expectf(t, error_message(m) == c.message, "%s: message '%s'", c.event, error_message(m))
+			testing.expectf(t, "data" not_in m["error"].(json.Object), "%s: has data", c.event)
+		}
+		testing.expect_value(t, len(disp_seen), 0) // the valid first event was never delivered
+
+		// The index in the message is the index in the array.
+		m := call(t, &r, "Input.dispatchEvent", `{"events":[{"type":"text","text":"a"},{"type":"text","text":"b"},{"type":"wheel"}]}`)
+		testing.expect_value(t, error_message(m), strings.concatenate({"event 2: 'x' must be an integer ", int_range}))
+	}
+
+	@(test)
+	dispatch_event_stops_at_the_first_event_the_application_refuses :: proc(t: ^testing.T) {
+		arena: virtual.Arena
+		context.allocator = test_arena(t, &arena)
+		defer virtual.arena_destroy(&arena)
+		r: Rig
+		rig_start(t, &r, ext_config())
+		defer rig_stop(&r)
+		disp_seen = nil
+		disp_refuse_at = 1
+		disp_adapter = nil
+		m := call(
+			t,
+			&r,
+			"Input.dispatchEvent",
+			`{"events":[{"type":"pointer_move","x":1,"y":2},{"type":"pointer_up","x":1,"y":2,"button":"left"},{"type":"text","text":"never"}]}`,
+		)
+		testing.expect_value(t, error_code(m), ERR_APP_FAILED)
+		testing.expect_value(t, error_message(m), "the application did not handle event 1 (pointer_up)")
+		testing.expect_value(t, m["error"].(json.Object)["data"].(json.Object)["index"].(json.Integer), 1)
+		testing.expect_value(t, len(disp_seen), 2) // the first event stays delivered, the third is not
+		testing.expect_value(t, disp_seen[0].type, Event_Type.Pointer_Move)
+		testing.expect_value(t, disp_seen[1].type, Event_Type.Pointer_Up)
+
+		// The first event refused: index 0 is still data.
+		disp_seen = nil
+		disp_refuse_at = 0
+		m = call(t, &r, "Input.dispatchEvent", `{"events":[{"type":"key_down","key":"a"}]}`)
+		testing.expect_value(t, error_message(m), "the application did not handle event 0 (key_down)")
+		testing.expect_value(t, m["error"].(json.Object)["data"].(json.Object)["index"].(json.Integer), 0)
+
+		// Other errors do not carry data after one that did.
+		m = call(t, &r, "Input.dispatchEvent", `{}`)
+		testing.expect(t, "data" not_in m["error"].(json.Object))
+	}
+
+	@(test)
+	log_from_inside_a_callback_goes_out_in_the_same_poll :: proc(t: ^testing.T) {
+		arena: virtual.Arena
+		context.allocator = test_arena(t, &arena)
+		defer virtual.arena_destroy(&arena)
+		r: Rig
+		rig_start(t, &r, ext_config())
+		defer rig_stop(&r)
+		disp_seen = nil
+		disp_refuse_at = -1
+		disp_adapter = &r.a
+		defer disp_adapter = nil
+		msgs := exchange(&r, "Log.subscribe")
+		testing.expect_value(t, len(msgs), 1)
+		msgs = exchange(&r, "Input.dispatchEvent", `{"events":[{"type":"text","text":"a"}]}`)
+		testing.expect_value(t, len(msgs), 2)
+		testing.expect_value(t, msgs[0]["id"].(json.Integer), 2) // the response comes first
+		testing.expect_value(t, msgs[1]["method"].(json.String), "Log.entryAdded")
+		p := msgs[1]["params"].(json.Object)
+		testing.expect_value(t, p["message"].(json.String), "from the callback")
+		testing.expect_value(t, p["level"].(json.String), "warn")
+		testing.expect_value(t, p["frame"].(json.Integer), 2)
+	}
+
 } else {
 
 	// Disabled build: keep the imports used.
