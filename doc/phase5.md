@@ -4,7 +4,7 @@
 >
 > [init-plan.md](./init-plan.md) の Phase 5 として、ノードを指定した入力、Phase 4 の残課題の解消、Debug Protocol の拡張（`Renderer.captureFrame`、`Log.subscribe`、`Input.dispatchEvent`）を実装可能な粒度まで具体化する。Wayland、他の OS、操作の記録、aarch64 の CI、配布方式は扱わない（P5-D1）。
 > [phase1.md](./phase1.md)、[phase2.md](./phase2.md)、[phase3.md](./phase3.md)、[phase4.md](./phase4.md) の仕様と規約（出力形式、終了コード、期限、後始末、静的検査）を前提とし、本書で変更しない事項はそれらに従う。既存の仕様を変えるのは、Phase 2 の P2-D1（読み取り系のみ）の改定（§6.2）、Debug Protocol の通知の定義（§6.4）、`adapter.log` に `Log.entryAdded` を記録しないこと（Phase 2 §6 の「送受信を記録する」の例外。§6.4）、`move`、`click`、`scroll` の引数の追加（§5）、`scryport mcp --help` の表示（§10.4）、MCP のツールの数と、`inspect_frame` の画像（[phase4.md](./phase4.md) P4-D3 の例外の拡大）、`x` と `y` の片方だけの指定を MCP の側で拒否すること（[phase4.md](./phase4.md) §5.6 の「型だけを検査する」の例外。§10.1）だけである。
-> M1〜M7 の実装で決めたこと、仕様の文面から変えたこと、最終レビュー（`origin/main..81bcccb`）の修正は §2.1 に記し、本文も実装に合わせて直した。P5-A1〜P5-A12 のローカルでの確認の結果は §13.1 に記録した。P5-A13〜P5-A15（CI、実クライアントでの接続確認、エージェントの試行）の結果は、PR の CI と試行の後に §13.2 に記録する。
+> M1〜M7 の実装で決めたこと、仕様の文面から変えたこと、最終レビュー（`origin/main..81bcccb`）の修正は §2.1 に記し、本文も実装に合わせて直した。P5-A1〜P5-A12 のローカルでの確認の結果は §13.1 に記録した。P5-A13〜P5-A15（CI、実クライアントでの接続確認、エージェントの試行）の結果は §13.2 に記録した。
 > 実装は、`src/supervisor/logbuf.rs`（ログのバッファ）、`src/cli/events.rs`（`dispatch` のイベントの検査）、`adapters/c`、`adapters/odin`、`fixtures/echo`、`fixtures/c-adapter` と、§4.1 のテストである。利用者向けの文書は `debug-protocol.md`、`agent-guide.md`、`visual-testing.md`、`mcp.md`、`c-adapter.md`、`odin-adapter.md` で、改めた決定と解消した未決事項への注記を `phase2.md`、`phase4.md` に加えた。
 > 決定事項と受け入れ基準の番号は、Phase 1〜4 と区別するため `P5-` を付ける。
 
@@ -672,9 +672,65 @@ log :: proc(level: Log_Level, message: string)
 - C の検証用アプリの `capture` が画面より大きいウィンドウで `BadMatch` になる場合（I-34）。
 - 期限切れの `inspect frame` の後に残る生のファイルの掃除は、単体テスト（`sweeping_removes_only_frames_that_are_not_in_flight`）と、最終レビューの修正のときの手動の確認（`--timeout 1` の呼び出しの後に `frames/` が空になること）で確かめた。結合テストにはない。
 
-### 13.2 CI の結果と試行の記録
+### 13.2 CI の結果と試行の記録（P5-A13〜P5-A15）
 
-（PR の CI の後に記入する。）
+P5-A13 の結果（2026-12-12）:
+
+- PR #9 の先頭 7d1eb1a（フェーズ 1〜10）に対する GitHub Actions の実行 48832632924 は成功した。この PR の CI の実行はこの 1 回だけで、PR の途中で失敗した実行はない。
+- 必須ジョブ `test`（ジョブ 150150835817）は成功した。`nix flake check -L` が `checks.c-adapter` と `checks.odin-adapter` をビルドして検査した。
+  - C の Adapter: `scryport_test: 48 tests passed (3726 checks)`（小数点がコンマのロケールの検査も実行された）、`scryport_cxx_test: ok (scryport-c 0.1.0)`、`make check: ok`。
+  - Odin の Adapter: `Finished 38 tests in 3.27s. All tests were successful.`
+  - `cargo test --workspace` は 26 の `test result: ok` の行で、FAILED はなかった。Phase 5 のスイートは `adapter_frame_dispatch` 6、`adapter_log` 8、`c_adapter_ext` 5、`mcp_shutdown` 2、`node_input` 9 が合格した（ほかに `mcp` 10、`c_adapter` 3）。raylib のスイートは、このジョブでは `#[ignore]` なので 0 件を実行し、`raylib-odin` ジョブが実行する。
+- 必須ジョブ `container`（ジョブ 150150835541）は成功した。`ci/container-test.sh` が ubuntu のコンテナで 26 個のテスト実行ファイルを実行し、すべてが `test result: ok` で、FAILED はなかった。bin の単体テストは 299 合格で、Phase 5 のスイート（`node_input` 9、`adapter_log` 8、`c_adapter_ext` 5、`mcp_shutdown` 2、`adapter_frame_dispatch` 6）を含んでいた。
+- 任意ジョブ `raylib-odin`（`continue-on-error`、ジョブ 150150834975）は成功した。`continue-on-error` なので結論だけでは何も証明しないため、ログの実際のテスト結果を読んだ。`raylib_adapter` 6 passed（13.06 秒）、`raylib_odin` 1 passed、`raylib_visual` 1 passed で、失敗は 0 だった。これは、最終レビューの修正（フェーズ 9 の `handlers.rs`）を含む最初の CI の実行である。フェーズ 7 と 8 のローカルとコンテナの実行は、この修正より前だった。
+- P5-A13 は満たした。この文書を書いた後のコミットで走る CI は、ここには記録しない（PR の説明に記す）。
+
+P5-A14 の結果（2026-12-12）:
+
+- クライアントは Claude Code 2.1.332（`claude --version`）。使い捨ての設定ディレクトリ（`CLAUDE_CONFIG_DIR`）を使ったので、利用者自身の設定は変えていない。モデルの呼び出しはしていない（トークンは使っていない）。
+- サーバーは、最終の作業ツリー（7d1eb1a。`scryport version` は 0.1.0、プロトコル 1）の `scryport --verbose mcp`。`claude mcp add -s user scryport -- <ラッパー>` で登録した。ラッパーは、サーバーの標準エラーをログに追記し、標準出力を `tee` で記録した（サーバーの実際の応答を残すため）。
+- `claude mcp get scryport` は `Status: ✔ Connected` と報告した。
+- サーバーのログ（全体）は、`request server/discover`（版 2026-07-28）、`request tools/list`（版 2026-07-28）、`stdin closed`、`all calls ended, exiting` の 4 行だった。クライアントは版 2026-07-28 で `server/discover` の後に `tools/list` を送り、その後に標準入力を閉じ、サーバーは呼び出しがすべて終わってから終了した。旧版の `initialize` は、このクライアントでは使われなかった（Phase 4 と同じ）。
+- クライアント自身の `tools/list` への応答（標準出力の記録）は、30 個のツールを次の順で含んでいた。launch status sessions stop logs windows resize screenshot move click drag scroll key type dispatch wait_window wait_stable wait_exit wait_adapter wait_frames wait_log inspect_state inspect_tree inspect_node inspect_metrics inspect_frame inspect_log compare test version。`dispatch`、`wait_log`、`inspect_frame`、`inspect_log` があり、`click`、`move`、`scroll` の入力スキーマに `node` のプロパティがあった。`tools/list` はクライアントが送ったので、手で送り直す必要はなかった。
+- P5-A14 は満たした。
+
+P5-A15 の試行結果（2026-12-12）:
+
+条件:
+
+- クライアントは Claude Code 2.1.332。実際に使われたモデルは claude-sonnet-5-5（JSON 出力の `modelUsage`）。利用者の承認を得て、利用者のアカウントのトークンで実行した。
+- `nix develop` の中（Xvfb を PATH に置くため）で、リポジトリの外の空のディレクトリから `claude -p --no-session-persistence --strict-mcp-config --mcp-config <設定> --allowedTools 'mcp__scryport__*' --output-format json --model sonnet --max-budget-usd 1` を実行した。`--max-budget-usd 1` は安全のための上限で、試行はこれに達しなかった。
+- サーバーは 7d1eb1a からビルドした `scryport --verbose mcp`（`sh -c 'exec .../target/debug/scryport --verbose mcp 2>>ログ'`。標準エラーをログに追記）。
+- エージェントは手順書を読まなかった。頼りにできたのは MCP ツールの説明だけである。
+- 課題: 「scryport の MCP ツールだけで、スクリーンショットを撮らず見ずに、`scryport-c-fixture` を引数 `--ext` で 800x600 のディスプレイにセッション `trial` で起動し、ラベル `blue` の箱を、座標を計算せずにシーンのノードを指定して選択し、アプリケーション自身の状態とアプリケーション自身のログの両方で選択されたことを確かめ、セッションを止め、選択されたノードの id と根拠を報告し、ツールや説明で困ったことを挙げる」。
+- 利用者の会話の記録のディレクトリ: `--no-session-persistence` を使った。実行の前には、作業ディレクトリに対応する `~/.claude/projects` のディレクトリはなかった。実行の後には 1 つ作られたが、中身は空の `memory/` ディレクトリだけで、会話の記録（transcript）はなかった。削除せずに残した。
+
+| 項目 | 結果 |
+| --- | --- |
+| 成否 | 成功。選択されたノードは `box-2`（ラベル `blue`）。`inspect_state` が `selected: null, clicks: 0` から `selected: "box-2", clicks: 1` に変わった。`inspect_log` と `wait_log --since=1` で、ログの項目 seq 2 `selected box-2`（フレーム 285）が得られた。`inspect_node box-2` が `selected: true` を示した。セッションは止めた |
+| クライアントが使った MCP の版 | 2026-07-28（サーバーのログで、`server/discover`、`tools/list`、`tools/call` の順） |
+| tools/call（順に 10 回） | `launch`（`--width=800 --height=600 -- <fixture> --ext`）、`wait_adapter`、`inspect_tree`、`inspect_state`、`inspect_log`、`click --node=box-2`、`wait_log --since=1`、`inspect_state`、`inspect_node box-2`、`stop`。すべて終了コード 0 |
+| 計算した座標 | なし。`click(node="box-2")` で指定した |
+| 画像の閲覧 | 0（スクリーンショットも `inspect_frame` も使っていない） |
+| トークン（JSON 出力の `usage`） | 入力 18、キャッシュ作成 21,011、キャッシュ読み取り 257,256、出力 2,084（うち思考 368）、合計 280,369 |
+| 費用 | 0.1306456 USD（`total_cost_usd`）。Phase 4 の試行は 0.118 USD |
+| 所要時間 | 21.6 秒（`duration_ms` 21,623、API 21,069 ms）。開始から終了までの実時間は 23 秒 |
+| エージェントのターン数 | 12（`num_turns`） |
+| 再試行、エラー | なし。`is_error` は false、`permission_denials` は空、標準エラーへの出力もなかった |
+
+手順:
+
+- 1 回の `claude -p` の実行である。エージェントは `launch` の後に `wait_adapter` を呼び、`inspect_tree` でノードを取り、`inspect_state` と `inspect_log` で初期の状態とログを確かめ、`click` に `node` を渡して `box-2` を選択し、`wait_log`（`since` 1）でログの項目を待ち、`inspect_state` と `inspect_node` で選択を確かめ、`stop` で止めた。
+
+所見:
+
+- P5-A15 は満たした。手順書を読まないエージェントが、ツールの説明だけを頼りに、画像を見ず座標も計算せずに、ノードを指定して箱を選択し、アプリケーションの状態とログの両方で確かめ、セッションを残さなかった。
+- 試行は 1 回だけで、モデルは 1 つ（claude-sonnet-5-5）である。`dispatch` と `inspect_frame` は、この課題では使われなかった。旧版の `initialize` も使われていない。
+- エージェントが挙げた困りごとと、対応は次のとおり。
+  1. ツールの定義が最初は読み込まれておらず、`ToolSearch` を 1 回呼んで取得した。エージェント自身が、これは環境の動作で scryport のものではないと述べた。対応なし。
+  2. `launch` がウィンドウが見えた時点で返り、Adapter の接続を待たないので、`wait_adapter` が別に要った。ただしエージェントは、説明がこれを明確に述べていると評価した（Phase 4 の試行を受けた修正が効いた）。対応なし。
+  3. `click` は位置を返すが、`ok: true` はアプリケーションが反応したことを示さないので、反応は別に確かめた。これは正しい（`click` は X に入力を送り、アプリケーションの処理を待たない。`src/supervisor/handlers.rs` の `click`、`move_cmd`、`scroll`）。`move`、`click`、`scroll` の説明に、`ok` は入力をディスプレイに送ったことを示すだけで、アプリケーションが処理したことは示さないこと、効果は `inspect_state`、`wait_log` かスクリーンショットで確かめることを加えた（`src/mcp/tools.rs`、`doc/mcp.md` §4）。
+  4. `node` を `x`、`y`、`window` と組み合わせられないという規則が説明の文面にだけあり、パラメーターのスキーマは何も必須にせず、規則を検査しない。実行時には、CLI も supervisor も組み合わせを `usage` で拒む（I-7）ので、誤った入力は拒否される。スキーマの変更は、`src/mcp/tools.rs` では説明の文字列だけを変える（名前、スキーマ、順序、動作は変えない）という方針の外なので、この PR では変えない。`move` と `click` の説明を「`x` と `y`、または `node`」の二者択一として読めるように改めた。後続の課題: 入力スキーマで `node` と `x`、`y` の二者択一を表す（たとえば `oneOf`）。
 
 ## 14. 実装順序
 
@@ -729,3 +785,4 @@ log :: proc(level: Log_Level, message: string)
 | ログのファイルへの保存と `test` のアーティファクトへの書き出し | 利用者の要望があれば検討する（§3.2） |
 | ログ以外のイベント | 要望があれば検討する |
 | raylib の検証用アプリでの新しいメソッド | 描いたフレームを読む方法（描画先のテクスチャなど）を決めてから検討する（§3.2） |
+| MCP の入力スキーマでの `node` と `x`、`y` の二者択一（P5-A15 の所見 4） | 今は説明の文字列と実行時の `usage` で扱う。スキーマ（たとえば `oneOf`）で表すかは、スキーマの変更として検討する |

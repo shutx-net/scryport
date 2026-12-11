@@ -302,7 +302,7 @@ static CATALOGUE: [Tool; 30] = [
     Tool {
         name: "move",
         title: "Move pointer",
-        description: "Move the pointer to screen coordinates x, y (relative to the window when window is given), or to the centre of the Debug Adapter scene node `node` (its screen_bounds), in which case x, y and window are not used. Same as `scryport move X Y` or `scryport move --node ID`.",
+        description: "Move the pointer to either screen coordinates x and y (relative to the window when window is given), or the centre of the Debug Adapter scene node `node` (its screen_bounds), in which case x, y and window are not used. Same as `scryport move X Y` or `scryport move --node ID`. The result's ok means the input was sent to the display, not that the application handled it: check the effect with inspect_state, wait_log or a screenshot.",
         command: &["move"],
         session: true,
         read_only: false,
@@ -316,7 +316,7 @@ static CATALOGUE: [Tool; 30] = [
     Tool {
         name: "click",
         title: "Click",
-        description: "Click at screen coordinates x, y (relative to the window when window is given), or at the centre of the Debug Adapter scene node `node` (its screen_bounds, as found by inspect_tree), in which case x, y and window are not used. Same as `scryport click X Y` or `scryport click --node ID`.",
+        description: "Click at either screen coordinates x and y (relative to the window when window is given), or the centre of the Debug Adapter scene node `node` (its screen_bounds, as found by inspect_tree), in which case x, y and window are not used. Same as `scryport click X Y` or `scryport click --node ID`. The result's ok means the input was sent to the display, not that the application handled it: check the effect with inspect_state, wait_log or a screenshot.",
         command: &["click"],
         session: true,
         read_only: false,
@@ -360,7 +360,7 @@ static CATALOGUE: [Tool; 30] = [
     Tool {
         name: "scroll",
         title: "Scroll",
-        description: "Scroll the wheel, at the pointer's position, at `at`, or at the centre of the Debug Adapter scene node `node` (its screen_bounds), in which case at and window are not used. Same as `scryport scroll DIRECTION [--node ID]`.",
+        description: "Scroll the wheel, at the pointer's position, at `at`, or at the centre of the Debug Adapter scene node `node` (its screen_bounds), in which case at and window are not used. Same as `scryport scroll DIRECTION [--node ID]`. The result's ok means the input was sent to the display, not that the application handled it: check the effect with inspect_state, wait_log or a screenshot.",
         command: &["scroll"],
         session: true,
         read_only: false,
