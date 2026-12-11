@@ -11,7 +11,12 @@
  * requests only (no fonts) and uses the 24-bit TrueColor default visual of Xvfb, so the pixel
  * values are 0xRRGGBB.
  *
- * Usage: scryport-c-fixture [--title TITLE]
+ * With --ext the adapter also offers the optional methods of Phase 5 (doc/phase5.md section 9.2):
+ * Renderer.captureFrame (the window read back with XGetImage), Input.dispatchEvent (a pointer_down
+ * of the left button acts like a click, Escape clears the selection) and Log.subscribe ("started",
+ * "selected box-<i>", "selection cleared"). Without it the program is unchanged.
+ *
+ * Usage: scryport-c-fixture [--title TITLE] [--ext]
  */
 #define _POSIX_C_SOURCE 200809L /* nanosleep */
 
@@ -22,6 +27,7 @@
 #include <X11/Xatom.h>
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <time.h>
 
@@ -43,6 +49,7 @@ typedef struct app {
     GC gc;
     int selected; /* the index of the selected box, or -1 */
     long clicks;
+    int dirty; /* the window has to be drawn again */
 } app;
 
 static int box_left(int i) { return 40 + 150 * i; }
@@ -56,6 +63,22 @@ static int box_at(int x, int y) {
         }
     }
     return -1;
+}
+
+/* Select box `i` (or none, -1) and log a change of the selection. */
+static void select_box(app *a, int i) {
+    int changed = i != a->selected;
+    a->selected = i;
+    a->dirty = 1;
+    if (changed) {
+        if (i >= 0) {
+            char message[32];
+            snprintf(message, sizeof message, "selected box-%d", i);
+            scryport_log(SCRYPORT_LOG_INFO, message);
+        } else {
+            scryport_log(SCRYPORT_LOG_INFO, "selection cleared");
+        }
+    }
 }
 
 static void fill(const app *a, unsigned long pixel, int x, int y, int width, int height) {
@@ -137,16 +160,73 @@ static int write_metrics(scryport_json *extra, void *user) {
     return 0;
 }
 
-static void handle(app *a, const XEvent *event, int *dirty) {
+/* Renderer.captureFrame (--ext): the window as RGBA8, read back with XGetImage. */
+static int capture(scryport_frame *frame, void *user) {
+    app *a = user;
+    if (a->dirty) {
+        draw(a);
+        a->dirty = 0;
+    }
+    XSync(a->display, False);
+    XImage *image = XGetImage(a->display, a->window, 0, 0, WIDTH, HEIGHT, AllPlanes, ZPixmap);
+    if (image == NULL) {
+        return 1;
+    }
+    unsigned char *rgba = malloc((size_t)WIDTH * HEIGHT * 4);
+    if (rgba == NULL) {
+        XDestroyImage(image);
+        return 1;
+    }
+    for (int y = 0; y < HEIGHT; y++) {
+        for (int x = 0; x < WIDTH; x++) {
+            unsigned long pixel = XGetPixel(image, x, y);
+            unsigned char *p = rgba + ((size_t)y * WIDTH + (size_t)x) * 4;
+            p[0] = (unsigned char)((pixel >> 16) & 0xFF);
+            p[1] = (unsigned char)((pixel >> 8) & 0xFF);
+            p[2] = (unsigned char)(pixel & 0xFF);
+            p[3] = 255;
+        }
+    }
+    int result = scryport_frame_rgba(frame, WIDTH, HEIGHT, (ptrdiff_t)WIDTH * 4, rgba);
+    free(rgba);
+    XDestroyImage(image);
+    return result == 0 ? 0 : 1;
+}
+
+/* Input.dispatchEvent (--ext): 0 when handled, 1 when not. */
+static int dispatch(const scryport_event *event, void *user) {
+    app *a = user;
+    switch (event->type) {
+    case SCRYPORT_EVENT_POINTER_DOWN:
+        if (event->button != 1) {
+            return 1;
+        }
+        a->clicks++;
+        select_box(a, box_at(event->x, event->y));
+        return 0;
+    case SCRYPORT_EVENT_POINTER_MOVE:
+    case SCRYPORT_EVENT_POINTER_UP:
+        return 0;
+    case SCRYPORT_EVENT_KEY_DOWN:
+        if (event->key != NULL && strcmp(event->key, "Escape") == 0) {
+            select_box(a, -1);
+            return 0;
+        }
+        return 1;
+    default:
+        return 1;
+    }
+}
+
+static void handle(app *a, const XEvent *event) {
     switch (event->type) {
     case Expose:
-        *dirty = 1;
+        a->dirty = 1;
         break;
     case ButtonPress:
         if (event->xbutton.button == Button1) {
             a->clicks++;
-            a->selected = box_at(event->xbutton.x, event->xbutton.y);
-            *dirty = 1;
+            select_box(a, box_at(event->xbutton.x, event->xbutton.y));
         }
         break;
     default:
@@ -156,11 +236,14 @@ static void handle(app *a, const XEvent *event, int *dirty) {
 
 int main(int argc, char **argv) {
     const char *title = "scryport-c-fixture";
+    int ext = 0;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--title") == 0 && i + 1 < argc) {
             title = argv[++i];
+        } else if (strcmp(argv[i], "--ext") == 0) {
+            ext = 1;
         } else {
-            fprintf(stderr, "usage: scryport-c-fixture [--title TITLE]\n");
+            fprintf(stderr, "usage: scryport-c-fixture [--title TITLE] [--ext]\n");
             return 2;
         }
     }
@@ -195,21 +278,34 @@ int main(int argc, char **argv) {
     config.scene = write_scene;
     config.metrics = write_metrics;
     config.user = &a;
+    if (ext) {
+        config.capture = capture;
+        config.dispatch = dispatch;
+        config.log = 1;
+    }
     scryport_init(&config);
+    if (ext) {
+        scryport_log(SCRYPORT_LOG_INFO, "started");
+    }
 
     /* The program ends when the supervisor stops it (SIGTERM, default action). */
     for (;;) {
-        int dirty = 0;
         while (XPending(a.display) > 0) {
             XEvent event;
             XNextEvent(a.display, &event);
-            handle(&a, &event, &dirty);
+            handle(&a, &event);
         }
-        if (dirty) {
+        if (a.dirty) {
             draw(&a);
+            a.dirty = 0;
         }
         XFlush(a.display);
         scryport_poll();
+        if (a.dirty) { /* a dispatched event changed the state */
+            draw(&a);
+            a.dirty = 0;
+            XFlush(a.display);
+        }
         struct timespec pause = {0, 16 * 1000 * 1000};
         nanosleep(&pause, NULL);
     }
