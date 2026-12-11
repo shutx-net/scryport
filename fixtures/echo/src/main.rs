@@ -1,5 +1,11 @@
 //! Deterministic X11 test fixture (spec §12.1): prints every input event as one JSON line on
 //! stdout and renders a palette background plus a marker at the last click.
+//!
+//! With `--adapter` it also speaks the Debug Protocol (see `adapter.rs` for its flags, such as
+//! `--adapter-nodes N`, `--adapter-odd-nodes` and `--adapter-ext`). With `--adapter-ext` the
+//! adapter hands out the frame of window 0 (the same pixels as `draw`) and the events of
+//! `Input.dispatchEvent`; a dispatched event is printed as `{"event":"dispatched",...}` and a
+//! `pointer_down` acts like a press of the X button on window 0, without the `button_press` line.
 mod adapter;
 
 use adapter::{AppView, Bounds, Node};
@@ -135,6 +141,10 @@ fn parse_args() -> Opts {
             "--adapter-odd-nodes" => {
                 o.adapter_flag = true;
                 o.adapter_odd_nodes = true;
+            }
+            "--adapter-ext" => {
+                o.adapter_flag = true;
+                o.adapter_cfg.ext = true;
             }
             other => usage_exit(format!("unknown flag '{other}'")),
         }
@@ -321,6 +331,61 @@ impl App {
             nodes.extend(odd_nodes());
         }
         nodes
+    }
+
+    /// The frame of window 0 as RGBA8, the pixels `draw` puts on the X window: the background
+    /// and the 9x9 marker of the last click, clipped to the window.
+    fn frame_pixels(&self) -> (u32, u32, Vec<u8>) {
+        let w = &self.wins[0];
+        let (width, height) = (usize::from(w.width), usize::from(w.height));
+        let rgb = |c: u32| [(c >> 16) as u8, (c >> 8) as u8, c as u8, 255];
+        let background = rgb(self.background());
+        let marker = rgb(MARKER);
+        let mut pixels = Vec::with_capacity(width * height * 4);
+        for y in 0..height {
+            for x in 0..width {
+                let in_marker = w.click.is_some_and(|(cx, cy)| {
+                    (i64::from(cx) - 4..i64::from(cx) + 5).contains(&(x as i64))
+                        && (i64::from(cy) - 4..i64::from(cy) + 5).contains(&(y as i64))
+                });
+                pixels.extend_from_slice(if in_marker { &marker } else { &background });
+            }
+        }
+        (u32::from(w.width), u32::from(w.height), pixels)
+    }
+
+    /// An event of `Input.dispatchEvent`: printed as a `dispatched` line; a `pointer_down` also
+    /// presses at its point on window 0 like an X button press of buttons 1-3 (the node hit
+    /// before the marker moves, the click marker, a redraw, the event count and the
+    /// `node_click` line), but prints no `button_press` line.
+    fn handle_dispatched(&mut self, ev: &Value) -> Result<(), Box<dyn std::error::Error>> {
+        let mut line = Map::new();
+        line.insert("event".into(), json!("dispatched"));
+        if let Some(fields) = ev.as_object() {
+            line.extend(fields.iter().map(|(k, v)| (k.clone(), v.clone())));
+        }
+        emit(Value::Object(line));
+        if ev.get("type").and_then(Value::as_str) != Some("pointer_down") {
+            return Ok(());
+        }
+        let clamp = |key: &str| {
+            let n = ev.get(key).and_then(Value::as_i64).unwrap_or(0);
+            n.clamp(i64::from(i16::MIN), i64::from(i16::MAX)) as i16
+        };
+        let (x, y) = (clamp("x"), clamp("y"));
+        self.event_count += 1;
+        // before the marker moves
+        let hit = self.hit_node(x, y);
+        self.last_clicked_node.clone_from(&hit);
+        self.wins[0].click = Some((x, y));
+        self.draw(&self.wins[0])?;
+        self.conn.flush()?;
+        if self.adapter_mode
+            && let Some(id) = hit
+        {
+            emit(json!({"event": "node_click", "id": id}));
+        }
+        Ok(())
     }
 
     /// The node under a press at window coordinates: the marker (drawn on top) before the items.
@@ -586,6 +651,10 @@ impl AppView for App {
     fn nodes(&self) -> Vec<Node> {
         self.scene()
     }
+
+    fn frame(&self) -> Option<(u32, u32, Vec<u8>)> {
+        Some(self.frame_pixels())
+    }
 }
 
 fn run(o: Opts) -> Result<(), Box<dyn std::error::Error>> {
@@ -661,8 +730,9 @@ fn run(o: Opts) -> Result<(), Box<dyn std::error::Error>> {
         }
         if o.adapter {
             // 16 ms frame loop: events, animation, then one adapter poll per frame
-            if let Some(a) = adapter.as_mut() {
-                a.poll(&app);
+            let events = adapter.as_mut().map(|a| a.poll(&app)).unwrap_or_default();
+            for ev in &events {
+                app.handle_dispatched(ev)?;
             }
             next_frame += FRAME_PERIOD;
             let now = Instant::now();

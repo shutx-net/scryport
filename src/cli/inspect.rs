@@ -1,4 +1,5 @@
-//! Client side of `inspect state|tree|node|metrics` and `wait frames` (doc/phase2.md §7.1).
+//! Client side of `inspect state|tree|node|metrics|frame` and `wait frames` (doc/phase2.md §7.1,
+//! doc/phase5.md §7.1).
 //!
 //! The supervisor does the work (it owns the Debug Adapter connection). This module checks what
 //! needs no session (the pointer syntax, the `--output` directory), asks for the adapter's
@@ -45,6 +46,10 @@ pub fn run(ctx: &Ctx, what: &InspectCommand) -> Result<Map<String, Value>, CliEr
             lifecycle::call_session(ctx, "inspect_node", json!({"id": id}))
         }
         InspectCommand::Metrics => lifecycle::call_session(ctx, "inspect_metrics", json!({})),
+        InspectCommand::Frame { output } => {
+            let out = output.as_deref().map(output_path).transpose()?;
+            lifecycle::call_session(ctx, "inspect_frame", json!({"output": out}))
+        }
     }
 }
 

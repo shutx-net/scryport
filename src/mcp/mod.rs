@@ -1088,7 +1088,7 @@ mod tests {
             &line(json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})),
             &nothing_runs,
         ));
-        assert_eq!(r["result"]["tools"].as_array().unwrap().len(), 26);
+        assert_eq!(r["result"]["tools"].as_array().unwrap().len(), 28);
         assert!(r["result"].get("resultType").is_none());
         assert!(r["result"].get("ttlMs").is_none());
         // a modern request is still served as modern
@@ -1138,7 +1138,7 @@ mod tests {
         let a = list(&mut p, modern(json!({})));
         let b = list(&mut p, modern(json!({"cursor": null})));
         assert_eq!(a, b);
-        assert_eq!(a["result"]["tools"].as_array().unwrap().len(), 26);
+        assert_eq!(a["result"]["tools"].as_array().unwrap().len(), 28);
         let e = list(&mut p, modern(json!({"cursor": "next"})));
         assert_eq!(error_of(&e), (-32602, &json!(1)));
     }

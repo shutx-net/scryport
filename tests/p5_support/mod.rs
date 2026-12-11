@@ -7,7 +7,7 @@
     reason = "each integration-test crate uses a different subset of the shared helpers"
 )]
 use crate::common::{Harness, Run};
-use crate::p4_support;
+use crate::{p3_support, p4_support};
 use serde_json::Value;
 use std::io::{Read, Write};
 use std::path::Path;
@@ -215,4 +215,41 @@ impl Drop for RawMcp {
             let _ = self.child.wait();
         }
     }
+}
+
+/// The id (`0x...`) of the application's window, the first one `windows` lists.
+pub fn echo_window_id(h: &Harness) -> String {
+    let r = run(h, &["windows"]);
+    assert!(r.ok(), "windows failed: {}", r.json);
+    r.json["windows"][0]["id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no window: {}", r.json))
+        .to_string()
+}
+
+/// Assert that two PNG files hold the same RGBA8 image (same size, same pixels).
+pub fn assert_png_equal(a: &Path, b: &Path) {
+    let (pa, pb) = (p3_support::read_png(a), p3_support::read_png(b));
+    assert_eq!((pa.0, pa.1), (pb.0, pb.1), "sizes of {a:?} and {b:?}");
+    let different = pa.2.iter().zip(&pb.2).filter(|(x, y)| x != y).count();
+    assert_eq!(
+        different, 0,
+        "{different} bytes differ between {a:?} and {b:?}"
+    );
+}
+
+/// Whether the session's `frames/` directory is missing or empty (no raw frame is left behind).
+pub fn frames_dir_is_empty(h: &Harness) -> bool {
+    match std::fs::read_dir(h.session_dir().join("frames")) {
+        Ok(mut d) => d.next().is_none(),
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+    }
+}
+
+/// The echo fixture's `dispatched` events, in order.
+pub fn dispatched(h: &Harness) -> Vec<Value> {
+    h.echo_events()
+        .into_iter()
+        .filter(|e| e["event"] == "dispatched")
+        .collect()
 }

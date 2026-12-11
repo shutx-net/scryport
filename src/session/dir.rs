@@ -70,6 +70,8 @@ pub struct SessionPaths {
     pub xvfb_log: PathBuf,
     pub supervisor_log: PathBuf,
     pub shots: PathBuf,
+    /// Raw RGBA8 files of `Renderer.captureFrame` (0700, created by the supervisor on first use).
+    pub frames: PathBuf,
     pub debug_sock: PathBuf,
     pub adapter_log: PathBuf,
 }
@@ -86,6 +88,7 @@ impl SessionPaths {
             xvfb_log: dir.join("xvfb.log"),
             supervisor_log: dir.join("supervisor.log"),
             shots: dir.join("shots"),
+            frames: dir.join("frames"),
             debug_sock: dir.join("debug.sock"),
             adapter_log: dir.join("adapter.log"),
             dir,
@@ -185,6 +188,7 @@ mod tests {
         assert_eq!(p.xvfb_log, Path::new("/r/n/xvfb.log"));
         assert_eq!(p.supervisor_log, Path::new("/r/n/supervisor.log"));
         assert_eq!(p.shots, Path::new("/r/n/shots"));
+        assert_eq!(p.frames, Path::new("/r/n/frames"));
         assert_eq!(p.debug_sock, Path::new("/r/n/debug.sock"));
         assert_eq!(p.adapter_log, Path::new("/r/n/adapter.log"));
     }

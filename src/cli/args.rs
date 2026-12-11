@@ -1,3 +1,4 @@
+use crate::cli::events::Events;
 use crate::visual::diff::{DEFAULT_MAX_DIFF_PIXELS, DEFAULT_THRESHOLD, parse_mask};
 use crate::x11::capture::Rect;
 use clap::{Parser, Subcommand, ValueEnum, value_parser};
@@ -211,6 +212,12 @@ pub enum Command {
     },
     /// Type text
     Type { text: String },
+    /// Send input events to the application through its Debug Adapter, not through X
+    Dispatch {
+        /// One event object or an array of 1 to 64, such as '{"type":"key_down","key":"Return"}'
+        #[arg(value_parser = crate::cli::events::parse_events, allow_hyphen_values = true, value_name = "EVENTS")]
+        events: Events,
+    },
     /// Wait for a condition
     Wait {
         #[command(subcommand)]
@@ -351,6 +358,12 @@ pub enum InspectCommand {
     },
     /// Print frame rate and frame-time metrics
     Metrics,
+    /// Save the frame the application rendered, as a PNG, through its Debug Adapter
+    Frame {
+        /// Write the PNG here (default: a file in the session's shots directory)
+        #[arg(long, value_name = "PATH")]
+        output: Option<PathBuf>,
+    },
 }
 
 #[cfg(test)]
@@ -1046,6 +1059,66 @@ mod tests {
         ] {
             assert_eq!(kind(bad), ErrorKind::ValueValidation, "{bad:?}");
         }
+    }
+
+    #[test]
+    fn inspect_frame_takes_an_optional_output() {
+        assert!(matches!(
+            cmd(&["inspect", "frame"]),
+            Command::Inspect {
+                what: InspectCommand::Frame { output: None }
+            }
+        ));
+        match cmd(&["inspect", "frame", "--output", "f.png"]) {
+            Command::Inspect {
+                what: InspectCommand::Frame { output },
+            } => assert_eq!(output, Some(PathBuf::from("f.png"))),
+            c => panic!("{c:?}"),
+        }
+        assert_eq!(
+            kind(&["inspect", "frame", "extra"]),
+            ErrorKind::UnknownArgument
+        );
+    }
+
+    #[test]
+    fn dispatch_takes_one_events_argument_checked_at_parse_time() {
+        match cmd(&["dispatch", r#"{"type":"key_down","key":"enter"}"#]) {
+            Command::Dispatch { events } => {
+                assert_eq!(
+                    events.0,
+                    [serde_json::json!({"type": "key_down", "key": "Return"})]
+                );
+            }
+            c => panic!("{c:?}"),
+        }
+        match cmd(&[
+            "dispatch",
+            r#"[{"type":"pointer_move","x":1,"y":2},{"type":"text","text":"é"}]"#,
+        ]) {
+            Command::Dispatch { events } => assert_eq!(events.0.len(), 2),
+            c => panic!("{c:?}"),
+        }
+        assert_eq!(kind(&["dispatch"]), ErrorKind::MissingRequiredArgument);
+        assert_eq!(kind(&["dispatch", "nope"]), ErrorKind::ValueValidation);
+        assert_eq!(
+            kind(&["dispatch", r#"{"type":"zoom"}"#]),
+            ErrorKind::ValueValidation
+        );
+        // one value only: a second word is not another list of events
+        assert_eq!(
+            kind(&[
+                "dispatch",
+                r#"{"type":"text","text":"a"}"#,
+                r#"{"type":"text","text":"b"}"#
+            ]),
+            ErrorKind::UnknownArgument
+        );
+        // after `--`, as the MCP server writes it
+        assert!(matches!(
+            cmd(&["dispatch", "--", r#"[{"type":"text","text":"a"}]"#]),
+            Command::Dispatch { .. }
+        ));
     }
 
     #[test]

@@ -11,6 +11,9 @@ use crate::x11::input::{self, PressedGuard};
 use crate::x11::keymap::{self, Keymap};
 use crate::x11::windows::{self, Wait};
 use serde_json::{Value, json};
+use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, MutexGuard, TryLockError};
 use std::time::{Duration, Instant};
 use x11rb::protocol::xproto::{ConfigureWindowAux, ConnectionExt as _};
@@ -51,6 +54,8 @@ pub fn handle(shared: &Shared, req: &Request) -> Value {
             deadline,
             false,
         ),
+        "inspect_frame" => inspect_frame(shared, args, timeout_ms, deadline),
+        "dispatch" => dispatch_cmd(shared, args, timeout_ms, deadline),
         "wait_frames" => frames_params(args).and_then(|p| {
             adapter_call(
                 shared,
@@ -241,15 +246,9 @@ fn region_for(shared: &Shared, x: &X, window: Option<u32>) -> Result<Rect, CliEr
     .ok_or_else(not_visible)
 }
 
-fn screenshot(shared: &Shared, args: &Value) -> Result<Value, CliError> {
-    shared.require_running()?;
-    let x = x_conn(shared)?;
-    let window = parse_window_arg(args)?;
-    let output = args
-        .get("output")
-        .and_then(Value::as_str)
-        .map(std::path::PathBuf::from);
-    if let Some(parent) = output.as_deref().and_then(std::path::Path::parent)
+/// The directory of an explicit `--output` must exist.
+fn check_output_parent(output: Option<&Path>) -> Result<(), CliError> {
+    if let Some(parent) = output.and_then(Path::parent)
         && !parent.as_os_str().is_empty()
         && !parent.is_dir()
     {
@@ -258,21 +257,36 @@ fn screenshot(shared: &Shared, args: &Value) -> Result<Value, CliError> {
             parent.display()
         )));
     }
+    Ok(())
+}
+
+/// The next default PNG path, `shots/NNNN.png` (shared by `screenshot` and `inspect frame`).
+fn next_shot_path(shared: &Shared) -> Result<PathBuf, CliError> {
+    std::fs::create_dir_all(&shared.paths.shots).map_err(|e| {
+        CliError::internal(format!(
+            "cannot create {}: {e}",
+            shared.paths.shots.display()
+        ))
+    })?;
+    let mut g = shared.lock();
+    let n = g.shot_counter;
+    g.shot_counter += 1;
+    Ok(shared.paths.shots.join(format!("{n:04}.png")))
+}
+
+fn screenshot(shared: &Shared, args: &Value) -> Result<Value, CliError> {
+    shared.require_running()?;
+    let x = x_conn(shared)?;
+    let window = parse_window_arg(args)?;
+    let output = args
+        .get("output")
+        .and_then(Value::as_str)
+        .map(std::path::PathBuf::from);
+    check_output_parent(output.as_deref())?;
     let rect = region_for(shared, &x, window)?;
     let path = match output {
         Some(p) => p,
-        None => {
-            std::fs::create_dir_all(&shared.paths.shots).map_err(|e| {
-                CliError::internal(format!(
-                    "cannot create {}: {e}",
-                    shared.paths.shots.display()
-                ))
-            })?;
-            let mut g = shared.lock();
-            let n = g.shot_counter;
-            g.shot_counter += 1;
-            shared.paths.shots.join(format!("{n:04}.png"))
-        }
+        None => next_shot_path(shared)?,
     };
     let img = capture::capture(&x, rect)?;
     capture::write_png(&path, &img)?;
@@ -284,6 +298,202 @@ fn screenshot(shared: &Shared, args: &Value) -> Result<Value, CliError> {
         "height": img.height,
         "origin": {"x": rect.x, "y": rect.y},
         "window": window.map(|id| format!("0x{id:x}")),
+    }))
+}
+
+/// Number of the next raw frame file (`frames/<n>.rgba`). A process-wide counter is enough: a
+/// supervisor serves one session, and the name only has to be unused.
+static FRAME_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// The raw RGBA8 file of one `Renderer.captureFrame`; removed when dropped, whatever happened
+/// (doc/phase5.md §6.3: removed on success and on every failure).
+struct RawFrame(PathBuf);
+
+impl Drop for RawFrame {
+    fn drop(&mut self) {
+        // A file that was never written (or is already gone) is not an error.
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// The error of a frame that does not satisfy doc/phase5.md §6.3.
+fn invalid_frame(reason: &str) -> CliError {
+    CliError::new(
+        ErrorCode::AdapterError,
+        format!("the Debug Adapter returned an invalid frame: {reason}"),
+    )
+    .hint("see adapter.log in the session directory")
+    .details(json!({"reason": "invalid_frame", "message": reason}))
+}
+
+/// Check a `Renderer.captureFrame` result and the file it names (`meta` is the file's
+/// `symlink_metadata`, `None` when it cannot be read) as doc/phase5.md §6.3 says. Returns
+/// `(width, height, frame)`; the error is the reason.
+fn validate_frame(
+    result: &Value,
+    meta: Option<&std::fs::Metadata>,
+) -> Result<(u32, u32, u64), String> {
+    let int = |key: &str| {
+        result
+            .get(key)
+            .and_then(Value::as_u64)
+            .ok_or_else(|| format!("'{key}' is not a non-negative integer"))
+    };
+    let dimension = |key: &str| {
+        let n = int(key)?;
+        u32::try_from(n)
+            .ok()
+            .filter(|n| *n >= 1)
+            .ok_or_else(|| format!("'{key}' is {n}, not an integer from 1 to {}", u32::MAX))
+    };
+    let (width, height) = (dimension("width")?, dimension("height")?);
+    let pixels = u64::from(width) * u64::from(height);
+    if pixels > crate::visual::image::MAX_PIXELS {
+        return Err(format!(
+            "{width}x{height} pixels exceed the limit of {} pixels (2^26)",
+            crate::visual::image::MAX_PIXELS
+        ));
+    }
+    match result.get("format").and_then(Value::as_str) {
+        Some("rgba8") => {}
+        Some(other) => return Err(format!("the format '{other}' is not rgba8")),
+        None => return Err("'format' is not a string".into()),
+    }
+    let frame = int("frame")?;
+    let Some(meta) = meta else {
+        return Err("the frame file does not exist or cannot be read".into());
+    };
+    if meta.file_type().is_symlink() {
+        return Err("the frame file is a symbolic link".into());
+    }
+    if !meta.is_file() {
+        return Err("the frame file is not a regular file".into());
+    }
+    let expected = pixels * 4;
+    if meta.len() != expected {
+        return Err(format!(
+            "the frame file has {} bytes, not {expected} (width x height x 4)",
+            meta.len()
+        ));
+    }
+    Ok((width, height, frame))
+}
+
+/// Read the raw frame file without following a symbolic link, at most `expected + 1` bytes.
+fn read_raw_frame(path: &Path, expected: u64) -> Result<Vec<u8>, String> {
+    use std::io::Read as _;
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+        .map_err(|e| format!("the frame file cannot be read: {e}"))?;
+    let mut bytes = Vec::with_capacity(usize::try_from(expected).unwrap_or(0));
+    (&mut file)
+        .take(expected + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("the frame file cannot be read: {e}"))?;
+    if bytes.len() as u64 != expected {
+        return Err(format!(
+            "the frame file changed while it was read ({} bytes, expected {expected})",
+            bytes.len()
+        ));
+    }
+    Ok(bytes)
+}
+
+/// Make `frames/` (0700) if it is missing.
+fn ensure_frames_dir(dir: &Path) -> Result<(), CliError> {
+    match std::fs::DirBuilder::new().mode(0o700).create(dir) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(e) => Err(CliError::internal(format!(
+            "cannot create {}: {e}",
+            dir.display()
+        ))),
+    }
+}
+
+/// `inspect frame`: `Renderer.captureFrame` with a raw file in `frames/`, written as a PNG to
+/// `--output` or `shots/NNNN.png` (doc/phase5.md §6.3, §7.1).
+fn inspect_frame(
+    shared: &Shared,
+    args: &Value,
+    timeout_ms: u64,
+    deadline: Instant,
+) -> Result<Value, CliError> {
+    shared.require_running()?;
+    let output = args
+        .get("output")
+        .and_then(Value::as_str)
+        .map(PathBuf::from);
+    check_output_parent(output.as_deref())?;
+    let handle = shared
+        .adapter
+        .get()
+        .ok_or_else(|| CliError::internal("the adapter is not running"))?;
+    ensure_frames_dir(&shared.paths.frames)?;
+    let raw = loop {
+        let n = FRAME_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = shared.paths.frames.join(format!("{n}.rgba"));
+        if std::fs::symlink_metadata(&path).is_err() {
+            break RawFrame(path);
+        }
+    };
+    let result = handle
+        .request("Renderer.captureFrame", json!({"path": raw.0}), deadline)
+        .map_err(|f| adapter::failure_to_cli(f, shared, timeout_ms))?;
+    let meta = std::fs::symlink_metadata(&raw.0).ok();
+    let (width, height, frame) =
+        validate_frame(&result, meta.as_ref()).map_err(|r| invalid_frame(&r))?;
+    let rgba = read_raw_frame(&raw.0, u64::from(width) * u64::from(height) * 4)
+        .map_err(|r| invalid_frame(&r))?;
+    drop(raw);
+    let path = match output {
+        Some(p) => p,
+        None => next_shot_path(shared)?,
+    };
+    capture::write_png(
+        &path,
+        &capture::Image {
+            width,
+            height,
+            rgba,
+        },
+    )?;
+    Ok(json!({
+        "ok": true,
+        "session": shared.lock().meta.name,
+        "path": path,
+        "width": width,
+        "height": height,
+        "frame": frame,
+    }))
+}
+
+/// `dispatch`: `Input.dispatchEvent` with the (already normalized) events of the CLI.
+fn dispatch_cmd(
+    shared: &Shared,
+    args: &Value,
+    timeout_ms: u64,
+    deadline: Instant,
+) -> Result<Value, CliError> {
+    let events = args
+        .get("events")
+        .filter(|e| e.as_array().is_some_and(|a| !a.is_empty()))
+        .ok_or_else(|| CliError::usage("missing or invalid argument 'events'"))?;
+    let result = adapter_call(
+        shared,
+        "Input.dispatchEvent",
+        json!({"events": events}),
+        timeout_ms,
+        deadline,
+        false,
+    )?;
+    Ok(json!({
+        "ok": true,
+        "session": shared.lock().meta.name,
+        "frame": result.get("frame").cloned().unwrap_or(Value::Null),
+        "events": result.get("events").cloned().unwrap_or(Value::Null),
     }))
 }
 
@@ -1458,5 +1668,158 @@ mod tests {
             node_arg(&json!({"node": 3}), &["x"]).unwrap_err().code,
             ErrorCode::Usage
         );
+    }
+
+    // ---- Renderer.captureFrame ---------------------------------------------------------------
+
+    fn frame_result(w: u64, h: u64) -> Value {
+        json!({"frame": 7, "width": w, "height": h, "format": "rgba8"})
+    }
+
+    /// A frame file of `len` bytes in a fresh directory, and its `symlink_metadata`.
+    fn frame_file(len: usize) -> (tempfile::TempDir, std::path::PathBuf, std::fs::Metadata) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("1.rgba");
+        std::fs::write(&path, vec![0u8; len]).unwrap();
+        let meta = std::fs::symlink_metadata(&path).unwrap();
+        (dir, path, meta)
+    }
+
+    #[test]
+    fn a_good_frame_is_accepted() {
+        let (_d, _p, meta) = frame_file(3 * 2 * 4);
+        assert_eq!(
+            validate_frame(&frame_result(3, 2), Some(&meta)),
+            Ok((3, 2, 7))
+        );
+    }
+
+    #[test]
+    fn frame_dimensions_must_be_positive_integers_within_the_pixel_limit() {
+        let (_d, _p, meta) = frame_file(8);
+        for (w, h) in [(0, 2), (2, 0)] {
+            let e = validate_frame(&frame_result(w, h), Some(&meta)).unwrap_err();
+            assert!(e.contains("not an integer from 1"), "{e}");
+        }
+        let mut r = frame_result(2, 1);
+        r["width"] = json!(1.5);
+        assert!(
+            validate_frame(&r, Some(&meta))
+                .unwrap_err()
+                .contains("'width'")
+        );
+        r["width"] = json!("2");
+        assert!(
+            validate_frame(&r, Some(&meta))
+                .unwrap_err()
+                .contains("'width'")
+        );
+        r["width"] = json!(-2);
+        assert!(
+            validate_frame(&r, Some(&meta))
+                .unwrap_err()
+                .contains("'width'")
+        );
+        r["width"] = json!(u64::from(u32::MAX) + 1);
+        assert!(
+            validate_frame(&r, Some(&meta))
+                .unwrap_err()
+                .contains("'width'")
+        );
+        // over the pixel limit, whatever the file says
+        let side = 1u64 << 13;
+        let e = validate_frame(&frame_result(side, side + 1), Some(&meta)).unwrap_err();
+        assert!(e.contains("exceed the limit"), "{e}");
+        // exactly the limit passes the result check (the file size is then what fails)
+        let e = validate_frame(&frame_result(side, side), Some(&meta)).unwrap_err();
+        assert!(e.contains("bytes"), "{e}");
+    }
+
+    #[test]
+    fn the_format_and_the_frame_number_are_checked() {
+        let (_d, _p, meta) = frame_file(8);
+        let mut r = frame_result(2, 1);
+        r["format"] = json!("bgra8");
+        assert!(
+            validate_frame(&r, Some(&meta))
+                .unwrap_err()
+                .contains("not rgba8")
+        );
+        r.as_object_mut().unwrap().remove("format");
+        assert!(
+            validate_frame(&r, Some(&meta))
+                .unwrap_err()
+                .contains("'format'")
+        );
+        let mut r = frame_result(2, 1);
+        r["frame"] = json!(-1);
+        assert!(
+            validate_frame(&r, Some(&meta))
+                .unwrap_err()
+                .contains("'frame'")
+        );
+        r.as_object_mut().unwrap().remove("frame");
+        assert!(
+            validate_frame(&r, Some(&meta))
+                .unwrap_err()
+                .contains("'frame'")
+        );
+        assert!(validate_frame(&json!([]), Some(&meta)).is_err());
+    }
+
+    #[test]
+    fn the_frame_file_must_be_a_regular_file_of_the_exact_size() {
+        let (_d, _p, short) = frame_file(7);
+        let e = validate_frame(&frame_result(2, 1), Some(&short)).unwrap_err();
+        assert!(e.contains("7 bytes, not 8"), "{e}");
+        let (_d, _p, long) = frame_file(9);
+        assert!(validate_frame(&frame_result(2, 1), Some(&long)).is_err());
+        assert!(
+            validate_frame(&frame_result(2, 1), None)
+                .unwrap_err()
+                .contains("does not exist")
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let meta = std::fs::symlink_metadata(dir.path()).unwrap();
+        assert!(
+            validate_frame(&frame_result(2, 1), Some(&meta))
+                .unwrap_err()
+                .contains("not a regular file")
+        );
+    }
+
+    #[test]
+    fn a_symbolic_link_is_not_a_frame() {
+        let (dir, path, _) = frame_file(8);
+        let link = dir.path().join("link.rgba");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        let meta = std::fs::symlink_metadata(&link).unwrap();
+        let e = validate_frame(&frame_result(2, 1), Some(&meta)).unwrap_err();
+        assert!(e.contains("symbolic link"), "{e}");
+        // and reading never follows one either
+        assert!(read_raw_frame(&link, 8).is_err());
+        assert_eq!(read_raw_frame(&path, 8).unwrap().len(), 8);
+        assert!(read_raw_frame(&path, 7).is_err(), "longer than expected");
+        assert!(read_raw_frame(&path, 9).is_err(), "shorter than expected");
+    }
+
+    #[test]
+    fn the_raw_frame_is_removed_when_dropped() {
+        let (_d, path, _) = frame_file(4);
+        drop(RawFrame(path.clone()));
+        assert!(!path.exists());
+        // a file that was never written is not an error
+        drop(RawFrame(path));
+    }
+
+    #[test]
+    fn an_invalid_frame_is_an_adapter_error_with_a_reason() {
+        let e = invalid_frame("why");
+        assert_eq!(e.code, ErrorCode::AdapterError);
+        assert_eq!(
+            e.details,
+            Some(json!({"reason": "invalid_frame", "message": "why"}))
+        );
+        assert!(e.message.contains("invalid frame: why"));
     }
 }

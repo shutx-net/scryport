@@ -1,6 +1,7 @@
 //! Minimal Debug Protocol 1 adapter for the echo fixture (doc/debug-protocol.md). It is the
-//! reference implementation the supervisor tests run against: it implements the six methods,
-//! speaks to a Unix socket named by `SCRYPORT_DEBUG_SOCKET`, and can misbehave on request.
+//! reference implementation the supervisor tests run against: it implements the six methods
+//! (and, with `--adapter-ext`, the optional methods of doc/phase5.md §6), speaks to a Unix
+//! socket named by `SCRYPORT_DEBUG_SOCKET`, and can misbehave on request.
 //!
 //! The adapter has no threads. The application calls [`Adapter::poll`] once per frame. The
 //! frame counter is the number of `poll` calls (incremented at the start of `poll`).
@@ -27,34 +28,52 @@
 //! * `notify`: send `{"jsonrpc":"2.0","method":"Log.message","params":{}}` and then the normal
 //!   response.
 //!
+//! Two more faults count only the `Renderer.captureFrame` requests (the N-th of them), not all
+//! requests, and do not apply to other methods:
+//!
+//! * `frame-short@N`: write `width * height * 4 - 1` bytes but report `width` and `height`.
+//! * `frame-missing@N`: answer without writing the file.
+//!
 //! For `waitFrames` the faults `bad-json`, `bad-response`, `unknown-id` and `notify` apply
 //! when the delayed response is written. `disconnect`, `stall` and `oversize` take effect when
 //! the request is read.
 //!
 //! Other flags: `--adapter-protocol N` reports protocol N in the handshake, `--adapter-hide
 //! METHOD` leaves a method out of `methods` (calling it answers -32601; `Application.getInfo`
-//! cannot be hidden); `--adapter-nodes N` and `--adapter-odd-nodes` are handled by the
-//! application's scene.
+//! cannot be hidden); `--adapter-ext` lists `Renderer.captureFrame` and `Input.dispatchEvent` as
+//! well (without it echo lists the six methods of Phase 2); `--adapter-nodes N` and
+//! `--adapter-odd-nodes` are handled by the application's scene. The frame of
+//! `Renderer.captureFrame` comes from [`AppView::frame`], and the events of
+//! `Input.dispatchEvent` are returned by [`Adapter::poll`], in order, for the application to act on.
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, VecDeque};
 use std::ffi::OsString;
 use std::io::{self, Read};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::OpenOptionsExt as _;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::time::Instant;
 
 pub const PROTOCOL: u32 = 1;
 pub const ENV_SOCKET: &str = "SCRYPORT_DEBUG_SOCKET";
-pub const METHODS: [&str; 6] = [
+pub const METHODS: [&str; 8] = [
     "Application.getInfo",
     "Runtime.getState",
     "Scene.getTree",
     "Scene.getNode",
     "Renderer.getMetrics",
     "Renderer.waitFrames",
+    "Renderer.captureFrame",
+    "Input.dispatchEvent",
 ];
+/// The methods of `METHODS` that are listed only with `--adapter-ext`.
+const EXT_METHODS: [&str; 2] = ["Renderer.captureFrame", "Input.dispatchEvent"];
+/// The most pixels of a frame (doc/phase5.md §6.3).
+const MAX_FRAME_PIXELS: u64 = 1 << 26;
+/// The most events of one `Input.dispatchEvent` (doc/phase5.md §6.5).
+const MAX_EVENTS: usize = 64;
 const ADAPTER_NAME: &str = "scryport-echo-adapter";
 const APP_NAME: &str = "scryport-echo";
 const VERSION: &str = "0.1.0";
@@ -92,6 +111,17 @@ pub enum FaultKind {
     Disconnect,
     Stall,
     Notify,
+    /// Only for `Renderer.captureFrame`: a file one byte short.
+    FrameShort,
+    /// Only for `Renderer.captureFrame`: no file.
+    FrameMissing,
+}
+
+impl FaultKind {
+    /// The faults that count `Renderer.captureFrame` requests only.
+    fn is_frame_fault(self) -> bool {
+        matches!(self, FaultKind::FrameShort | FaultKind::FrameMissing)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -112,6 +142,8 @@ pub fn parse_fault(s: &str) -> Result<Fault, String> {
         "disconnect" => FaultKind::Disconnect,
         "stall" => FaultKind::Stall,
         "notify" => FaultKind::Notify,
+        "frame-short" => FaultKind::FrameShort,
+        "frame-missing" => FaultKind::FrameMissing,
         _ => {
             return Err(format!(
                 "unknown fault kind '{kind}' in --adapter-fault '{s}'"
@@ -141,6 +173,8 @@ pub struct Config {
     pub protocol: u32,
     pub hidden: Vec<String>,
     pub faults: Vec<Fault>,
+    /// `--adapter-ext`: also implement the optional methods of doc/phase5.md.
+    pub ext: bool,
 }
 
 impl Default for Config {
@@ -149,6 +183,7 @@ impl Default for Config {
             protocol: PROTOCOL,
             hidden: Vec::new(),
             faults: Vec::new(),
+            ext: false,
         }
     }
 }
@@ -205,6 +240,10 @@ pub trait AppView {
     fn state(&self) -> Value;
     /// All scene nodes in pre-order (a parent before its descendants).
     fn nodes(&self) -> Vec<Node>;
+    /// The frame the application rendered: width, height and RGBA8 pixels (`Renderer.captureFrame`).
+    fn frame(&self) -> Option<(u32, u32, Vec<u8>)> {
+        None
+    }
 }
 
 #[derive(Debug, Default)]
@@ -310,6 +349,53 @@ fn build_tree(nodes: &[Node], p: &TreeParams) -> Result<(Vec<Value>, bool), (i64
     Ok((out, truncated))
 }
 
+/// An integer field that fits 32 bits.
+fn int32_field(e: &Map<String, Value>, key: &str) -> Result<(), String> {
+    match e.get(key).and_then(Value::as_i64) {
+        Some(n) if i32::try_from(n).is_ok() => Ok(()),
+        _ => Err(format!("'{key}' must be a 32-bit integer")),
+    }
+}
+
+/// The shape of one event of `Input.dispatchEvent` (doc/phase5.md §6.5): its type, the fields of
+/// that type with their JSON types, and the button names. Unknown fields are ignored.
+fn check_event(e: &Value) -> Result<(), String> {
+    let Some(e) = e.as_object() else {
+        return Err("must be an object".into());
+    };
+    let Some(kind) = e.get("type").and_then(Value::as_str) else {
+        return Err("'type' must be a string".into());
+    };
+    let string_field = |key: &str| match e.get(key) {
+        Some(Value::String(_)) => Ok(()),
+        _ => Err(format!("'{key}' must be a string")),
+    };
+    let button = || match e.get("button").and_then(Value::as_str) {
+        Some("left" | "middle" | "right") => Ok(()),
+        _ => Err("'button' must be left, middle or right".to_string()),
+    };
+    match kind {
+        "pointer_move" => {
+            int32_field(e, "x")?;
+            int32_field(e, "y")
+        }
+        "pointer_down" | "pointer_up" => {
+            int32_field(e, "x")?;
+            int32_field(e, "y")?;
+            button()
+        }
+        "wheel" => {
+            for k in ["x", "y", "dx", "dy"] {
+                int32_field(e, k)?;
+            }
+            Ok(())
+        }
+        "key_down" | "key_up" => string_field("key"),
+        "text" => string_field("text"),
+        other => Err(format!("unknown type '{other}'")),
+    }
+}
+
 struct Pending {
     due: u64,
     id: Value,
@@ -391,6 +477,10 @@ pub struct Adapter {
     last_poll: Option<Instant>,
     stalled: bool,
     oversizing: bool,
+    /// `Renderer.captureFrame` requests received (the unit of the frame faults).
+    frame_requests: u64,
+    /// Events of `Input.dispatchEvent` accepted and not yet returned by `poll`.
+    delivered: Vec<Value>,
 }
 
 impl Adapter {
@@ -420,18 +510,22 @@ impl Adapter {
             last_poll: None,
             stalled: false,
             oversizing: false,
+            frame_requests: 0,
+            delivered: Vec::new(),
         })
     }
 
     /// Call once per frame. Reads requests, answers them (and the `waitFrames` requests that are
-    /// due) and writes what the socket accepts. Never blocks.
-    pub fn poll(&mut self, view: &dyn AppView) {
-        self.poll_at(view, Instant::now());
+    /// due) and writes what the socket accepts. Never blocks. Returns the events of the
+    /// `Input.dispatchEvent` requests answered in this call, in order: the application handles
+    /// them as input.
+    pub fn poll(&mut self, view: &dyn AppView) -> Vec<Value> {
+        self.poll_at(view, Instant::now())
     }
 
-    fn poll_at(&mut self, view: &dyn AppView, now: Instant) {
+    fn poll_at(&mut self, view: &dyn AppView, now: Instant) -> Vec<Value> {
         if self.sock.is_none() {
-            return;
+            return Vec::new();
         }
         self.frame += 1;
         if let Some(prev) = self.last_poll.replace(now) {
@@ -442,7 +536,7 @@ impl Adapter {
                 .push_back(now.duration_since(prev).as_secs_f64() * 1000.0);
         }
         if self.stalled {
-            return;
+            return Vec::new();
         }
         self.read_available();
         self.process_lines(view);
@@ -451,6 +545,7 @@ impl Adapter {
         if self.oversizing {
             self.stream_oversize();
         }
+        std::mem::take(&mut self.delivered)
     }
 
     fn close(&mut self) {
@@ -506,7 +601,7 @@ impl Adapter {
             .cfg
             .faults
             .iter()
-            .find(|f| f.at == self.requests)
+            .find(|f| !f.kind.is_frame_fault() && f.at == self.requests)
             .map(|f| f.kind);
         match fault {
             Some(FaultKind::Disconnect) => return self.close(),
@@ -551,7 +646,9 @@ impl Adapter {
     }
 
     fn implements(&self, method: &str) -> bool {
-        METHODS.contains(&method) && !self.cfg.hidden.iter().any(|h| h == method)
+        METHODS.contains(&method)
+            && !self.cfg.hidden.iter().any(|h| h == method)
+            && (self.cfg.ext || !EXT_METHODS.contains(&method))
     }
 
     fn wait_count(&self, params: &Value) -> Result<u64, (i64, String)> {
@@ -565,7 +662,7 @@ impl Adapter {
         }
     }
 
-    fn dispatch(&self, method: &str, params: &Value, view: &dyn AppView) -> Rpc {
+    fn dispatch(&mut self, method: &str, params: &Value, view: &dyn AppView) -> Rpc {
         if !self.implements(method) {
             return rpc_err(ERR_METHOD_NOT_FOUND, format!("method not found: {method}"));
         }
@@ -596,8 +693,94 @@ impl Adapter {
                 }
             }
             "Renderer.getMetrics" => Ok(self.metrics()),
+            "Renderer.captureFrame" => self.capture_frame(params, view),
+            "Input.dispatchEvent" => self.dispatch_event(params),
             _ => rpc_err(ERR_METHOD_NOT_FOUND, format!("method not found: {method}")),
         }
+    }
+
+    /// `Renderer.captureFrame` (doc/phase5.md §6.3): write the application's frame as raw RGBA8
+    /// to `params.path`, which must not exist yet.
+    fn capture_frame(&mut self, params: &Value, view: &dyn AppView) -> Rpc {
+        self.frame_requests += 1;
+        let fault = self
+            .cfg
+            .faults
+            .iter()
+            .find(|f| f.kind.is_frame_fault() && f.at == self.frame_requests)
+            .map(|f| f.kind);
+        let p = params_object(params)?;
+        let Some(path) = p.get("path").and_then(Value::as_str) else {
+            return rpc_err(ERR_INVALID_PARAMS, "'path' must be a string");
+        };
+        let Some((width, height, pixels)) = view.frame() else {
+            return rpc_err(ERR_APP_FAILED, "the application failed to produce a frame");
+        };
+        if width == 0 || height == 0 {
+            return rpc_err(ERR_APP_FAILED, "the frame size is invalid");
+        }
+        let count = u64::from(width) * u64::from(height);
+        if count > MAX_FRAME_PIXELS {
+            return rpc_err(ERR_APP_FAILED, "the frame is too large");
+        }
+        if pixels.len() as u64 != count * 4 {
+            return rpc_err(ERR_APP_FAILED, "the application failed to produce a frame");
+        }
+        let result = json!({"frame": self.frame, "width": width, "height": height,
+            "format": "rgba8"});
+        if fault == Some(FaultKind::FrameMissing) {
+            return Ok(result);
+        }
+        let data = if fault == Some(FaultKind::FrameShort) {
+            &pixels[..pixels.len() - 1]
+        } else {
+            &pixels[..]
+        };
+        // `create_new` and O_NOFOLLOW: never write to an existing file or through a symlink.
+        let mut file = match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(path)
+        {
+            Ok(f) => f,
+            Err(e) => {
+                return rpc_err(
+                    ERR_APP_FAILED,
+                    format!("the frame could not be written: {e}"),
+                );
+            }
+        };
+        if let Err(e) = io::Write::write_all(&mut file, data) {
+            drop(file);
+            let _ = std::fs::remove_file(path);
+            return rpc_err(
+                ERR_APP_FAILED,
+                format!("the frame could not be written: {e}"),
+            );
+        }
+        Ok(result)
+    }
+
+    /// `Input.dispatchEvent` (doc/phase5.md §6.5): check the shape of every event, then queue
+    /// them for the application (the next `poll` result), in order.
+    fn dispatch_event(&mut self, params: &Value) -> Rpc {
+        let p = params_object(params)?;
+        let events = match p.get("events") {
+            Some(Value::Array(a)) if (1..=MAX_EVENTS).contains(&a.len()) => a,
+            _ => {
+                return rpc_err(
+                    ERR_INVALID_PARAMS,
+                    "'events' must be an array of 1 to 64 events",
+                );
+            }
+        };
+        for (i, e) in events.iter().enumerate() {
+            check_event(e).map_err(|m| (ERR_INVALID_PARAMS, format!("event {i}: {m}")))?;
+        }
+        self.delivered.extend(events.iter().cloned());
+        Ok(json!({"frame": self.frame, "events": events.len()}))
     }
 
     fn metrics(&self) -> Value {
@@ -1051,7 +1234,7 @@ mod tests {
                 "protocol": 1,
                 "adapter": {"name": "scryport-echo-adapter", "version": "0.1.0"},
                 "app": {"name": "scryport-echo", "version": "0.1.0"},
-                "methods": METHODS,
+                "methods": &METHODS[..6],
             })
         );
         assert!(m.get("error").is_none());
@@ -1063,6 +1246,7 @@ mod tests {
             protocol: 7,
             hidden: vec!["Scene.getNode".into(), "Renderer.waitFrames".into()],
             faults: vec![],
+            ext: false,
         };
         let mut rig = Rig::new(cfg);
         let m = rig.handshake();
@@ -1520,5 +1704,316 @@ mod tests {
         };
         assert_ne!(fd_flags & libc::FD_CLOEXEC, 0);
         assert_ne!(fl_flags & libc::O_NONBLOCK, 0);
+    }
+
+    // ---- the optional methods (doc/phase5.md §6) ------------------------------------------
+
+    /// A view with a small frame: 3x2 pixels, each pixel's four bytes are its index repeated.
+    struct FrameView {
+        inner: FakeView,
+        frame: Option<(u32, u32, Vec<u8>)>,
+    }
+
+    impl AppView for FrameView {
+        fn state(&self) -> Value {
+            self.inner.state()
+        }
+        fn nodes(&self) -> Vec<Node> {
+            self.inner.nodes()
+        }
+        fn frame(&self) -> Option<(u32, u32, Vec<u8>)> {
+            self.frame.clone()
+        }
+    }
+
+    fn pixels(w: u32, h: u32) -> Vec<u8> {
+        (0..w * h).flat_map(|i| [i as u8; 4]).collect()
+    }
+
+    fn ext_rig(faults: &[&str]) -> Rig {
+        Rig::new(Config {
+            ext: true,
+            faults: faults.iter().map(|f| parse_fault(f).unwrap()).collect(),
+            ..Config::default()
+        })
+    }
+
+    fn capture(rig: &mut Rig, view: &FrameView, params: Value) -> Value {
+        let id = rig.req("Renderer.captureFrame", params);
+        rig.adapter.poll(view);
+        let mut m = rig.msgs();
+        assert_eq!(m.len(), 1, "{m:?}");
+        let m = m.remove(0);
+        assert_eq!(m["id"], id);
+        m
+    }
+
+    fn frame_view(w: u32, h: u32) -> FrameView {
+        FrameView {
+            inner: FakeView {
+                nodes: sample(),
+                pad: 0,
+            },
+            frame: Some((w, h, pixels(w, h))),
+        }
+    }
+
+    #[test]
+    fn the_new_methods_are_listed_only_with_ext_and_in_the_spec_order() {
+        let methods = |cfg: Config| -> Vec<String> {
+            let mut rig = Rig::new(cfg);
+            rig.handshake()["result"]["methods"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_str().unwrap().to_string())
+                .collect()
+        };
+        assert_eq!(methods(Config::default()), &METHODS[..6]);
+        let ext = Config {
+            ext: true,
+            ..Config::default()
+        };
+        assert_eq!(methods(ext.clone()), METHODS);
+        assert_eq!(METHODS[6], "Renderer.captureFrame");
+        assert_eq!(METHODS[7], "Input.dispatchEvent");
+        let hidden = Config {
+            hidden: vec!["Input.dispatchEvent".into()],
+            ..ext
+        };
+        let listed = methods(hidden);
+        assert_eq!(listed.len(), 7);
+        assert!(!listed.iter().any(|m| m == "Input.dispatchEvent"));
+        assert!(parse_hidden("Renderer.captureFrame").is_ok());
+        assert!(parse_hidden("Input.dispatchEvent").is_ok());
+        // without ext, calling them is "method not found"
+        let mut rig = Rig::new(Config::default());
+        let m = rig.call("Input.dispatchEvent", json!({"events": []}));
+        assert_eq!(m["error"]["code"], ERR_METHOD_NOT_FOUND);
+        let m = rig.call("Renderer.captureFrame", json!({"path": "/nope"}));
+        assert_eq!(m["error"]["code"], ERR_METHOD_NOT_FOUND);
+    }
+
+    #[test]
+    fn the_frame_faults_parse() {
+        assert_eq!(
+            parse_fault("frame-short@1"),
+            Ok(Fault {
+                kind: FaultKind::FrameShort,
+                at: 1
+            })
+        );
+        assert_eq!(
+            parse_fault("frame-missing@3").unwrap().kind,
+            FaultKind::FrameMissing
+        );
+        assert!(parse_fault("frame-short@0").is_err());
+    }
+
+    #[test]
+    fn capture_frame_writes_the_exact_bytes_and_refuses_an_existing_file() {
+        let mut rig = ext_rig(&[]);
+        let view = frame_view(3, 2);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("1.rgba");
+        let m = capture(&mut rig, &view, json!({"path": path}));
+        assert_eq!(
+            m["result"],
+            json!({"frame": 1, "width": 3, "height": 2, "format": "rgba8"})
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), pixels(3, 2));
+        let mode = std::os::unix::fs::PermissionsExt::mode(
+            &std::fs::metadata(&path).unwrap().permissions(),
+        );
+        assert_eq!(mode & 0o777, 0o600);
+        // the file exists now: it is not overwritten, and not removed
+        let m = capture(&mut rig, &view, json!({"path": path}));
+        assert_eq!(m["error"]["code"], ERR_APP_FAILED);
+        assert!(
+            m["error"]["message"]
+                .as_str()
+                .unwrap()
+                .starts_with("the frame could not be written:")
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), pixels(3, 2));
+        // a symbolic link is not followed
+        let target = dir.path().join("target");
+        let link = dir.path().join("link.rgba");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let m = capture(&mut rig, &view, json!({"path": link}));
+        assert_eq!(m["error"]["code"], ERR_APP_FAILED);
+        assert!(!target.exists());
+        // a path in a directory that is missing
+        let m = capture(
+            &mut rig,
+            &view,
+            json!({"path": dir.path().join("no/such/dir.rgba")}),
+        );
+        assert_eq!(m["error"]["code"], ERR_APP_FAILED);
+    }
+
+    #[test]
+    fn capture_frame_parameter_and_size_errors() {
+        let mut rig = ext_rig(&[]);
+        let view = frame_view(3, 2);
+        for bad in [
+            json!({}),
+            json!({"path": 5}),
+            json!(null),
+            json!({"path": null}),
+        ] {
+            let m = capture(&mut rig, &view, bad.clone());
+            assert_eq!(m["error"]["code"], ERR_INVALID_PARAMS, "{bad}");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let none = FrameView {
+            frame: None,
+            ..frame_view(1, 1)
+        };
+        let m = capture(&mut rig, &none, json!({"path": dir.path().join("a")}));
+        assert_eq!(m["error"]["code"], ERR_APP_FAILED);
+        assert_eq!(
+            m["error"]["message"],
+            "the application failed to produce a frame"
+        );
+        let zero = FrameView {
+            frame: Some((0, 5, Vec::new())),
+            ..frame_view(1, 1)
+        };
+        let m = capture(&mut rig, &zero, json!({"path": dir.path().join("b")}));
+        assert_eq!(m["error"]["message"], "the frame size is invalid");
+        let huge = FrameView {
+            frame: Some((1 << 14, (1 << 12) + 1, Vec::new())),
+            ..frame_view(1, 1)
+        };
+        let m = capture(&mut rig, &huge, json!({"path": dir.path().join("c")}));
+        assert_eq!(m["error"]["message"], "the frame is too large");
+        assert!(!dir.path().join("b").exists() && !dir.path().join("c").exists());
+    }
+
+    #[test]
+    fn the_frame_faults_count_only_capture_requests() {
+        let mut rig = ext_rig(&["frame-short@2", "frame-missing@3"]);
+        let view = frame_view(3, 2);
+        rig.handshake();
+        rig.call("Runtime.getState", json!({})); // not a captureFrame request
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b, c, d) = (
+            dir.path().join("a"),
+            dir.path().join("b"),
+            dir.path().join("c"),
+            dir.path().join("d"),
+        );
+        // request 1: a good file
+        let m = capture(&mut rig, &view, json!({"path": a}));
+        assert!(m.get("error").is_none());
+        assert_eq!(std::fs::metadata(&a).unwrap().len(), 24);
+        // request 2: one byte short, and the result still reports the full size
+        let m = capture(&mut rig, &view, json!({"path": b}));
+        assert_eq!(m["result"]["width"], 3);
+        assert_eq!(m["result"]["height"], 2);
+        assert_eq!(std::fs::metadata(&b).unwrap().len(), 23);
+        // request 3: answered, no file
+        let m = capture(&mut rig, &view, json!({"path": c}));
+        assert_eq!(m["result"]["format"], "rgba8");
+        assert!(!c.exists());
+        // request 4: back to normal
+        capture(&mut rig, &view, json!({"path": d}));
+        assert_eq!(std::fs::metadata(&d).unwrap().len(), 24);
+    }
+
+    #[test]
+    fn a_frame_fault_does_not_hit_other_methods_with_the_same_number() {
+        // frame-short@1 would be the handshake if it counted every request
+        let mut rig = ext_rig(&["frame-short@1"]);
+        let m = rig.handshake();
+        assert!(m.get("result").is_some(), "{m}");
+        let m = rig.call("Runtime.getState", json!({}));
+        assert!(m.get("result").is_some(), "{m}");
+    }
+
+    fn dispatch(rig: &mut Rig, params: Value) -> (Value, Vec<Value>) {
+        let id = rig.req("Input.dispatchEvent", params);
+        let delivered = rig.adapter.poll(&rig.view);
+        let mut m = rig.msgs();
+        assert_eq!(m.len(), 1, "{m:?}");
+        let m = m.remove(0);
+        assert_eq!(m["id"], id);
+        (m, delivered)
+    }
+
+    #[test]
+    fn dispatch_event_delivers_the_events_in_order_through_poll() {
+        let mut rig = ext_rig(&[]);
+        let events = json!([
+            {"type": "pointer_move", "x": 1, "y": -2},
+            {"type": "pointer_down", "x": 3, "y": 4, "button": "left", "extra": true},
+            {"type": "pointer_up", "x": 3, "y": 4, "button": "right"},
+            {"type": "wheel", "x": 0, "y": 0, "dx": 0, "dy": -1},
+            {"type": "key_down", "key": "Return"},
+            {"type": "key_up", "key": "Return"},
+            {"type": "text", "text": "é"},
+        ]);
+        let (m, delivered) = dispatch(&mut rig, json!({"events": events}));
+        assert_eq!(m["result"], json!({"frame": 1, "events": 7}));
+        assert_eq!(Value::Array(delivered), events);
+        // delivered once
+        assert!(rig.adapter.poll(&rig.view).is_empty());
+    }
+
+    #[test]
+    fn dispatch_event_checks_every_event_before_delivering_any() {
+        let mut rig = ext_rig(&[]);
+        let ok = json!({"type": "pointer_move", "x": 1, "y": 1});
+        let sixty_five = Value::Array(vec![ok.clone(); 65]);
+        for (bad, needle) in [
+            (json!({}), "'events' must be an array"),
+            (json!({"events": "x"}), "'events' must be an array"),
+            (json!({"events": []}), "1 to 64"),
+            (json!({"events": sixty_five}), "1 to 64"),
+            (json!({"events": [ok, 3]}), "event 1: must be an object"),
+            (json!({"events": [ok, {"x": 1}]}), "event 1: 'type'"),
+            (
+                json!({"events": [{"type": "zoom"}]}),
+                "event 0: unknown type",
+            ),
+            (json!({"events": [{"type": "pointer_move", "x": 1}]}), "'y'"),
+            (
+                json!({"events": [{"type": "pointer_move", "x": 1.5, "y": 1}]}),
+                "'x'",
+            ),
+            (
+                json!({"events": [{"type": "pointer_move", "x": 2147483648_i64, "y": 1}]}),
+                "'x'",
+            ),
+            (
+                json!({"events": [{"type": "pointer_down", "x": 1, "y": 1, "button": "back"}]}),
+                "'button'",
+            ),
+            (
+                json!({"events": [{"type": "pointer_up", "x": 1, "y": 1}]}),
+                "'button'",
+            ),
+            (
+                json!({"events": [{"type": "wheel", "x": 1, "y": 1, "dx": 1}]}),
+                "'dy'",
+            ),
+            (json!({"events": [{"type": "key_down", "key": 5}]}), "'key'"),
+            (json!({"events": [{"type": "text"}]}), "'text'"),
+        ] {
+            let (m, delivered) = dispatch(&mut rig, bad.clone());
+            assert_eq!(m["error"]["code"], ERR_INVALID_PARAMS, "{bad}");
+            assert!(
+                m["error"]["message"].as_str().unwrap().contains(needle),
+                "{bad}: {m}"
+            );
+            assert!(delivered.is_empty(), "{bad}");
+        }
+        // a bad event after good ones delivers none of them
+        let (_, delivered) = dispatch(
+            &mut rig,
+            json!({"events": [{"type": "pointer_move", "x": 1, "y": 1}, {"type": "zoom"}]}),
+        );
+        assert!(delivered.is_empty());
     }
 }

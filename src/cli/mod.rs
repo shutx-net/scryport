@@ -1,6 +1,7 @@
 pub mod args;
 pub mod compare;
 pub mod error;
+pub mod events;
 pub mod inspect;
 pub mod launch;
 pub mod lifecycle;
@@ -275,6 +276,9 @@ fn dispatch(cli: &Cli, ctx: &Ctx) -> Result<Map<String, Value>, CliError> {
             // Nothing reaches the supervisor when the text has an unsupported character.
             crate::x11::keymap::validate_text(text)?;
             lifecycle::call_session(ctx, "type", json!({"text": text}))
+        }
+        Command::Dispatch { events } => {
+            lifecycle::call_session(ctx, "dispatch", json!({"events": events.0}))
         }
         Command::Supervisor { .. } => Err(CliError::internal("unexpected __supervisor command")),
         Command::Mcp => Err(CliError::internal("unexpected mcp command")),
