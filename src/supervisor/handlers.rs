@@ -1,5 +1,6 @@
 //! Request handlers served on the control socket.
 use super::adapter::{self, AdapterState, CloseReason};
+use super::logbuf::{self, Level, Subscription};
 use super::logs;
 use super::state::{Phase, Shared};
 use crate::cli::error::{CliError, ErrorCode};
@@ -34,6 +35,8 @@ pub fn handle(shared: &Shared, req: &Request) -> Value {
         "wait_stable" => wait_stable(shared, &req.args, req.timeout_ms),
         "wait_exit" => wait_exit(shared, req.timeout_ms),
         "wait_adapter" => wait_adapter(shared, req.timeout_ms),
+        "wait_log" => wait_log(shared, args, timeout_ms),
+        "inspect_log" => inspect_log(shared, args, timeout_ms),
         "inspect_state" => adapter_call(
             shared,
             "Runtime.getState",
@@ -676,6 +679,162 @@ fn wait_adapter(shared: &Shared, timeout_ms: u64) -> Result<Value, CliError> {
         )
         .hint("the application may not embed a Debug Adapter, or has not started it yet; increase --timeout")
         .details(json!({"timeout_ms": timeout_ms}))),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Log entries (doc/phase5.md §6.4, §7): inspect_log and wait_log read the supervisor's buffer
+// ---------------------------------------------------------------------------------------------
+
+/// The `--level` argument (default `debug`).
+fn level_arg(args: &Value) -> Result<Level, CliError> {
+    match opt_string_arg(args, "level")? {
+        None => Ok(Level::Debug),
+        Some(s) => Level::parse(s).ok_or_else(|| {
+            CliError::usage("argument 'level' must be one of debug, info, warn, error")
+        }),
+    }
+}
+
+/// The gate of `inspect log` and `wait log` (doc/phase5.md §7.3): the display, a failed
+/// subscription, and a subscription that was ever sent (then the buffer is readable whatever
+/// the state of the application and the adapter); otherwise the order of `inspect`: the
+/// application, then the adapter state and the method list.
+fn log_gate(shared: &Shared, timeout_ms: u64) -> Result<(), CliError> {
+    {
+        let g = shared.lock();
+        if g.phase == Phase::DisplayLost {
+            return Err(super::state::display_lost_error());
+        }
+        if let Subscription::Failed(error) = g.logbuf.subscription() {
+            let message = error
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("Log.subscribe failed");
+            return Err(CliError::new(
+                ErrorCode::AdapterError,
+                format!("the Debug Adapter returned an error: {message}"),
+            )
+            .details(error.clone()));
+        }
+        if g.logbuf.activated() {
+            return Ok(());
+        }
+    }
+    shared.require_running()?;
+    adapter::check_request_allowed(&shared.lock().adapter, "Log.subscribe")
+        .map_err(|f| adapter::failure_to_cli(f, shared, timeout_ms))
+}
+
+fn inspect_log(shared: &Shared, args: &Value, timeout_ms: u64) -> Result<Value, CliError> {
+    let since = opt_int_arg(args, "since", 0, u64::MAX)?.unwrap_or(0);
+    let level = level_arg(args)?;
+    let tail = opt_int_arg(args, "tail", 1, 10_000)?.unwrap_or(50);
+    log_gate(shared, timeout_ms)?;
+    let (query, subscribed, session) = {
+        let g = shared.lock();
+        let subscribed = matches!(
+            g.logbuf.subscription(),
+            Subscription::Active | Subscription::Requested
+        ) && g.adapter.state == AdapterState::Connected;
+        (
+            g.logbuf.query(since, level, tail as usize),
+            subscribed,
+            g.meta.name.clone(),
+        )
+    };
+    let entries: Vec<Value> = query.entries.iter().map(logbuf::Entry::to_json).collect();
+    Ok(json!({
+        "ok": true,
+        "session": session,
+        "entries": entries,
+        "last_seq": query.last_seq,
+        "missed": query.missed,
+        "truncated": query.truncated,
+        "subscribed": subscribed,
+    }))
+}
+
+/// `wait log`: the oldest entry after `since`, at or above `level`, that matches `match`;
+/// entries already buffered count. The matching runs on copies, outside the main lock, and
+/// only on the entries that arrived since the previous look. The buffered entries are looked at
+/// before any failure is reported.
+fn wait_log(shared: &Shared, args: &Value, timeout_ms: u64) -> Result<Value, CliError> {
+    let since = opt_int_arg(args, "since", 0, u64::MAX)?.unwrap_or(0);
+    let level = level_arg(args)?;
+    let re = opt_string_arg(args, "match")?
+        .map(regex::Regex::new)
+        .transpose()
+        .map_err(|e| CliError::usage(format!("invalid --match regex: {e}")))?;
+    log_gate(shared, timeout_ms)?;
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    let mut scanned = since;
+    let mut first = true;
+    loop {
+        let (batch, last_seq, phase, adapter, session) = {
+            let g = shared.lock();
+            (
+                g.logbuf.entries_after(scanned, level),
+                g.logbuf.last_seq(),
+                g.phase,
+                (g.adapter.state, g.adapter.reason),
+                g.meta.name.clone(),
+            )
+        };
+        let hit = logbuf::find_match(&batch, |m| re.as_ref().is_none_or(|r| r.is_match(m)));
+        if let Some(entry) = hit {
+            return Ok(json!({
+                "ok": true,
+                "session": session,
+                "entry": entry.to_json(),
+                "last_seq": last_seq,
+            }));
+        }
+        scanned = scanned.max(last_seq);
+        match phase {
+            Phase::Exited { exit_code, signal } => {
+                if first {
+                    // It was gone before the call: the usual error of a command that needs it.
+                    shared.require_running()?;
+                }
+                return Err(shared.app_exit_error(
+                    "the application exited while waiting for a log entry",
+                    exit_code,
+                    signal,
+                ));
+            }
+            Phase::DisplayLost => return Err(super::state::display_lost_error()),
+            Phase::Starting | Phase::Running => {}
+        }
+        first = false;
+        if adapter.0 != AdapterState::Connected {
+            // The connection ends before the main loop notices that the application exited.
+            return Err(match shared.wait_app_gone(adapter::APP_GONE_GRACE) {
+                Phase::Exited { exit_code, signal } => shared.app_exit_error(
+                    "the application exited while waiting for a log entry",
+                    exit_code,
+                    signal,
+                ),
+                Phase::DisplayLost => super::state::display_lost_error(),
+                Phase::Starting | Phase::Running => {
+                    adapter::not_connected_error(adapter.0, adapter.1)
+                }
+            });
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(CliError::new(
+                ErrorCode::Timeout,
+                format!("no matching log entry within {timeout_ms} ms"),
+            )
+            .hint("increase --timeout, or look at what the application logged with: scryport inspect log")
+            .details(json!({"timeout_ms": timeout_ms})));
+        }
+        drop(shared.wait_for(shared.lock(), deadline - now, |i| {
+            i.logbuf.last_seq() > scanned
+                || !matches!(i.phase, Phase::Starting | Phase::Running)
+                || i.adapter.state != AdapterState::Connected
+        }));
     }
 }
 

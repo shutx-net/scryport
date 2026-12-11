@@ -5,6 +5,7 @@
 //! from the main thread (see `process`).
 pub mod adapter;
 pub mod handlers;
+pub mod logbuf;
 pub mod logs;
 pub mod process;
 pub mod server;

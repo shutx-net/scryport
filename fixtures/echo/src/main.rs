@@ -6,6 +6,10 @@
 //! adapter hands out the frame of window 0 (the same pixels as `draw`) and the events of
 //! `Input.dispatchEvent`; a dispatched event is printed as `{"event":"dispatched",...}` and a
 //! `pointer_down` acts like a press of the X button on window 0, without the `button_press` line.
+//! It also logs through the adapter: `echo started`, one entry per X button press (`button_press
+//! <button> <x> <y>`), per X key press (`key_press 0x<keysym>`) and per dispatched event
+//! (`dispatched <type>`); `--adapter-log-burst N` logs N more debug entries (`burst <i>`) at
+//! start and `--adapter-log-rate N` logs N debug entries (`tick <frame> <i>`) every frame.
 mod adapter;
 
 use adapter::{AppView, Bounds, Node};
@@ -46,6 +50,10 @@ struct Opts {
     adapter_nodes: u32,
     /// `--adapter-odd-nodes`: nodes whose bounds a node-targeted input cannot use.
     adapter_odd_nodes: bool,
+    /// `--adapter-log-burst N`: N debug entries right after `echo started`.
+    adapter_log_burst: u32,
+    /// `--adapter-log-rate N`: N debug entries every frame.
+    adapter_log_rate: u32,
     /// An `--adapter-*` flag was given (they all require `--adapter`).
     adapter_flag: bool,
 }
@@ -85,6 +93,8 @@ fn parse_args() -> Opts {
         adapter_cfg: adapter::Config::default(),
         adapter_nodes: 0,
         adapter_odd_nodes: false,
+        adapter_log_burst: 0,
+        adapter_log_rate: 0,
         adapter_flag: false,
     };
     let mut args = std::env::args().skip(1);
@@ -142,6 +152,14 @@ fn parse_args() -> Opts {
                 o.adapter_flag = true;
                 o.adapter_odd_nodes = true;
             }
+            "--adapter-log-burst" => {
+                o.adapter_flag = true;
+                o.adapter_log_burst = num("--adapter-log-burst", value("--adapter-log-burst"));
+            }
+            "--adapter-log-rate" => {
+                o.adapter_flag = true;
+                o.adapter_log_rate = num("--adapter-log-rate", value("--adapter-log-rate"));
+            }
             "--adapter-ext" => {
                 o.adapter_flag = true;
                 o.adapter_cfg.ext = true;
@@ -192,6 +210,10 @@ struct App {
     /// Input events (key, button, motion) handled so far.
     event_count: u64,
     last_clicked_node: Option<String>,
+    /// Log entries (level, message) for the adapter, handed over before each poll; only filled
+    /// with `--adapter-ext`.
+    logs: Vec<(&'static str, String)>,
+    log_enabled: bool,
     keysyms: Vec<u32>,
     per_keycode: usize,
     min_keycode: u8,
@@ -359,6 +381,8 @@ impl App {
     /// before the marker moves, the click marker, a redraw, the event count and the
     /// `node_click` line), but prints no `button_press` line.
     fn handle_dispatched(&mut self, ev: &Value) -> Result<(), Box<dyn std::error::Error>> {
+        let kind = ev.get("type").and_then(Value::as_str).unwrap_or("?");
+        self.log("info", format!("dispatched {kind}"));
         let mut line = Map::new();
         line.insert("event".into(), json!("dispatched"));
         if let Some(fields) = ev.as_object() {
@@ -386,6 +410,13 @@ impl App {
             emit(json!({"event": "node_click", "id": id}));
         }
         Ok(())
+    }
+
+    /// Queue a log entry for the adapter (a no-op without `--adapter-ext`).
+    fn log(&mut self, level: &'static str, message: String) {
+        if self.log_enabled {
+            self.logs.push((level, message));
+        }
     }
 
     /// The node under a press at window coordinates: the marker (drawn on top) before the items.
@@ -566,6 +597,12 @@ impl App {
                 if let Some(i) = self.index_of(e.event) {
                     let win = self.wins[i].index;
                     self.event_count += 1;
+                    if press {
+                        self.log(
+                            "info",
+                            format!("button_press {} {} {}", e.detail, e.event_x, e.event_y),
+                        );
+                    }
                     let mut hit = None;
                     if press && (1..=3).contains(&e.detail) {
                         if i == 0 {
@@ -605,6 +642,9 @@ impl App {
                     self.event_count += 1;
                     let state = u16::from(e.state);
                     let sym = self.keysym(e.detail, state);
+                    if press {
+                        self.log("info", format!("key_press 0x{sym:x}"));
+                    }
                     let ch = (0x20..=0x7E)
                         .contains(&sym)
                         .then(|| char::from(sym as u8).to_string());
@@ -678,6 +718,8 @@ fn run(o: Opts) -> Result<(), Box<dyn std::error::Error>> {
         title: o.title.clone(),
         event_count: 0,
         last_clicked_node: None,
+        logs: Vec::new(),
+        log_enabled: o.adapter && o.adapter_cfg.ext,
         keysyms: map.keysyms,
         per_keycode: usize::from(map.keysyms_per_keycode),
         min_keycode: min,
@@ -711,8 +753,18 @@ fn run(o: Opts) -> Result<(), Box<dyn std::error::Error>> {
     } else {
         None
     };
+    if let Some(a) = adapter.as_mut()
+        && app.log_enabled
+    {
+        // The handshake happens in a later poll, so these are queued before the subscription.
+        a.log("info", "echo started");
+        for i in 0..o.adapter_log_burst {
+            a.log("debug", &format!("burst {i}"));
+        }
+    }
     let mut next_anim = Instant::now() + ANIM_PERIOD;
     let mut next_frame = Instant::now();
+    let mut loop_frame: u64 = 0;
     loop {
         while let Some(ev) = app.conn.poll_for_event()? {
             app.handle(ev)?;
@@ -730,6 +782,19 @@ fn run(o: Opts) -> Result<(), Box<dyn std::error::Error>> {
         }
         if o.adapter {
             // 16 ms frame loop: events, animation, then one adapter poll per frame
+            loop_frame += 1;
+            if let Some(a) = adapter.as_mut() {
+                for (level, message) in app.logs.drain(..) {
+                    a.log(level, &message);
+                }
+                for i in 0..o.adapter_log_rate {
+                    a.log("debug", &format!("tick {loop_frame} {i}"));
+                }
+            }
+            if adapter.is_none() {
+                // Started outside scryport: logs never pile up (doc/phase5.md §6.4).
+                app.logs.clear();
+            }
             let events = adapter.as_mut().map(|a| a.poll(&app)).unwrap_or_default();
             for ev in &events {
                 app.handle_dispatched(ev)?;

@@ -253,3 +253,29 @@ pub fn dispatched(h: &Harness) -> Vec<Value> {
         .filter(|e| e["event"] == "dispatched")
         .collect()
 }
+
+/// `inspect log` with extra arguments; asserts success and returns the JSON.
+pub fn inspect_log(h: &Harness, args: &[&str]) -> Value {
+    let mut full = vec!["inspect", "log"];
+    full.extend_from_slice(args);
+    let r = run(h, &full);
+    assert!(r.ok(), "{full:?} failed: {}", r.json);
+    r.json
+}
+
+/// The messages of the entries of an `inspect log` result, in order.
+pub fn messages(v: &Value) -> Vec<String> {
+    v["entries"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no entries in {v}"))
+        .iter()
+        .map(|e| e["message"].as_str().unwrap().to_string())
+        .collect()
+}
+
+/// `last_seq` of `inspect log`.
+pub fn last_seq(h: &Harness) -> u64 {
+    inspect_log(h, &["--tail", "1"])["last_seq"]
+        .as_u64()
+        .expect("last_seq")
+}

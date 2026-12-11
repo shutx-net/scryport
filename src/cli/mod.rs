@@ -202,6 +202,18 @@ fn dispatch(cli: &Cli, ctx: &Ctx) -> Result<Map<String, Value>, CliError> {
         Command::Wait {
             what: WaitCommand::Frames { count },
         } => inspect::wait_frames(ctx, *count),
+        Command::Wait {
+            what:
+                WaitCommand::Log {
+                    match_,
+                    since,
+                    level,
+                },
+        } => lifecycle::call_session(
+            ctx,
+            "wait_log",
+            json!({"match": match_, "since": since, "level": level.as_str()}),
+        ),
         Command::Inspect { what } => inspect::run(ctx, what),
         Command::Resize {
             width,
@@ -297,11 +309,22 @@ fn run_parsed(cli: Cli) -> Result<Map<String, Value>, CliError> {
     } else {
         session::resolve_name(cli.session.as_deref())?
     };
-    if let Command::Wait {
-        what: WaitCommand::Window { title: Some(t) },
-    } = &cli.command
-    {
-        regex::Regex::new(t).map_err(|e| CliError::usage(format!("invalid --title regex: {e}")))?;
+    match &cli.command {
+        Command::Wait {
+            what: WaitCommand::Window { title: Some(t) },
+        } => {
+            regex::Regex::new(t)
+                .map_err(|e| CliError::usage(format!("invalid --title regex: {e}")))?;
+        }
+        Command::Wait {
+            what: WaitCommand::Log {
+                match_: Some(m), ..
+            },
+        } => {
+            regex::Regex::new(m)
+                .map_err(|e| CliError::usage(format!("invalid --match regex: {e}")))?;
+        }
+        _ => {}
     }
     let ctx = Ctx {
         session: name,

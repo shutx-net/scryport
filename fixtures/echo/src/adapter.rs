@@ -40,11 +40,20 @@
 //!
 //! Other flags: `--adapter-protocol N` reports protocol N in the handshake, `--adapter-hide
 //! METHOD` leaves a method out of `methods` (calling it answers -32601; `Application.getInfo`
-//! cannot be hidden); `--adapter-ext` lists `Renderer.captureFrame` and `Input.dispatchEvent` as
-//! well (without it echo lists the six methods of Phase 2); `--adapter-nodes N` and
+//! cannot be hidden); `--adapter-ext` lists `Renderer.captureFrame`, `Input.dispatchEvent` and
+//! `Log.subscribe` as well (without it echo lists the six methods of Phase 2); `--adapter-nodes N` and
 //! `--adapter-odd-nodes` are handled by the application's scene. The frame of
 //! `Renderer.captureFrame` comes from [`AppView::frame`], and the events of
 //! `Input.dispatchEvent` are returned by [`Adapter::poll`], in order, for the application to act on.
+//!
+//! # Logs
+//!
+//! The application hands log entries to [`Adapter::log`]; they are queued whether or not
+//! `Log.subscribe` was received (doc/phase5.md §6.4). The queue holds 1,000 entries: an entry
+//! that does not fit is discarded and counted, and the count rides on the next entry that is
+//! queued as `dropped`. A message is cut to 65,536 bytes at a UTF-8 boundary plus U+2026. After
+//! the `Log.subscribe` response, each poll sends at most 256 queued entries as `Log.entryAdded`
+//! notifications, and none while 1 MiB or more of output is unsent.
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, VecDeque};
 use std::ffi::OsString;
@@ -58,7 +67,7 @@ use std::time::Instant;
 
 pub const PROTOCOL: u32 = 1;
 pub const ENV_SOCKET: &str = "SCRYPORT_DEBUG_SOCKET";
-pub const METHODS: [&str; 8] = [
+pub const METHODS: [&str; 9] = [
     "Application.getInfo",
     "Runtime.getState",
     "Scene.getTree",
@@ -67,9 +76,22 @@ pub const METHODS: [&str; 8] = [
     "Renderer.waitFrames",
     "Renderer.captureFrame",
     "Input.dispatchEvent",
+    "Log.subscribe",
 ];
 /// The methods of `METHODS` that are listed only with `--adapter-ext`.
-const EXT_METHODS: [&str; 2] = ["Renderer.captureFrame", "Input.dispatchEvent"];
+const EXT_METHODS: [&str; 3] = [
+    "Renderer.captureFrame",
+    "Input.dispatchEvent",
+    "Log.subscribe",
+];
+/// The log queue holds at most this many entries (doc/phase5.md §6.4).
+const MAX_LOG_QUEUE: usize = 1000;
+/// Log entries sent per poll at most.
+const MAX_LOGS_PER_POLL: usize = 256;
+/// No log entry is sent while this many bytes are unsent.
+const LOG_BACKLOG_LIMIT: usize = 1024 * 1024;
+/// Longest log message in bytes, before the ellipsis.
+const MAX_LOG_MESSAGE: usize = 65_536;
 /// The most pixels of a frame (doc/phase5.md §6.3).
 const MAX_FRAME_PIXELS: u64 = 1 << 26;
 /// The most events of one `Input.dispatchEvent` (doc/phase5.md §6.5).
@@ -481,6 +503,32 @@ pub struct Adapter {
     frame_requests: u64,
     /// Events of `Input.dispatchEvent` accepted and not yet returned by `poll`.
     delivered: Vec<Value>,
+    /// Log entries waiting to be sent (at most `MAX_LOG_QUEUE`).
+    log_queue: VecDeque<LogItem>,
+    /// Entries discarded since the last one that was queued.
+    log_dropped: u64,
+    /// `Log.subscribe` was answered.
+    log_subscribed: bool,
+}
+
+/// A queued log entry.
+struct LogItem {
+    frame: u64,
+    level: String,
+    message: String,
+    dropped: Option<u64>,
+}
+
+/// `message` cut to `MAX_LOG_MESSAGE` bytes at a character boundary, plus U+2026.
+fn cut_message(message: &str) -> String {
+    if message.len() <= MAX_LOG_MESSAGE {
+        return message.to_string();
+    }
+    let mut end = MAX_LOG_MESSAGE;
+    while !message.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}\u{2026}", &message[..end])
 }
 
 impl Adapter {
@@ -512,7 +560,55 @@ impl Adapter {
             oversizing: false,
             frame_requests: 0,
             delivered: Vec::new(),
+            log_queue: VecDeque::new(),
+            log_dropped: 0,
+            log_subscribed: false,
         })
+    }
+
+    /// Hand a log entry (`level` is debug, info, warn or error) to the adapter. Nothing happens
+    /// without `--adapter-ext`, when `Log.subscribe` is hidden or when the connection is gone.
+    pub fn log(&mut self, level: &str, message: &str) {
+        if self.sock.is_none() || !self.implements("Log.subscribe") {
+            return;
+        }
+        if self.log_queue.len() >= MAX_LOG_QUEUE {
+            self.log_dropped += 1;
+            return;
+        }
+        self.log_queue.push_back(LogItem {
+            frame: self.frame,
+            level: level.to_string(),
+            message: cut_message(message),
+            dropped: (self.log_dropped > 0).then_some(self.log_dropped),
+        });
+        self.log_dropped = 0;
+    }
+
+    /// Send queued entries as `Log.entryAdded` after the subscription was answered.
+    fn send_logs(&mut self) {
+        if !self.log_subscribed || self.backlog() >= LOG_BACKLOG_LIMIT {
+            return;
+        }
+        for _ in 0..MAX_LOGS_PER_POLL {
+            let Some(item) = self.log_queue.pop_front() else {
+                return;
+            };
+            let mut params = json!({
+                "frame": item.frame,
+                "level": item.level,
+                "message": item.message,
+            });
+            if let (Some(d), Some(o)) = (item.dropped, params.as_object_mut()) {
+                o.insert("dropped".into(), json!(d));
+            }
+            self.queue(&json!({"jsonrpc": "2.0", "method": "Log.entryAdded", "params": params}));
+        }
+    }
+
+    /// Bytes queued for the supervisor and not yet sent.
+    fn backlog(&self) -> usize {
+        self.wbuf.len() - self.wpos
     }
 
     /// Call once per frame. Reads requests, answers them (and the `waitFrames` requests that are
@@ -541,6 +637,7 @@ impl Adapter {
         self.read_available();
         self.process_lines(view);
         self.answer_due();
+        self.send_logs();
         self.flush();
         if self.oversizing {
             self.stream_oversize();
@@ -695,6 +792,11 @@ impl Adapter {
             "Renderer.getMetrics" => Ok(self.metrics()),
             "Renderer.captureFrame" => self.capture_frame(params, view),
             "Input.dispatchEvent" => self.dispatch_event(params),
+            "Log.subscribe" => {
+                params_object(params)?;
+                self.log_subscribed = true;
+                Ok(json!({"frame": self.frame}))
+            }
             _ => rpc_err(ERR_METHOD_NOT_FOUND, format!("method not found: {method}")),
         }
     }
@@ -902,7 +1004,7 @@ impl Adapter {
 
     #[cfg(test)]
     fn unsent(&self) -> usize {
-        self.wbuf.len() - self.wpos
+        self.backlog()
     }
 }
 
@@ -1777,12 +1879,13 @@ mod tests {
         assert_eq!(methods(ext.clone()), METHODS);
         assert_eq!(METHODS[6], "Renderer.captureFrame");
         assert_eq!(METHODS[7], "Input.dispatchEvent");
+        assert_eq!(METHODS[8], "Log.subscribe");
         let hidden = Config {
             hidden: vec!["Input.dispatchEvent".into()],
             ..ext
         };
         let listed = methods(hidden);
-        assert_eq!(listed.len(), 7);
+        assert_eq!(listed.len(), 8);
         assert!(!listed.iter().any(|m| m == "Input.dispatchEvent"));
         assert!(parse_hidden("Renderer.captureFrame").is_ok());
         assert!(parse_hidden("Input.dispatchEvent").is_ok());
@@ -2015,5 +2118,186 @@ mod tests {
             json!({"events": [{"type": "pointer_move", "x": 1, "y": 1}, {"type": "zoom"}]}),
         );
         assert!(delivered.is_empty());
+    }
+
+    // ---- logs (doc/phase5.md §6.4) ---------------------------------------------------------
+
+    /// The `Log.entryAdded` params of every notification in `msgs`.
+    fn entries(msgs: &[Value]) -> Vec<Value> {
+        msgs.iter()
+            .filter(|m| m["method"] == "Log.entryAdded")
+            .map(|m| m["params"].clone())
+            .collect()
+    }
+
+    /// Send `Log.subscribe`, poll once and return everything the adapter wrote (the response
+    /// first).
+    fn subscribe(rig: &mut Rig) -> Vec<Value> {
+        let id = rig.req("Log.subscribe", json!({}));
+        rig.poll();
+        let m = rig.msgs();
+        assert_eq!(m[0]["id"], id, "{m:?}");
+        assert_eq!(m[0]["result"], json!({"frame": rig.adapter.frame}));
+        m
+    }
+
+    #[test]
+    fn logs_queued_before_the_subscription_follow_its_response() {
+        let mut rig = ext_rig(&[]);
+        rig.adapter.log("info", "first");
+        rig.poll();
+        rig.adapter.log("warn", "second");
+        rig.poll();
+        assert!(
+            rig.msgs().is_empty(),
+            "nothing is sent before Log.subscribe"
+        );
+        let m = subscribe(&mut rig);
+        assert_eq!(m.len(), 3);
+        assert!(m[1].get("id").is_none() && m[1]["jsonrpc"] == "2.0");
+        let e = entries(&m);
+        assert_eq!(
+            e,
+            [
+                json!({"frame": 0, "level": "info", "message": "first"}),
+                json!({"frame": 1, "level": "warn", "message": "second"}),
+            ]
+        );
+        // idempotent; later logs are sent in the next poll
+        let m = subscribe(&mut rig);
+        assert_eq!(m.len(), 1);
+        rig.adapter.log("error", "third");
+        rig.poll();
+        let e = entries(&rig.msgs());
+        assert_eq!(e.len(), 1);
+        assert_eq!(e[0]["message"], "third");
+        assert_eq!(e[0]["frame"], rig.adapter.frame - 1);
+    }
+
+    #[test]
+    fn at_most_256_logs_go_out_per_poll() {
+        let mut rig = ext_rig(&[]);
+        for i in 0..600 {
+            rig.adapter.log("debug", &format!("m{i}"));
+        }
+        let m = subscribe(&mut rig);
+        assert_eq!(entries(&m).len(), 256);
+        rig.poll();
+        assert_eq!(entries(&rig.msgs()).len(), 256);
+        rig.poll();
+        let last = entries(&rig.msgs());
+        assert_eq!(last.len(), 88);
+        assert_eq!(last[87]["message"], "m599");
+        rig.poll();
+        assert!(rig.msgs().is_empty());
+    }
+
+    #[test]
+    fn the_queue_holds_1000_and_the_overflow_is_counted_on_the_next_queued_entry() {
+        let mut rig = ext_rig(&[]);
+        for i in 0..1002 {
+            rig.adapter.log("info", &format!("m{i}"));
+        }
+        assert_eq!(rig.adapter.log_queue.len(), 1000);
+        let mut got = entries(&subscribe(&mut rig));
+        for _ in 0..4 {
+            rig.poll();
+            got.extend(entries(&rig.msgs()));
+        }
+        assert_eq!(got.len(), 1000);
+        assert_eq!(got[999]["message"], "m999");
+        // nothing carries the count while no further log arrives
+        assert!(got.iter().all(|e| e.get("dropped").is_none()));
+        rig.poll();
+        assert!(rig.msgs().is_empty());
+        rig.adapter.log("info", "after");
+        rig.adapter.log("info", "after2");
+        rig.poll();
+        let e = entries(&rig.msgs());
+        assert_eq!(e[0]["message"], "after");
+        assert_eq!(e[0]["dropped"], 2);
+        assert!(e[1].get("dropped").is_none());
+    }
+
+    #[test]
+    fn long_messages_are_cut_at_a_character_boundary_and_get_an_ellipsis() {
+        let mut rig = ext_rig(&[]);
+        let ascii = "a".repeat(MAX_LOG_MESSAGE + 1);
+        let exact = "b".repeat(MAX_LOG_MESSAGE);
+        // 3 bytes each: 65,536 is inside the 21,846th character, so the cut is at 65,535
+        let wide = "\u{3042}".repeat(30_000);
+        for m in [&ascii, &exact, &wide] {
+            rig.adapter.log("info", m);
+        }
+        let e = entries(&subscribe(&mut rig));
+        let msg = |i: usize| e[i]["message"].as_str().unwrap().to_string();
+        assert_eq!(msg(0), format!("{}\u{2026}", "a".repeat(MAX_LOG_MESSAGE)));
+        assert_eq!(msg(1), exact);
+        let cut = msg(2);
+        assert_eq!(cut.len(), 65_535 + 3);
+        assert_eq!(cut, format!("{}\u{2026}", "\u{3042}".repeat(21_845)));
+    }
+
+    #[test]
+    fn nothing_is_logged_without_ext_or_when_the_method_is_hidden() {
+        let mut rig = Rig::new(Config::default());
+        rig.adapter.log("info", "ignored");
+        assert!(rig.adapter.log_queue.is_empty());
+        let m = rig.call("Log.subscribe", json!({}));
+        assert_eq!(m["error"]["code"], ERR_METHOD_NOT_FOUND);
+        let mut rig = Rig::new(Config {
+            ext: true,
+            hidden: vec!["Log.subscribe".into()],
+            ..Config::default()
+        });
+        rig.adapter.log("info", "ignored");
+        assert!(rig.adapter.log_queue.is_empty());
+        let m = rig.call("Log.subscribe", json!({}));
+        assert_eq!(m["error"]["code"], ERR_METHOD_NOT_FOUND);
+        // an adapter that lost its connection keeps nothing either
+        let mut rig = ext_rig(&[]);
+        rig.peer = None;
+        rig.adapter.close();
+        rig.adapter.log("info", "gone");
+        assert!(rig.adapter.log_queue.is_empty());
+    }
+
+    #[test]
+    fn logs_wait_while_a_megabyte_is_unsent() {
+        let mut rig = ext_rig(&[]);
+        let big = "x".repeat(60_000);
+        for _ in 0..60 {
+            rig.adapter.log("info", &big);
+        }
+        // The peer does not read: the output stacks up past the limit.
+        let id = rig.req("Log.subscribe", json!({}));
+        rig.poll();
+        assert!(
+            rig.adapter.unsent() >= LOG_BACKLOG_LIMIT,
+            "{}",
+            rig.adapter.unsent()
+        );
+        rig.adapter.log("info", "late");
+        let queued = rig.adapter.log_queue.len();
+        rig.poll();
+        assert_eq!(
+            rig.adapter.log_queue.len(),
+            queued,
+            "nothing moved while backed up"
+        );
+        // Reading frees the socket; then everything goes out, in order.
+        let mut m = Vec::new();
+        for _ in 0..200 {
+            m.extend(rig.msgs());
+            rig.poll();
+            if rig.adapter.log_queue.is_empty() && rig.adapter.unsent() == 0 {
+                break;
+            }
+        }
+        m.extend(rig.msgs());
+        assert_eq!(m[0]["id"], id);
+        let e = entries(&m);
+        assert_eq!(e.len(), 61);
+        assert_eq!(e[60]["message"], "late");
     }
 }

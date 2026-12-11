@@ -1,5 +1,5 @@
 //! The MCP tool catalogue and everything around it that needs no I/O server (doc/phase4.md
-//! §5.5-§5.7): the 28 tool definitions, the check of a call's arguments, the translation of the
+//! §5.5-§5.7): the 30 tool definitions, the check of a call's arguments, the translation of the
 //! arguments into the CLI's argument list, and the mapping of the CLI's output into a
 //! `tools/call` result.
 //!
@@ -165,7 +165,7 @@ const fn flag_str(name: &'static str, description: &'static str) -> Arg {
 }
 
 /// The tools in the order of doc/phase4.md §5.5, which is the order of `scryport --help`.
-static CATALOGUE: [Tool; 28] = [
+static CATALOGUE: [Tool; 30] = [
     Tool {
         name: "launch",
         title: "Launch application",
@@ -498,6 +498,32 @@ static CATALOGUE: [Tool; 28] = [
         )],
     },
     Tool {
+        name: "wait_log",
+        title: "Wait for log entry",
+        description: "Wait until the application sends a matching log entry through its Debug Adapter (not its stdout or stderr, see logs). Entries already received count. Pass since = last_seq from inspect_log to wait only for new entries. Same as `scryport wait log`.",
+        command: &["wait", "log"],
+        session: true,
+        read_only: true,
+        args: &[
+            flag_str(
+                "match",
+                "Regular expression matched against the message (default: any entry)",
+            ),
+            flag_int(
+                "since",
+                "since",
+                "Only entries with a seq greater than this (default: 0)",
+                0,
+            ),
+            Arg::new(
+                "level",
+                Kind::Enum(&["debug", "info", "warn", "error"]),
+                To::Flag("level"),
+                "Only entries at or above this level (default: debug)",
+            ),
+        ],
+    },
+    Tool {
         name: "inspect_state",
         title: "Inspect state",
         description: "Print the application-defined state through its Debug Adapter. Same as `scryport inspect state`.",
@@ -591,6 +617,34 @@ static CATALOGUE: [Tool; 28] = [
         ],
     },
     Tool {
+        name: "inspect_log",
+        title: "Inspect application log",
+        description: "Print the log entries the application sent through its Debug Adapter, numbered by seq (not its stdout or stderr, see logs). missed counts entries that were evicted from the buffer. Same as `scryport inspect log`.",
+        command: &["inspect", "log"],
+        session: true,
+        read_only: true,
+        args: &[
+            flag_int(
+                "since",
+                "since",
+                "Only entries with a seq greater than this (default: 0)",
+                0,
+            ),
+            Arg::new(
+                "level",
+                Kind::Enum(&["debug", "info", "warn", "error"]),
+                To::Flag("level"),
+                "Only entries at or above this level (default: debug)",
+            ),
+            flag_int(
+                "tail",
+                "tail",
+                "Return at most this many entries, the newest, 1 to 10000 (default: 50)",
+                1,
+            ),
+        ],
+    },
+    Tool {
         name: "compare",
         title: "Compare images",
         description: "Compare two PNG images. Same as `scryport compare EXPECTED ACTUAL`.",
@@ -664,7 +718,7 @@ static CATALOGUE: [Tool; 28] = [
     },
 ];
 
-/// The 28 tools in the order of `scryport --help` (doc/phase4.md §5.5, doc/phase5.md §10.1).
+/// The 30 tools in the order of `scryport --help` (doc/phase4.md §5.5, doc/phase5.md §10.1).
 #[cfg(test)]
 pub fn catalogue() -> &'static [Tool] {
     &CATALOGUE
@@ -1138,7 +1192,7 @@ pub fn call_result(out: &CliOutput, image: Option<Result<Vec<u8>, String>>) -> V
 mod tests {
     use super::*;
     use crate::cli::args::{
-        Button, Cli, Command, Direction, InspectCommand, Stream, WaitCommand, WindowId,
+        Button, Cli, Command, Direction, InspectCommand, LogLevel, Stream, WaitCommand, WindowId,
     };
     use crate::cli::error::ErrorCode;
     use clap::{CommandFactory, Parser};
@@ -1177,7 +1231,7 @@ mod tests {
 
     // ---- the catalogue ----------------------------------------------------------------------
 
-    const NAMES: [&str; 28] = [
+    const NAMES: [&str; 30] = [
         "launch",
         "status",
         "sessions",
@@ -1198,11 +1252,13 @@ mod tests {
         "wait_exit",
         "wait_adapter",
         "wait_frames",
+        "wait_log",
         "inspect_state",
         "inspect_tree",
         "inspect_node",
         "inspect_metrics",
         "inspect_frame",
+        "inspect_log",
         "compare",
         "test",
         "version",
@@ -1235,7 +1291,7 @@ mod tests {
             .collect();
         // Same commands, same order, each exactly once.
         assert_eq!(tools, leaves);
-        assert_eq!(leaves.len(), 28);
+        assert_eq!(leaves.len(), 30);
     }
 
     #[test]
@@ -1261,7 +1317,7 @@ mod tests {
     #[test]
     fn definitions_have_the_documented_shape() {
         let defs = definitions();
-        assert_eq!(defs.len(), 28);
+        assert_eq!(defs.len(), 30);
         let read_only = [
             "status",
             "sessions",
@@ -1272,8 +1328,10 @@ mod tests {
             "wait_exit",
             "wait_adapter",
             "wait_frames",
+            "wait_log",
             "inspect_node",
             "inspect_metrics",
+            "inspect_log",
             "version",
         ];
         for (def, name) in defs.iter().zip(NAMES) {
@@ -1308,7 +1366,7 @@ mod tests {
             assert_eq!(props["timeout_ms"]["type"], "integer", "{name}");
             assert_eq!(props["timeout_ms"]["minimum"], 0, "{name}");
         }
-        assert_eq!(read_only.len(), 12);
+        assert_eq!(read_only.len(), 14);
         let read_only_count = catalogue().iter().filter(|t| t.read_only).count();
         assert_eq!(read_only_count, read_only.len());
     }
@@ -1840,6 +1898,26 @@ mod tests {
                 },
             },
             Case {
+                tool: "wait_log",
+                args: json!({"match": "-a.*", "since": 12, "level": "warn"}),
+                argv: &["wait", "log", "--match=-a.*", "--since=12", "--level=warn"],
+                check: |cli| {
+                    let Command::Wait {
+                        what:
+                            WaitCommand::Log {
+                                match_,
+                                since,
+                                level,
+                            },
+                    } = &cli.command
+                    else {
+                        panic!("{cli:?}")
+                    };
+                    assert_eq!(match_.as_deref(), Some("-a.*"));
+                    assert_eq!((*since, *level), (12, LogLevel::Warn));
+                },
+            },
+            Case {
                 tool: "inspect_state",
                 args: json!({"pointer": "/a/b", "output": "o.json"}),
                 argv: &["inspect", "state", "--pointer=/a/b", "--output=o.json"],
@@ -1935,6 +2013,20 @@ mod tests {
                         panic!("{cli:?}")
                     };
                     assert_eq!(output, &Some(PathBuf::from("-f.png")));
+                },
+            },
+            Case {
+                tool: "inspect_log",
+                args: json!({"since": 3, "level": "error", "tail": 10}),
+                argv: &["inspect", "log", "--since=3", "--level=error", "--tail=10"],
+                check: |cli| {
+                    let Command::Inspect {
+                        what: InspectCommand::Log { since, level, tail },
+                    } = &cli.command
+                    else {
+                        panic!("{cli:?}")
+                    };
+                    assert_eq!((*since, *level, *tail), (3, LogLevel::Error, 10));
                 },
             },
             Case {

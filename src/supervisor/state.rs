@@ -1,5 +1,6 @@
 //! State shared between the supervisor's main thread and its connection threads.
 use super::adapter::{AdapterHandle, AdapterStatus};
+use super::logbuf::{Incoming, LogBuffer};
 use super::logs;
 use crate::cli::error::{CliError, ErrorCode};
 use crate::session::dir::SessionPaths;
@@ -61,6 +62,11 @@ pub struct Inner {
     pub shot_counter: u32,
     /// The Debug Adapter state machine (phase2 §4.1); every change notifies the condvar.
     pub adapter: AdapterStatus,
+    /// The application's log entries (doc/phase5.md §6.4). They live in `Inner`, so a push
+    /// wakes `wait log` through the same condvar as every other change, together with the phase
+    /// and the adapter state it also watches. A push is O(1) amortized and does no matching or
+    /// formatting under the lock; handlers copy what they need and work outside it.
+    pub logbuf: LogBuffer,
 }
 
 pub struct Shared {
@@ -94,6 +100,7 @@ impl Shared {
                 tracker_lost: false,
                 shot_counter: 1,
                 adapter: AdapterStatus::default(),
+                logbuf: LogBuffer::default(),
             }),
             cv: Condvar::new(),
             input: Mutex::new(()),
@@ -180,6 +187,36 @@ impl Shared {
     pub fn update_adapter(&self, f: impl FnOnce(&mut AdapterStatus)) {
         let mut g = self.lock();
         f(&mut g.adapter);
+        self.cv.notify_all();
+    }
+
+    /// Store one validated `Log.entryAdded` (called by the adapter thread) and wake waiters.
+    pub fn push_log(&self, entry: Incoming) {
+        let mut g = self.lock();
+        g.logbuf.push(entry, meta::now_ms());
+        self.cv.notify_all();
+    }
+
+    /// `Log.subscribe` was queued on a new connection (before the adapter is `connected`).
+    pub fn log_subscription_requested(&self) {
+        self.lock().logbuf.set_requested();
+        self.cv.notify_all();
+    }
+
+    pub fn log_subscription_active(&self) {
+        self.lock().logbuf.set_active();
+        self.cv.notify_all();
+    }
+
+    /// `Log.subscribe` failed with the JSON-RPC error object `error`.
+    pub fn log_subscription_failed(&self, error: Value) {
+        self.lock().logbuf.set_failed(error);
+        self.cv.notify_all();
+    }
+
+    /// The adapter connection ended; the buffered entries stay.
+    pub fn log_subscription_reset(&self) {
+        self.lock().logbuf.reset_subscription();
         self.cv.notify_all();
     }
 

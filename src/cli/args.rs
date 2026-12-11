@@ -31,6 +31,27 @@ pub enum Stream {
     Stderr,
 }
 
+/// A log level (doc/phase5.md §7.1): `--level` selects the entries at or above it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum LogLevel {
+    Debug,
+    Info,
+    Warn,
+    Error,
+}
+
+impl LogLevel {
+    /// The spelling `--level` takes, also used in the supervisor request.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            LogLevel::Debug => "debug",
+            LogLevel::Info => "info",
+            LogLevel::Warn => "warn",
+            LogLevel::Error => "error",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum Button {
     Left,
@@ -316,6 +337,19 @@ pub enum WaitCommand {
         #[arg(long, default_value_t = 3, value_parser = value_parser!(u32).range(1..=600))]
         count: u32,
     },
+    /// Wait for a log entry the application sent through its Debug Adapter (not its
+    /// stdout/stderr, see `logs`)
+    Log {
+        /// Regular expression matched against the message
+        #[arg(long = "match", value_name = "REGEX", allow_hyphen_values = true)]
+        match_: Option<String>,
+        /// Only entries with a number greater than this (use `last_seq` of `inspect log`)
+        #[arg(long, default_value_t = 0)]
+        since: u64,
+        /// Only entries at or above this level
+        #[arg(long, value_enum, default_value_t = LogLevel::Debug)]
+        level: LogLevel,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -363,6 +397,19 @@ pub enum InspectCommand {
         /// Write the PNG here (default: a file in the session's shots directory)
         #[arg(long, value_name = "PATH")]
         output: Option<PathBuf>,
+    },
+    /// Print the log entries the application sent through its Debug Adapter (not its
+    /// stdout/stderr, see `logs`)
+    Log {
+        /// Only entries with a number greater than this
+        #[arg(long, default_value_t = 0)]
+        since: u64,
+        /// Only entries at or above this level
+        #[arg(long, value_enum, default_value_t = LogLevel::Debug)]
+        level: LogLevel,
+        /// Return at most this many entries (the newest)
+        #[arg(long, default_value_t = 50, value_parser = value_parser!(u32).range(1..=10000))]
+        tail: u32,
     },
 }
 
@@ -1148,6 +1195,78 @@ mod tests {
                 "{bad}"
             );
         }
+    }
+
+    #[test]
+    fn wait_log_options_and_defaults() {
+        match cmd(&["wait", "log"]) {
+            Command::Wait {
+                what:
+                    WaitCommand::Log {
+                        match_,
+                        since,
+                        level,
+                    },
+            } => {
+                assert_eq!((match_, since, level), (None, 0, LogLevel::Debug));
+            }
+            c => panic!("{c:?}"),
+        }
+        match cmd(&[
+            "wait", "log", "--match", "-x", "--since", "7", "--level", "warn",
+        ]) {
+            Command::Wait {
+                what:
+                    WaitCommand::Log {
+                        match_,
+                        since,
+                        level,
+                    },
+            } => {
+                assert_eq!(match_.as_deref(), Some("-x"));
+                assert_eq!((since, level), (7, LogLevel::Warn));
+            }
+            c => panic!("{c:?}"),
+        }
+        assert_eq!(
+            kind(&["wait", "log", "--level", "trace"]),
+            ErrorKind::InvalidValue
+        );
+        assert_eq!(
+            kind(&["wait", "log", "--since", "-1"]),
+            ErrorKind::UnknownArgument
+        );
+        assert_eq!(kind(&["wait", "log", "x"]), ErrorKind::UnknownArgument);
+    }
+
+    #[test]
+    fn inspect_log_options_and_defaults() {
+        match cmd(&["inspect", "log"]) {
+            Command::Inspect {
+                what: InspectCommand::Log { since, level, tail },
+            } => assert_eq!((since, level, tail), (0, LogLevel::Debug, 50)),
+            c => panic!("{c:?}"),
+        }
+        match cmd(&[
+            "inspect", "log", "--since", "12", "--level", "error", "--tail", "10000",
+        ]) {
+            Command::Inspect {
+                what: InspectCommand::Log { since, level, tail },
+            } => assert_eq!((since, level, tail), (12, LogLevel::Error, 10000)),
+            c => panic!("{c:?}"),
+        }
+        for bad in ["0", "10001", "x"] {
+            assert_eq!(
+                kind(&["inspect", "log", "--tail", bad]),
+                ErrorKind::ValueValidation,
+                "{bad}"
+            );
+        }
+        assert_eq!(
+            kind(&["inspect", "log", "--level", "loud"]),
+            ErrorKind::InvalidValue
+        );
+        assert_eq!(kind(&["inspect", "log", "x"]), ErrorKind::UnknownArgument);
     }
 
     #[test]

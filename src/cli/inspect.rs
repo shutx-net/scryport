@@ -50,6 +50,11 @@ pub fn run(ctx: &Ctx, what: &InspectCommand) -> Result<Map<String, Value>, CliEr
             let out = output.as_deref().map(output_path).transpose()?;
             lifecycle::call_session(ctx, "inspect_frame", json!({"output": out}))
         }
+        InspectCommand::Log { since, level, tail } => lifecycle::call_session(
+            ctx,
+            "inspect_log",
+            json!({"since": since, "level": level.as_str(), "tail": tail}),
+        ),
     }
 }
 

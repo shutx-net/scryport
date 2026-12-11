@@ -29,8 +29,8 @@ const VERSIONS: [&str; 5] = [
     "2024-11-05",
 ];
 
-/// The 28 tools in the order of `scryport --help` (doc/phase4.md §5.5, doc/phase5.md §10.1).
-const TOOLS: [&str; 28] = [
+/// The 30 tools in the order of `scryport --help` (doc/phase4.md §5.5, doc/phase5.md §10.1).
+const TOOLS: [&str; 30] = [
     "launch",
     "status",
     "sessions",
@@ -51,11 +51,13 @@ const TOOLS: [&str; 28] = [
     "wait_exit",
     "wait_adapter",
     "wait_frames",
+    "wait_log",
     "inspect_state",
     "inspect_tree",
     "inspect_node",
     "inspect_metrics",
     "inspect_frame",
+    "inspect_log",
     "compare",
     "test",
     "version",
@@ -359,7 +361,7 @@ fn legacy_clients_use_initialize() {
     // no `_meta` any more; no modern fields in the results
     c.request(3, "tools/list", json!({}));
     let r = c.response(3, FAST);
-    assert_eq!(r["result"]["tools"].as_array().unwrap().len(), 28, "{r}");
+    assert_eq!(r["result"]["tools"].as_array().unwrap().len(), 30, "{r}");
     for key in ["resultType", "ttlMs", "cacheScope", "_meta"] {
         assert!(r["result"].get(key).is_none(), "{key} in {r}");
     }
@@ -610,7 +612,7 @@ fn a_cancelled_wait_gets_no_response_and_its_child_ends() {
             .as_array()
             .unwrap()
             .len(),
-        28
+        30
     );
 
     // an id that is in use is refused (and the running call is not touched)
@@ -703,7 +705,7 @@ fn a_cancelled_test_stops_its_session() {
             .as_array()
             .unwrap()
             .len(),
-        28
+        30
     );
     drop(c);
     w.assert_clean(&title);

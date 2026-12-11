@@ -173,11 +173,20 @@ fn check_run(argv: &[String]) -> Result<(), String> {
     if let Some(name) = disallowed_name(&cli.command) {
         return Err(format!("'{name}' cannot be used in a step"));
     }
-    if let Command::Wait {
-        what: WaitCommand::Window { title: Some(t) },
-    } = &cli.command
-    {
-        regex::Regex::new(t).map_err(|e| format!("invalid --title regex: {e}"))?;
+    match &cli.command {
+        Command::Wait {
+            what: WaitCommand::Window { title: Some(t) },
+        } => {
+            regex::Regex::new(t).map_err(|e| format!("invalid --title regex: {e}"))?;
+        }
+        Command::Wait {
+            what: WaitCommand::Log {
+                match_: Some(m), ..
+            },
+        } => {
+            regex::Regex::new(m).map_err(|e| format!("invalid --match regex: {e}"))?;
+        }
+        _ => {}
     }
     // What would otherwise fail at run time, after the session was started (doc/phase4.md §7.2).
     // Only syntax and the key name tables are checked: the X keymap is not consulted.
@@ -937,6 +946,7 @@ mod tests {
             json!(["--help"]),
             json!([]),
             json!(["wait", "window", "--title", "("]),
+            json!(["wait", "log", "--match", "("]),
         ] {
             assert_eq!(pointer_of(step(bad.clone())), "/steps/1/run", "{bad}");
         }
