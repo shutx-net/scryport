@@ -33,7 +33,8 @@
 //!
 //! Other flags: `--adapter-protocol N` reports protocol N in the handshake, `--adapter-hide
 //! METHOD` leaves a method out of `methods` (calling it answers -32601; `Application.getInfo`
-//! cannot be hidden) and `--adapter-nodes N` is handled by the application's scene.
+//! cannot be hidden); `--adapter-nodes N` and `--adapter-odd-nodes` are handled by the
+//! application's scene.
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, VecDeque};
 use std::ffi::OsString;
@@ -169,6 +170,8 @@ pub struct Node {
     pub label: Option<String>,
     pub visible: bool,
     pub bounds: Option<Bounds>,
+    /// Raw `bounds` JSON of a test node (it may be malformed); sent instead of `bounds`.
+    pub bounds_json: Option<Value>,
     pub props: Option<Value>,
 }
 
@@ -182,7 +185,9 @@ impl Node {
             m.insert("label".into(), json!(l));
         }
         m.insert("visible".into(), json!(self.visible));
-        if let Some(b) = &self.bounds {
+        if let Some(raw) = &self.bounds_json {
+            m.insert("bounds".into(), raw.clone());
+        } else if let Some(b) = &self.bounds {
             m.insert(
                 "bounds".into(),
                 json!({"x": b.x, "y": b.y, "width": b.width, "height": b.height}),
@@ -763,6 +768,7 @@ mod tests {
                 width: 3,
                 height: 4,
             }),
+            bounds_json: None,
             props: None,
         }
     }

@@ -66,6 +66,57 @@ pub fn run_without_session(rt: &Path, args: &[&str], envs: &[(&str, &str)]) -> R
     p4_support::run_without_session(rt, args, envs)
 }
 
+#[allow(
+    unused_imports,
+    reason = "each integration-test crate uses a different subset of the shared helpers"
+)]
+pub use crate::p2_support::{launch_echo_adapter, wait_adapter};
+
+/// The point `(x, y)` that `--node ID` inputs at, from `inspect node`'s `screen_bounds`:
+/// `(x + width / 2, y + height / 2)` with integer division (the nodes of `--adapter-nodes` have
+/// integer bounds). `h`'s adapter must be connected.
+pub fn node_screen_centre(h: &Harness, id: &str) -> (i64, i64) {
+    let r = run(h, &["inspect", "node", id]);
+    assert!(r.ok(), "inspect node {id} failed: {}", r.json);
+    let b = &r.json["node"]["screen_bounds"];
+    let n = |k: &str| {
+        b[k].as_i64()
+            .unwrap_or_else(|| panic!("screen_bounds.{k} of {id} is not an integer: {}", r.json))
+    };
+    (n("x") + n("width") / 2, n("y") + n("height") / 2)
+}
+
+/// The echo fixture's `button_press` events, in order.
+pub fn button_presses(h: &Harness) -> Vec<Value> {
+    h.echo_events()
+        .into_iter()
+        .filter(|e| e["event"] == "button_press")
+        .collect()
+}
+
+/// `launch --width 800 --height 600 -- scryport-c-fixture --title <title> <extra_fixture_args>`;
+/// asserts success and returns the launch result. The fixture's window is 640x480.
+pub fn launch_c_fixture(h: &Harness, extra_fixture_args: &[&str], title: &str) -> Run {
+    let program = p4_support::c_bin("scryport-c-fixture");
+    let mut args = vec![
+        "--timeout",
+        "30000",
+        "launch",
+        "--width",
+        "800",
+        "--height",
+        "600",
+        "--",
+        crate::common::path_str(&program),
+        "--title",
+        title,
+    ];
+    args.extend_from_slice(extra_fixture_args);
+    let r = run(h, &args);
+    assert!(r.ok(), "launch failed: {}", r.json);
+    r
+}
+
 fn drain(mut r: impl Read + Send + 'static) -> JoinHandle<String> {
     std::thread::spawn(move || {
         let mut s = String::new();

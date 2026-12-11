@@ -62,10 +62,10 @@ pub fn handle(shared: &Shared, req: &Request) -> Value {
             )
         }),
         "resize" => resize(shared, &req.args, req.timeout_ms),
-        "move" => move_cmd(shared, &req.args, deadline),
-        "click" => click(shared, &req.args, deadline),
+        "move" => move_cmd(shared, &req.args, timeout_ms, deadline),
+        "click" => click(shared, &req.args, timeout_ms, deadline),
         "drag" => drag(shared, &req.args, deadline),
-        "scroll" => scroll(shared, &req.args, deadline),
+        "scroll" => scroll(shared, &req.args, timeout_ms, deadline),
         "key" => key_cmd(shared, &req.args, deadline),
         "type" => type_cmd(shared, &req.args, deadline),
         other => Err(CliError::internal(format!("unknown command '{other}'"))),
@@ -526,8 +526,8 @@ fn frames_params(args: &Value) -> Result<Value, CliError> {
 /// `value + delta` for a JSON number; `None` when `value` is not one.
 fn shifted(value: Option<&Value>, delta: i32) -> Option<Value> {
     let v = value?;
-    match v.as_i64() {
-        Some(n) => Some(json!(n + i64::from(delta))),
+    match v.as_i64().and_then(|n| n.checked_add(i64::from(delta))) {
+        Some(n) => Some(json!(n)),
         None => v.as_f64().map(|f| json!(f + f64::from(delta))),
     }
 }
@@ -797,22 +797,206 @@ fn pos_json(x: i32, y: i32) -> Value {
     json!({"x": x, "y": y})
 }
 
-fn move_cmd(shared: &Shared, args: &Value, deadline: Instant) -> Result<Value, CliError> {
+/// The screen point and the `node` output of an input aimed at a scene node (doc/phase5.md
+/// §5.2 steps 3-7), from the `Scene.getNode` result `{frame, node}` and the main window's origin.
+///
+/// The point is `(floor(sx + w / 2), floor(sy + h / 2))` of the node's `screen_bounds`, computed
+/// in floating point, so fractional bounds work and integer bounds give the integer-division
+/// centre. A centre outside the `i32` range is saturated: it is then off the screen, and
+/// `resolve_point` reports it as `out_of_bounds` like any other off-screen centre.
+fn node_target(
+    id: &str,
+    result: &Value,
+    origin: Option<(i32, i32)>,
+) -> Result<(i32, i32, Value), CliError> {
+    let frame = result.get("frame").cloned().unwrap_or(Value::Null);
+    let invalid = |reason: &str, bounds: Option<&Value>| {
+        let mut d = json!({"node": id, "frame": frame, "reason": reason});
+        if let Some(b) = bounds {
+            d["bounds"] = b.clone();
+        }
+        d
+    };
+    let Some(node) = result.get("node").and_then(Value::as_object) else {
+        return Err(CliError::new(
+            ErrorCode::AdapterError,
+            "the Debug Adapter returned a result for Scene.getNode without a node",
+        )
+        .details(invalid("invalid_result", None)));
+    };
+    if node.get("visible") == Some(&Value::Bool(false)) {
+        return Err(CliError::new(
+            ErrorCode::OutOfBounds,
+            format!("node '{id}' is not visible"),
+        )
+        .hint("make the node visible (for example scroll it into view), then try again")
+        .details(invalid("not_visible", None)));
+    }
+    let Some(bounds) = node.get("bounds").filter(|b| !b.is_null()) else {
+        return Err(CliError::new(
+            ErrorCode::OutOfBounds,
+            format!("node '{id}' has no bounds"),
+        )
+        .hint("the application did not report a position for this node; pick another node, or click at coordinates")
+        .details(invalid("no_bounds", None)));
+    };
+    let number = |key: &str| {
+        bounds
+            .get(key)
+            .and_then(Value::as_f64)
+            .filter(|n| n.is_finite())
+    };
+    let (Some(x), Some(y), Some(w), Some(h)) =
+        (number("x"), number("y"), number("width"), number("height"))
+    else {
+        return Err(CliError::new(
+            ErrorCode::AdapterError,
+            format!("the bounds of node '{id}' are not numbers"),
+        )
+        .hint("see the node with: scryport inspect node ID")
+        .details(invalid("invalid_result", Some(bounds))));
+    };
+    if w <= 0.0 || h <= 0.0 {
+        return Err(CliError::new(
+            ErrorCode::OutOfBounds,
+            format!("node '{id}' has empty bounds"),
+        )
+        .hint("the node has no area to input at; pick another node")
+        .details(invalid("empty_bounds", Some(bounds))));
+    }
+    let Some((ox, oy)) = origin else {
+        return Err(
+            CliError::new(ErrorCode::WindowNotFound, "there is no main window")
+                .hint("list windows with: scryport windows")
+                .details(json!({"node": id, "frame": frame})),
+        );
+    };
+    let cx = (x + f64::from(ox) + w / 2.0).floor();
+    let cy = (y + f64::from(oy) + h / 2.0).floor();
+    let screen = screen_rect(bounds, origin);
+    // `as` saturates, which is what is wanted here.
+    Ok((
+        cx as i32,
+        cy as i32,
+        json!({"id": id, "frame": frame, "screen_bounds": screen}),
+    ))
+}
+
+/// Add `node` to the details of an error (an object, or none yet).
+fn with_node(mut e: CliError, id: &str) -> CliError {
+    match &mut e.details {
+        Some(Value::Object(d)) => {
+            d.insert("node".into(), json!(id));
+        }
+        other => *other = Some(json!({"node": id})),
+    }
+    e
+}
+
+/// Look the node `id` up with `Scene.getNode` and answer its centre as a checked screen point
+/// and the `node` output. The gates and the request are those of `inspect node` (phase2 §7.3);
+/// nothing is sent to the X server.
+fn resolve_node(
+    shared: &Shared,
+    x: &X,
+    id: &str,
+    timeout_ms: u64,
+    deadline: Instant,
+) -> Result<((i32, i32), Value), CliError> {
+    shared.require_running()?;
+    let handle = shared
+        .adapter
+        .get()
+        .ok_or_else(|| CliError::internal("the adapter is not running"))?;
+    let result = handle
+        .request("Scene.getNode", json!({"id": id}), deadline)
+        .map_err(|f| {
+            let e = adapter::failure_to_cli(f, shared, timeout_ms);
+            if e.code == ErrorCode::NodeNotFound {
+                with_node(e, id)
+            } else {
+                e
+            }
+        })?;
+    let origin = windows::main(shared).map(|w| (w.x, w.y));
+    let (cx, cy, node) = node_target(id, &result, origin)?;
+    let point = resolve_point(shared, x, None, cx, cy).map_err(|e| with_node(e, id))?;
+    Ok((point, node))
+}
+
+/// The `node` argument; the arguments in `excluded` must not come with it.
+fn node_arg<'a>(args: &'a Value, excluded: &[&str]) -> Result<Option<&'a str>, CliError> {
+    let Some(id) = opt_string_arg(args, "node")? else {
+        return Ok(None);
+    };
+    if let Some(k) = excluded
+        .iter()
+        .find(|k| args.get(**k).is_some_and(|v| !v.is_null()))
+    {
+        return Err(CliError::usage(format!(
+            "argument 'node' cannot be combined with '{k}'"
+        )));
+    }
+    Ok(Some(id))
+}
+
+/// Append `node` to a success object, after the existing keys.
+fn with_node_output(mut out: Value, node: Option<Value>) -> Value {
+    if let (Some(n), Some(o)) = (node, out.as_object_mut()) {
+        o.insert("node".into(), n);
+    }
+    out
+}
+
+fn move_cmd(
+    shared: &Shared,
+    args: &Value,
+    timeout_ms: u64,
+    deadline: Instant,
+) -> Result<Value, CliError> {
     shared.require_running()?;
     let (x, _) = input_ctx(shared)?;
-    let window = parse_window_arg(args)?;
-    let (px, py) = resolve_point(shared, &x, window, arg_i32(args, "x")?, arg_i32(args, "y")?)?;
+    let (px, py, node) = match node_arg(args, &["x", "y", "window"])? {
+        Some(id) => {
+            let ((px, py), node) = resolve_node(shared, &x, id, timeout_ms, deadline)?;
+            (px, py, Some(node))
+        }
+        None => {
+            let window = parse_window_arg(args)?;
+            let (px, py) =
+                resolve_point(shared, &x, window, arg_i32(args, "x")?, arg_i32(args, "y")?)?;
+            (px, py, None)
+        }
+    };
     let _l = lock_input(shared, deadline)?;
     input::motion(&x, px, py)?;
     input::sync(&x);
-    Ok(json!({"ok": true, "session": shared.lock().meta.name, "position": pos_json(px, py)}))
+    Ok(with_node_output(
+        json!({"ok": true, "session": shared.lock().meta.name, "position": pos_json(px, py)}),
+        node,
+    ))
 }
 
-fn click(shared: &Shared, args: &Value, deadline: Instant) -> Result<Value, CliError> {
+fn click(
+    shared: &Shared,
+    args: &Value,
+    timeout_ms: u64,
+    deadline: Instant,
+) -> Result<Value, CliError> {
     shared.require_running()?;
     let (x, _) = input_ctx(shared)?;
-    let window = parse_window_arg(args)?;
-    let (px, py) = resolve_point(shared, &x, window, arg_i32(args, "x")?, arg_i32(args, "y")?)?;
+    let (px, py, node) = match node_arg(args, &["x", "y", "window"])? {
+        Some(id) => {
+            let ((px, py), node) = resolve_node(shared, &x, id, timeout_ms, deadline)?;
+            (px, py, Some(node))
+        }
+        None => {
+            let window = parse_window_arg(args)?;
+            let (px, py) =
+                resolve_point(shared, &x, window, arg_i32(args, "x")?, arg_i32(args, "y")?)?;
+            (px, py, None)
+        }
+    };
     let button = arg_button(args)?;
     let count = arg_u64(args, "count", 1)?.max(1);
     let hold = Duration::from_millis(arg_u64(args, "hold_ms", 50)?);
@@ -829,13 +1013,16 @@ fn click(shared: &Shared, args: &Value, deadline: Instant) -> Result<Value, CliE
         g.button_up(button)?;
     }
     g.release_all();
-    Ok(json!({
-        "ok": true,
-        "session": shared.lock().meta.name,
-        "position": pos_json(px, py),
-        "button": args.get("button").and_then(Value::as_str).unwrap_or("left"),
-        "count": count,
-    }))
+    Ok(with_node_output(
+        json!({
+            "ok": true,
+            "session": shared.lock().meta.name,
+            "position": pos_json(px, py),
+            "button": args.get("button").and_then(Value::as_str).unwrap_or("left"),
+            "count": count,
+        }),
+        node,
+    ))
 }
 
 fn drag(shared: &Shared, args: &Value, deadline: Instant) -> Result<Value, CliError> {
@@ -890,9 +1077,15 @@ fn drag(shared: &Shared, args: &Value, deadline: Instant) -> Result<Value, CliEr
     }))
 }
 
-fn scroll(shared: &Shared, args: &Value, deadline: Instant) -> Result<Value, CliError> {
+fn scroll(
+    shared: &Shared,
+    args: &Value,
+    timeout_ms: u64,
+    deadline: Instant,
+) -> Result<Value, CliError> {
     shared.require_running()?;
     let (x, _) = input_ctx(shared)?;
+    let target = node_arg(args, &["at", "window"])?;
     let window = parse_window_arg(args)?;
     let direction = arg_str(args, "direction")?;
     let button = match direction {
@@ -903,9 +1096,15 @@ fn scroll(shared: &Shared, args: &Value, deadline: Instant) -> Result<Value, Cli
         other => return Err(CliError::usage(format!("unknown direction '{other}'"))),
     };
     let count = arg_u64(args, "count", 1)?.max(1);
-    let at = match args.get("at") {
-        None | Some(Value::Null) => None,
-        Some(p) => Some(resolve_point(
+    let mut node = None;
+    let at = match (target, args.get("at")) {
+        (Some(id), _) => {
+            let (point, n) = resolve_node(shared, &x, id, timeout_ms, deadline)?;
+            node = Some(n);
+            Some(point)
+        }
+        (None, None | Some(Value::Null)) => None,
+        (None, Some(p)) => Some(resolve_point(
             shared,
             &x,
             window,
@@ -928,13 +1127,16 @@ fn scroll(shared: &Shared, args: &Value, deadline: Instant) -> Result<Value, Cli
         g.pause(WHEEL_STEP)?;
     }
     g.release_all();
-    Ok(json!({
-        "ok": true,
-        "session": shared.lock().meta.name,
-        "direction": direction,
-        "count": count,
-        "position": at.map(|(px, py)| pos_json(px, py)),
-    }))
+    Ok(with_node_output(
+        json!({
+            "ok": true,
+            "session": shared.lock().meta.name,
+            "direction": direction,
+            "count": count,
+            "position": at.map(|(px, py)| pos_json(px, py)),
+        }),
+        node,
+    ))
 }
 
 fn key_cmd(shared: &Shared, args: &Value, deadline: Instant) -> Result<Value, CliError> {
@@ -1096,5 +1298,165 @@ mod tests {
         let before = state.clone();
         add_screen_bounds(&mut state, Some((10, 20)));
         assert_eq!(state, before);
+    }
+
+    fn node_result(node: Value) -> Value {
+        json!({"frame": 812, "node": node})
+    }
+
+    fn bounds(x: Value, y: Value, w: Value, h: Value) -> Value {
+        json!({"id": "n", "visible": true, "bounds": {"x": x, "y": y, "width": w, "height": h}})
+    }
+
+    fn target_error(node: Value, origin: Option<(i32, i32)>) -> CliError {
+        node_target("n", &node_result(node), origin).unwrap_err()
+    }
+
+    #[test]
+    fn node_target_is_the_floor_of_the_screen_bounds_centre() {
+        // Integer bounds plus the window origin: the integer-division centre.
+        let (x, y, node) = node_target(
+            "n",
+            &node_result(bounds(json!(10), json!(20), json!(21), json!(9))),
+            Some((100, 60)),
+        )
+        .unwrap();
+        assert_eq!((x, y), (110 + 10, 80 + 4));
+        assert_eq!(
+            node,
+            json!({"id": "n", "frame": 812,
+                   "screen_bounds": {"x": 110, "y": 80, "width": 21, "height": 9}})
+        );
+        // Fractional bounds: floor(10.5 + 10.5) = 21, floor(20.25 + 4.75) = 25.
+        let (x, y, node) = node_target(
+            "n",
+            &node_result(bounds(json!(10.5), json!(20.25), json!(21), json!(9.5))),
+            Some((0, 0)),
+        )
+        .unwrap();
+        assert_eq!((x, y), (21, 25));
+        assert_eq!(node["screen_bounds"]["x"], json!(10.5));
+        // A node that is visible by omission, and a negative origin.
+        let (x, y, _) = node_target(
+            "n",
+            &node_result(json!({"id": "n", "bounds": {"x": 0, "y": 0, "width": 4, "height": 4}})),
+            Some((-10, -20)),
+        )
+        .unwrap();
+        assert_eq!((x, y), (-8, -18));
+    }
+
+    #[test]
+    fn node_target_failures_have_the_codes_and_details_of_the_spec() {
+        let e = target_error(
+            json!({"id": "n", "visible": false, "bounds": {"x": 0, "y": 0, "width": 4, "height": 4}}),
+            Some((0, 0)),
+        );
+        assert_eq!(e.code, ErrorCode::OutOfBounds);
+        assert_eq!(
+            e.details,
+            Some(json!({"node": "n", "frame": 812, "reason": "not_visible"}))
+        );
+        for node in [json!({"id": "n"}), json!({"id": "n", "bounds": null})] {
+            let e = target_error(node, Some((0, 0)));
+            assert_eq!(e.code, ErrorCode::OutOfBounds);
+            assert_eq!(
+                e.details,
+                Some(json!({"node": "n", "frame": 812, "reason": "no_bounds"}))
+            );
+        }
+        for (w, h) in [(0, 10), (10, 0), (-1, 10), (10, -5)] {
+            let e = target_error(bounds(json!(1), json!(2), json!(w), json!(h)), Some((0, 0)));
+            assert_eq!(e.code, ErrorCode::OutOfBounds, "{w}x{h}");
+            let d = e.details.unwrap();
+            assert_eq!(d["reason"], "empty_bounds");
+            assert_eq!(
+                d["bounds"],
+                json!({"x": 1, "y": 2, "width": w, "height": h})
+            );
+            assert_eq!(
+                (d["node"].as_str(), d["frame"].as_i64()),
+                (Some("n"), Some(812))
+            );
+        }
+        // Not numbers: a string, a null, a missing member.
+        for node in [
+            bounds(json!("a"), json!(0), json!(10), json!(10)),
+            bounds(json!(0), json!(null), json!(10), json!(10)),
+            json!({"id": "n", "bounds": {"x": 0, "y": 0, "width": 4}}),
+            json!({"id": "n", "bounds": [1, 2, 3, 4]}),
+        ] {
+            let e = target_error(node, Some((0, 0)));
+            assert_eq!(e.code, ErrorCode::AdapterError);
+            let d = e.details.unwrap();
+            assert_eq!(d["reason"], "invalid_result");
+            assert!(d.get("bounds").is_some());
+        }
+        // The values are checked before the window: a bad value is reported even without one.
+        let e = target_error(bounds(json!("a"), json!(0), json!(10), json!(10)), None);
+        assert_eq!(e.code, ErrorCode::AdapterError);
+        // No main window.
+        let e = target_error(bounds(json!(0), json!(0), json!(10), json!(10)), None);
+        assert_eq!(e.code, ErrorCode::WindowNotFound);
+        assert_eq!(e.message, "there is no main window");
+        assert_eq!(e.details, Some(json!({"node": "n", "frame": 812})));
+        // A result without a node object is an invalid result.
+        let e = node_target("n", &json!({"frame": 1}), Some((0, 0))).unwrap_err();
+        assert_eq!(e.code, ErrorCode::AdapterError);
+    }
+
+    #[test]
+    fn node_target_saturates_a_centre_outside_the_i32_range() {
+        // The point is then off the screen, which `resolve_point` reports as out_of_bounds.
+        let (x, y, _) = node_target(
+            "n",
+            &node_result(bounds(json!(1e15), json!(-1e15), json!(10), json!(10))),
+            Some((0, 0)),
+        )
+        .unwrap();
+        assert_eq!((x, y), (i32::MAX, i32::MIN));
+        // An i64 near its limit does not overflow the screen-bounds shift.
+        let (x, _, node) = node_target(
+            "n",
+            &node_result(bounds(json!(i64::MAX), json!(0), json!(10), json!(10))),
+            Some((100, 0)),
+        )
+        .unwrap();
+        assert_eq!(x, i32::MAX);
+        assert!(node["screen_bounds"]["x"].is_number());
+    }
+
+    #[test]
+    fn with_node_adds_to_existing_or_missing_details() {
+        let e = with_node(CliError::usage("x"), "a");
+        assert_eq!(e.details, Some(json!({"node": "a"})));
+        let e = with_node(
+            CliError::new(ErrorCode::NodeNotFound, "m")
+                .details(json!({"code": -32001, "message": "m"})),
+            "a",
+        );
+        assert_eq!(
+            e.details,
+            Some(json!({"code": -32001, "message": "m", "node": "a"}))
+        );
+    }
+
+    #[test]
+    fn node_arg_excludes_coordinates() {
+        assert_eq!(node_arg(&json!({"x": 1}), &["x"]).unwrap(), None);
+        assert_eq!(
+            node_arg(&json!({"node": "a", "x": null}), &["x"]).unwrap(),
+            Some("a")
+        );
+        assert_eq!(
+            node_arg(&json!({"node": "a", "x": 1}), &["x"])
+                .unwrap_err()
+                .code,
+            ErrorCode::Usage
+        );
+        assert_eq!(
+            node_arg(&json!({"node": 3}), &["x"]).unwrap_err().code,
+            ErrorCode::Usage
+        );
     }
 }

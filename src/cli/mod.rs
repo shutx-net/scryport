@@ -211,14 +211,18 @@ fn dispatch(cli: &Cli, ctx: &Ctx) -> Result<Map<String, Value>, CliError> {
             "resize",
             json!({"width": width, "height": height, "window": window.map(|w| w.0)}),
         ),
-        Command::Move { x, y, window } => lifecycle::call_session(
+        Command::Move { x, y, node, window } => lifecycle::call_session(
             ctx,
             "move",
-            json!({"x": x, "y": y, "window": window.map(|w| w.0)}),
+            match node {
+                Some(id) => json!({"node": id}),
+                None => json!({"x": x, "y": y, "window": window.map(|w| w.0)}),
+            },
         ),
         Command::Click {
             x,
             y,
+            node,
             button,
             count,
             hold_ms,
@@ -226,8 +230,12 @@ fn dispatch(cli: &Cli, ctx: &Ctx) -> Result<Map<String, Value>, CliError> {
         } => lifecycle::call_session(
             ctx,
             "click",
-            json!({"x": x, "y": y, "button": value_name(button), "count": count,
-                   "hold_ms": hold_ms, "window": window.map(|w| w.0)}),
+            match node {
+                Some(id) => json!({"node": id, "button": value_name(button), "count": count,
+                                   "hold_ms": hold_ms}),
+                None => json!({"x": x, "y": y, "button": value_name(button), "count": count,
+                               "hold_ms": hold_ms, "window": window.map(|w| w.0)}),
+            },
         ),
         Command::Drag {
             x1,
@@ -247,13 +255,18 @@ fn dispatch(cli: &Cli, ctx: &Ctx) -> Result<Map<String, Value>, CliError> {
             direction,
             count,
             at,
+            node,
             window,
         } => lifecycle::call_session(
             ctx,
             "scroll",
-            json!({"direction": value_name(direction), "count": count,
-                   "at": at.map(|p| json!({"x": p.x, "y": p.y})),
-                   "window": window.map(|w| w.0)}),
+            match node {
+                Some(id) => json!({"direction": value_name(direction), "count": count,
+                                   "node": id}),
+                None => json!({"direction": value_name(direction), "count": count,
+                               "at": at.map(|p| json!({"x": p.x, "y": p.y})),
+                               "window": window.map(|w| w.0)}),
+            },
         ),
         Command::Key { combo, hold_ms } => {
             lifecycle::call_session(ctx, "key", json!({"combo": combo, "hold_ms": hold_ms}))

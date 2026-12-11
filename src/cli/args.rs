@@ -144,16 +144,26 @@ pub enum Command {
     /// Move the pointer
     #[command(allow_negative_numbers = true)]
     Move {
-        x: i32,
-        y: i32,
+        #[arg(required_unless_present = "node")]
+        x: Option<i32>,
+        #[arg(required_unless_present = "node")]
+        y: Option<i32>,
+        /// Debug Adapter scene node: act at the centre of its screen_bounds
+        #[arg(long, allow_hyphen_values = true, conflicts_with_all = ["x", "y", "window"])]
+        node: Option<String>,
         #[arg(long, value_parser = parse_window_id)]
         window: Option<WindowId>,
     },
     /// Click
     #[command(allow_negative_numbers = true)]
     Click {
-        x: i32,
-        y: i32,
+        #[arg(required_unless_present = "node")]
+        x: Option<i32>,
+        #[arg(required_unless_present = "node")]
+        y: Option<i32>,
+        /// Debug Adapter scene node: act at the centre of its screen_bounds
+        #[arg(long, allow_hyphen_values = true, conflicts_with_all = ["x", "y", "window"])]
+        node: Option<String>,
         #[arg(long, value_enum, default_value_t = Button::Left)]
         button: Button,
         #[arg(long, default_value_t = 1, value_parser = value_parser!(u32).range(1..))]
@@ -187,6 +197,9 @@ pub enum Command {
         /// Pointer position as X,Y
         #[arg(long, value_parser = parse_point, allow_hyphen_values = true)]
         at: Option<Point>,
+        /// Debug Adapter scene node: scroll at the centre of its screen_bounds
+        #[arg(long, allow_hyphen_values = true, conflicts_with_all = ["at", "window"])]
+        node: Option<String>,
         #[arg(long, value_parser = parse_window_id)]
         window: Option<WindowId>,
     },
@@ -526,16 +539,18 @@ mod tests {
         assert!(matches!(
             cmd(&["move", "-5", "-10", "--window", "0x400001"]),
             Command::Move {
-                x: -5,
-                y: -10,
+                x: Some(-5),
+                y: Some(-10),
+                node: None,
                 window: Some(WindowId(0x400001))
             }
         ));
         assert!(matches!(
             cmd(&["click", "-1", "2"]),
             Command::Click {
-                x: -1,
-                y: 2,
+                x: Some(-1),
+                y: Some(2),
+                node: None,
                 button: Button::Left,
                 count: 1,
                 hold_ms: 50,
@@ -624,6 +639,86 @@ mod tests {
             ErrorKind::ValueValidation
         );
         assert_eq!(kind(&["scroll", "sideways"]), ErrorKind::InvalidValue);
+    }
+
+    #[test]
+    fn node_targets() {
+        assert!(matches!(
+            cmd(&["move", "--node", "a"]),
+            Command::Move {
+                x: None,
+                y: None,
+                node: Some(n),
+                window: None
+            } if n == "a"
+        ));
+        assert!(matches!(
+            cmd(&["click", "--node", "box-1", "--button", "right", "--count", "2"]),
+            Command::Click {
+                x: None,
+                y: None,
+                node: Some(n),
+                button: Button::Right,
+                count: 2,
+                ..
+            } if n == "box-1"
+        ));
+        assert!(matches!(
+            cmd(&["scroll", "down", "--node", "n", "--count", "3"]),
+            Command::Scroll {
+                direction: Direction::Down,
+                count: 3,
+                at: None,
+                node: Some(n),
+                window: None
+            } if n == "n"
+        ));
+        // A node id may start with '-'.
+        assert!(matches!(
+            cmd(&["click", "--node", "-x"]),
+            Command::Click { node: Some(n), .. } if n == "-x"
+        ));
+        assert!(matches!(
+            cmd(&["move", "--node=-x"]),
+            Command::Move { node: Some(n), .. } if n == "-x"
+        ));
+        // The old forms have no node.
+        assert!(matches!(
+            cmd(&["move", "1", "2"]),
+            Command::Move {
+                x: Some(1),
+                y: Some(2),
+                node: None,
+                ..
+            }
+        ));
+        assert!(matches!(
+            cmd(&["scroll", "up"]),
+            Command::Scroll { node: None, .. }
+        ));
+    }
+
+    #[test]
+    fn node_target_combinations_are_usage_errors() {
+        for args in [
+            &["move", "--node", "a", "1", "2"][..],
+            &["move", "--node", "a", "1"],
+            &["move", "--node", "a", "--window", "0x1"],
+            &["click", "--node", "a", "1", "2"],
+            &["click", "--node", "a", "--window", "0x1"],
+            &["scroll", "down", "--node", "a", "--at", "1,2"],
+            &["scroll", "down", "--node", "a", "--window", "0x1"],
+        ] {
+            assert_eq!(kind(args), ErrorKind::ArgumentConflict, "{args:?}");
+        }
+        for args in [&["move"][..], &["move", "5"], &["click"], &["click", "5"]] {
+            assert_eq!(kind(args), ErrorKind::MissingRequiredArgument, "{args:?}");
+        }
+        // `--node` is not an option of drag.
+        assert_eq!(
+            kind(&["drag", "1", "2", "3", "4", "--node", "a"]),
+            ErrorKind::UnknownArgument
+        );
     }
 
     #[test]

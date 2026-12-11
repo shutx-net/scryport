@@ -119,6 +119,13 @@ const WINDOW: Arg = Arg::new(
     "Window ID, 0x-prefixed hex or decimal (see windows)",
 );
 
+const NODE: Arg = Arg::new(
+    "node",
+    Kind::Str,
+    To::Flag("node"),
+    "ID of a Debug Adapter scene node (see inspect_tree): act at the centre of its screen_bounds. Not with x, y, at or window",
+);
+
 const BUTTON: Arg = Arg::new(
     "button",
     Kind::Enum(&["left", "middle", "right"]),
@@ -135,6 +142,10 @@ const MASK: Arg = Arg::new(
 
 const fn pos_int(name: &'static str, description: &'static str) -> Arg {
     Arg::new(name, Kind::Int, To::Positional, description).required()
+}
+
+const fn opt_int(name: &'static str, description: &'static str) -> Arg {
+    Arg::new(name, Kind::Int, To::Positional, description)
 }
 
 const fn flag_int(
@@ -288,26 +299,28 @@ static CATALOGUE: [Tool; 26] = [
     Tool {
         name: "move",
         title: "Move pointer",
-        description: "Move the pointer to screen coordinates, or to coordinates relative to the window when window is given. Same as `scryport move X Y`.",
+        description: "Move the pointer to screen coordinates x, y (relative to the window when window is given), or to the centre of the Debug Adapter scene node `node` (its screen_bounds), in which case x, y and window are not used. Same as `scryport move X Y` or `scryport move --node ID`.",
         command: &["move"],
         session: true,
         read_only: false,
         args: &[
-            pos_int("x", "X coordinate in pixels"),
-            pos_int("y", "Y coordinate in pixels"),
+            opt_int("x", "X coordinate in pixels (with y; not with node)"),
+            opt_int("y", "Y coordinate in pixels (with x; not with node)"),
+            NODE,
             WINDOW,
         ],
     },
     Tool {
         name: "click",
         title: "Click",
-        description: "Click at screen coordinates, or at coordinates relative to the window when window is given. To click a node found by inspect_tree, use the centre of its screen_bounds without window. Same as `scryport click X Y`.",
+        description: "Click at screen coordinates x, y (relative to the window when window is given), or at the centre of the Debug Adapter scene node `node` (its screen_bounds, as found by inspect_tree), in which case x, y and window are not used. Same as `scryport click X Y` or `scryport click --node ID`.",
         command: &["click"],
         session: true,
         read_only: false,
         args: &[
-            pos_int("x", "X coordinate in pixels"),
-            pos_int("y", "Y coordinate in pixels"),
+            opt_int("x", "X coordinate in pixels (with y; not with node)"),
+            opt_int("y", "Y coordinate in pixels (with x; not with node)"),
+            NODE,
             BUTTON,
             flag_int("count", "count", "Number of clicks (default: 1)", 1),
             flag_int(
@@ -344,7 +357,7 @@ static CATALOGUE: [Tool; 26] = [
     Tool {
         name: "scroll",
         title: "Scroll",
-        description: "Scroll the wheel. Same as `scryport scroll DIRECTION`.",
+        description: "Scroll the wheel, at the pointer's position, at `at`, or at the centre of the Debug Adapter scene node `node` (its screen_bounds), in which case at and window are not used. Same as `scryport scroll DIRECTION [--node ID]`.",
         command: &["scroll"],
         session: true,
         read_only: false,
@@ -363,6 +376,7 @@ static CATALOGUE: [Tool; 26] = [
                 To::Flag("at"),
                 "Pointer position {x, y} to scroll at, in screen coordinates (relative to the window when window is given)",
             ),
+            NODE,
             WINDOW,
         ],
     },
@@ -876,6 +890,18 @@ pub fn invocation(tool: &Tool, args: &Map<String, Value>) -> Result<Invocation, 
         }
     }
 
+    // `x` and `y` are positionals that follow each other, so a lone `y` would be read as `x`.
+    if matches!(tool.name, "move" | "click") {
+        for (given, missing) in [("x", "y"), ("y", "x")] {
+            if args.contains_key(given) && !args.contains_key(missing) {
+                return Err(bad_argument(
+                    missing,
+                    format!("missing required argument '{missing}'"),
+                ));
+            }
+        }
+    }
+
     let mut argv = Vec::new();
     let mut options = Vec::new();
     let mut positionals = Vec::new();
@@ -1257,7 +1283,11 @@ mod tests {
         assert!(launch["properties"]["env"].get("minItems").is_none());
 
         let click = schema("click");
-        assert_eq!(click["required"], json!(["x", "y"]));
+        assert_eq!(click["required"], json!([]));
+        assert_eq!(click["properties"]["x"]["type"], "integer");
+        assert_eq!(click["properties"]["node"]["type"], "string");
+        assert_eq!(schema("move")["required"], json!([]));
+        assert_eq!(schema("move")["properties"]["node"]["type"], "string");
         assert_eq!(
             click["properties"]["button"]["enum"],
             json!(["left", "middle", "right"])
@@ -1266,6 +1296,7 @@ mod tests {
 
         let scroll = schema("scroll");
         assert_eq!(scroll["required"], json!(["direction"]));
+        assert_eq!(scroll["properties"]["node"]["type"], "string");
         assert_eq!(
             scroll["properties"]["direction"]["enum"],
             json!(["up", "down", "left", "right"])
@@ -1485,8 +1516,9 @@ mod tests {
                     assert!(matches!(
                         cli.command,
                         Command::Move {
-                            x: -5,
-                            y: -10,
+                            x: Some(-5),
+                            y: Some(-10),
+                            node: None,
                             window: Some(WindowId(1))
                         }
                     ));
@@ -1520,8 +1552,9 @@ mod tests {
                     assert!(matches!(
                         cli.command,
                         Command::Click {
-                            x: -5,
-                            y: 10,
+                            x: Some(-5),
+                            y: Some(10),
+                            node: None,
                             button: Button::Right,
                             count: 2,
                             hold_ms: 50,
@@ -1588,6 +1621,7 @@ mod tests {
                         direction,
                         count,
                         at,
+                        node,
                         window,
                     } = &cli.command
                     else {
@@ -1596,6 +1630,7 @@ mod tests {
                     assert_eq!((*direction, *count), (Direction::Down, 3));
                     let at = at.unwrap();
                     assert_eq!((at.x, at.y), (-1, 2));
+                    assert_eq!(node, &None);
                     assert_eq!(window, &Some(WindowId(2)));
                 },
             },
@@ -1897,6 +1932,82 @@ mod tests {
     }
 
     #[test]
+    fn node_arguments_translate_and_parse_back_through_clap() {
+        // A node id is one `--node=<id>` word, so an id that starts with '-' stays a value.
+        let a = argv("move", json!({"node": "-box"}));
+        assert_eq!(a, ["move", "--node=-box"]);
+        let Command::Move { x, y, node, window } = parse_cli(&a).command else {
+            panic!("{a:?}")
+        };
+        assert_eq!((x, y, window), (None, None, None));
+        assert_eq!(node.as_deref(), Some("-box"));
+
+        let a = argv(
+            "click",
+            json!({"node": "box-1", "button": "middle", "session": "s"}),
+        );
+        assert_eq!(
+            a,
+            ["--session=s", "click", "--node=box-1", "--button=middle"]
+        );
+        let Command::Click {
+            x,
+            y,
+            node,
+            button,
+            window,
+            ..
+        } = parse_cli(&a).command
+        else {
+            panic!("{a:?}")
+        };
+        assert_eq!((x, y, window), (None, None, None));
+        assert_eq!(node.as_deref(), Some("box-1"));
+        assert_eq!(button, Button::Middle);
+
+        let a = argv("scroll", json!({"direction": "up", "node": "-item"}));
+        assert_eq!(a, ["scroll", "--node=-item", "--", "up"]);
+        let Command::Scroll {
+            direction,
+            at,
+            node,
+            window,
+            ..
+        } = parse_cli(&a).command
+        else {
+            panic!("{a:?}")
+        };
+        assert_eq!(direction, Direction::Up);
+        assert!(at.is_none() && window.is_none());
+        assert_eq!(node.as_deref(), Some("-item"));
+    }
+
+    #[test]
+    fn a_node_with_coordinates_is_left_to_the_cli() {
+        // The combination is the CLI's usage error, not the catalogue's.
+        for (tool, args) in [
+            ("click", json!({"node": "a", "x": 1, "y": 2})),
+            (
+                "move",
+                json!({"node": "a", "window": "0x1", "x": 1, "y": 2}),
+            ),
+            (
+                "scroll",
+                json!({"direction": "up", "node": "a", "at": {"x": 1, "y": 2}}),
+            ),
+        ] {
+            let inv = invocation(find(tool).unwrap(), &obj(args)).unwrap();
+            let e = Cli::try_parse_from(std::iter::once("scryport".to_string()).chain(inv.argv))
+                .unwrap_err();
+            assert_eq!(e.kind(), clap::error::ErrorKind::ArgumentConflict, "{tool}");
+        }
+        // Neither node nor coordinates: the CLI reports the missing arguments.
+        let a = argv("click", json!({}));
+        assert_eq!(a, ["click"]);
+        assert!(Cli::try_parse_from(["scryport", "click"]).is_err());
+    }
+
+    #[test]
     fn the_example_of_the_spec() {
         assert_eq!(
             argv(
@@ -2042,7 +2153,9 @@ mod tests {
     #[test]
     fn missing_required_arguments_are_usage_errors() {
         assert_argument_error("click", json!({"x": 1}), "y");
-        assert_argument_error("click", json!({}), "x");
+        assert_argument_error("click", json!({"y": 5}), "x");
+        assert_argument_error("move", json!({"y": 5}), "x");
+        assert_argument_error("move", json!({"x": 5, "session": "s"}), "y");
         assert_argument_error("launch", json!({}), "command");
         assert_argument_error("type", json!({"session": "s"}), "text");
         assert_argument_error("key", json!({}), "combo");

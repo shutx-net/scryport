@@ -38,6 +38,8 @@ struct Opts {
     adapter: bool,
     adapter_cfg: adapter::Config,
     adapter_nodes: u32,
+    /// `--adapter-odd-nodes`: nodes whose bounds a node-targeted input cannot use.
+    adapter_odd_nodes: bool,
     /// An `--adapter-*` flag was given (they all require `--adapter`).
     adapter_flag: bool,
 }
@@ -76,6 +78,7 @@ fn parse_args() -> Opts {
         adapter: false,
         adapter_cfg: adapter::Config::default(),
         adapter_nodes: 0,
+        adapter_odd_nodes: false,
         adapter_flag: false,
     };
     let mut args = std::env::args().skip(1);
@@ -129,6 +132,10 @@ fn parse_args() -> Opts {
                 o.adapter_flag = true;
                 o.adapter_nodes = num("--adapter-nodes", value("--adapter-nodes"));
             }
+            "--adapter-odd-nodes" => {
+                o.adapter_flag = true;
+                o.adapter_odd_nodes = true;
+            }
             other => usage_exit(format!("unknown flag '{other}'")),
         }
     }
@@ -170,6 +177,7 @@ struct App {
     /// `--adapter`: also report node clicks on stdout.
     adapter_mode: bool,
     adapter_nodes: u32,
+    adapter_odd_nodes: bool,
     title: String,
     /// Input events (key, button, motion) handled so far.
     event_count: u64,
@@ -177,6 +185,39 @@ struct App {
     keysyms: Vec<u32>,
     per_keycode: usize,
     min_keycode: u8,
+}
+
+/// The `--adapter-odd-nodes` nodes, children of `window`: nodes a node-targeted input cannot use
+/// (no bounds, hidden, empty, off the screen, malformed) and one with fractional bounds. They
+/// carry raw bounds JSON (or none), so `hit_node` never finds them for a real press.
+fn odd_nodes() -> Vec<Node> {
+    let odd = |id: &str, visible: bool, bounds_json: Option<Value>| Node {
+        id: id.into(),
+        kind: "odd".into(),
+        parent: Some("window".into()),
+        label: Some(id.into()),
+        visible,
+        bounds: None,
+        bounds_json,
+        props: None,
+    };
+    let rect = |x: i64, y: i64, w: i64, h: i64| json!({"x": x, "y": y, "width": w, "height": h});
+    vec![
+        odd("odd-nobounds", true, None),
+        odd("odd-hidden", false, Some(rect(100, 100, 20, 20))),
+        odd("odd-empty", true, Some(rect(120, 120, 0, 10))),
+        odd("odd-offscreen", true, Some(rect(-1000, -1000, 20, 20))),
+        odd(
+            "odd-float",
+            true,
+            Some(json!({"x": 10.5, "y": 20.25, "width": 21, "height": 9.5})),
+        ),
+        odd(
+            "odd-bad",
+            true,
+            Some(json!({"x": "a", "y": 0, "width": 10, "height": 10})),
+        ),
+    ]
 }
 
 /// Bounds of the marker that follows the last click: 9x9, centred on the click.
@@ -233,7 +274,7 @@ impl App {
     }
 
     /// The scene exposed through the adapter: the main window, the click marker (after the
-    /// first click) and `--adapter-nodes` items, in that order.
+    /// first click), `--adapter-nodes` items and `--adapter-odd-nodes` nodes, in that order.
     fn scene(&self) -> Vec<Node> {
         let w = &self.wins[0];
         let (width, height) = (i32::from(w.width), i32::from(w.height));
@@ -249,6 +290,7 @@ impl App {
                 width,
                 height,
             }),
+            bounds_json: None,
             props: None,
         }];
         if let Some(c) = w.click {
@@ -259,6 +301,7 @@ impl App {
                 label: Some("marker".into()),
                 visible: true,
                 bounds: Some(marker_bounds(c)),
+                bounds_json: None,
                 props: None,
             });
         }
@@ -270,8 +313,12 @@ impl App {
                 label: Some(format!("item {i}")),
                 visible: true,
                 bounds: Some(item_bounds(i, self.adapter_nodes, width, height)),
+                bounds_json: None,
                 props: Some(json!({"index": i})),
             });
+        }
+        if self.adapter_odd_nodes {
+            nodes.extend(odd_nodes());
         }
         nodes
     }
@@ -558,6 +605,7 @@ fn run(o: Opts) -> Result<(), Box<dyn std::error::Error>> {
         animate: o.animate,
         adapter_mode: o.adapter,
         adapter_nodes: o.adapter_nodes,
+        adapter_odd_nodes: o.adapter_odd_nodes,
         title: o.title.clone(),
         event_count: 0,
         last_clicked_node: None,
