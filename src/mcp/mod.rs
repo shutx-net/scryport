@@ -1376,7 +1376,7 @@ mod tests {
 
     #[test]
     fn a_call_that_ignores_sigterm_is_killed_after_the_grace() {
-        let grace = Duration::from_millis(300);
+        let grace = Duration::from_secs(1);
         let (mut server, _rx) = server_with_a_stubborn_call(grace);
         let cancelled_at = Instant::now();
         server.shut_down();

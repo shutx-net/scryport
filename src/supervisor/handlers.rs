@@ -12,10 +12,11 @@ use crate::x11::input::{self, PressedGuard};
 use crate::x11::keymap::{self, Keymap};
 use crate::x11::windows::{self, Wait};
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
 use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, MutexGuard, TryLockError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::time::{Duration, Instant};
 use x11rb::protocol::xproto::{ConfigureWindowAux, ConnectionExt as _};
 
@@ -310,12 +311,48 @@ static FRAME_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// The raw RGBA8 file of one `Renderer.captureFrame`; removed when dropped, whatever happened
 /// (doc/phase5.md §6.3: removed on success and on every failure).
-struct RawFrame(PathBuf);
+struct RawFrame {
+    path: PathBuf,
+    n: u64,
+}
+
+/// The numbers of the raw frame files whose request is in flight (or whose handler has not
+/// finished). `sweep_frames` leaves these alone.
+static FRAMES_IN_FLIGHT: Mutex<BTreeSet<u64>> = Mutex::new(BTreeSet::new());
+
+fn frames_in_flight() -> MutexGuard<'static, BTreeSet<u64>> {
+    FRAMES_IN_FLIGHT
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+}
 
 impl Drop for RawFrame {
     fn drop(&mut self) {
         // A file that was never written (or is already gone) is not an error.
-        let _ = std::fs::remove_file(&self.0);
+        let _ = std::fs::remove_file(&self.path);
+        frames_in_flight().remove(&self.n);
+    }
+}
+
+/// Removes every `<dir>/<n>.rgba` (n a u64) whose number is not in `in_flight`: the raw file of
+/// a capture that timed out is written by the adapter after its handler gave up. Other names are
+/// left alone; a missing or unreadable directory does nothing.
+fn sweep_frames(dir: &Path, in_flight: &BTreeSet<u64>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(n) = name
+            .to_str()
+            .and_then(|s| s.strip_suffix(".rgba"))
+            .and_then(|s| s.parse::<u64>().ok())
+        else {
+            continue;
+        };
+        if !in_flight.contains(&n) {
+            let _ = std::fs::remove_file(entry.path());
+        }
     }
 }
 
@@ -435,20 +472,28 @@ fn inspect_frame(
         .get()
         .ok_or_else(|| CliError::internal("the adapter is not running"))?;
     ensure_frames_dir(&shared.paths.frames)?;
-    let raw = loop {
-        let n = FRAME_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = shared.paths.frames.join(format!("{n}.rgba"));
-        if std::fs::symlink_metadata(&path).is_err() {
-            break RawFrame(path);
+    // Sweep the raw files of captures that timed out earlier. Race-free: a number is registered
+    // before its request is sent, the adapter writes the file before it answers, and later
+    // requests get larger numbers. The set stays locked, so no number is registered half-way.
+    let raw = {
+        let mut in_flight = frames_in_flight();
+        sweep_frames(&shared.paths.frames, &in_flight);
+        loop {
+            let n = FRAME_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+            let path = shared.paths.frames.join(format!("{n}.rgba"));
+            if std::fs::symlink_metadata(&path).is_err() {
+                in_flight.insert(n);
+                break RawFrame { path, n };
+            }
         }
     };
     let result = handle
-        .request("Renderer.captureFrame", json!({"path": raw.0}), deadline)
+        .request("Renderer.captureFrame", json!({"path": raw.path}), deadline)
         .map_err(|f| adapter::failure_to_cli(f, shared, timeout_ms))?;
-    let meta = std::fs::symlink_metadata(&raw.0).ok();
+    let meta = std::fs::symlink_metadata(&raw.path).ok();
     let (width, height, frame) =
         validate_frame(&result, meta.as_ref()).map_err(|r| invalid_frame(&r))?;
-    let rgba = read_raw_frame(&raw.0, u64::from(width) * u64::from(height) * 4)
+    let rgba = read_raw_frame(&raw.path, u64::from(width) * u64::from(height) * 4)
         .map_err(|r| invalid_frame(&r))?;
     drop(raw);
     let path = match output {
@@ -1965,10 +2010,82 @@ mod tests {
     #[test]
     fn the_raw_frame_is_removed_when_dropped() {
         let (_d, path, _) = frame_file(4);
-        drop(RawFrame(path.clone()));
+        drop(RawFrame {
+            path: path.clone(),
+            n: 0,
+        });
         assert!(!path.exists());
         // a file that was never written is not an error
-        drop(RawFrame(path));
+        drop(RawFrame { path, n: 0 });
+    }
+
+    #[test]
+    fn sweeping_removes_only_frames_that_are_not_in_flight() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["1.rgba", "2.rgba", "3.rgba", "x.rgba", "3.png", "notes"] {
+            std::fs::write(dir.path().join(name), b"x").unwrap();
+        }
+        sweep_frames(dir.path(), &BTreeSet::from([2]));
+        let mut left: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        left.sort();
+        assert_eq!(left, ["2.rgba", "3.png", "notes", "x.rgba"]);
+        // a missing directory is not an error
+        sweep_frames(&dir.path().join("missing"), &BTreeSet::new());
+    }
+
+    fn failed_subscription_shared(root: &Path) -> Arc<Shared> {
+        use crate::session::dir::SessionPaths;
+        use crate::session::meta::SessionMeta;
+        let paths = SessionPaths::new(root, "t");
+        std::fs::create_dir_all(&paths.dir).unwrap();
+        let meta = SessionMeta {
+            name: "t".into(),
+            protocol: 1,
+            supervisor_pid: 1,
+            supervisor_start_ticks: 0,
+            started_at_ms: 0,
+            state: SessionState::Running,
+            display: None,
+            width: 1,
+            height: 1,
+            command: vec![],
+            cwd: PathBuf::from("/"),
+            app_pid: None,
+            app_start_ticks: None,
+            xvfb_pid: None,
+            xvfb_start_ticks: None,
+            idle_timeout_s: 0,
+        };
+        let shared = Shared::new(paths, meta);
+        shared.log_subscription_requested();
+        shared.log_subscription_failed(
+            json!({"code": -32601, "message": "no logs here", "data": {"a": 1}}),
+        );
+        shared
+    }
+
+    #[test]
+    fn a_failed_subscription_is_an_adapter_error_even_with_an_active_buffer() {
+        let root = tempfile::tempdir().unwrap();
+        let shared = failed_subscription_shared(root.path());
+        let want = json!({"code": -32601, "message": "no logs here", "data": {"a": 1}});
+        let errors = [
+            inspect_log(&shared, &json!({}), 1000).unwrap_err(),
+            wait_log(&shared, &json!({"match": "x"}), 1000).unwrap_err(),
+        ];
+        for e in errors {
+            assert_eq!(e.code, ErrorCode::AdapterError);
+            assert_eq!(e.code.exit_code(), 1);
+            assert!(e.message.contains("no logs here"), "{}", e.message);
+            assert_eq!(e.details, Some(want.clone()));
+        }
+        shared.log_subscription_reset();
+        let v = inspect_log(&shared, &json!({}), 1000).unwrap();
+        assert_eq!(v["subscribed"], json!(false));
+        assert_eq!(v["entries"], json!([]));
     }
 
     #[test]
