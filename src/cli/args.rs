@@ -246,6 +246,17 @@ pub enum Command {
     /// Print the version
     Version,
     /// Serve the commands as MCP tools over stdio (JSON-RPC on stdin and stdout)
+    // --session and --timeout are global (and still parsed here, which makes them a usage error
+    // for `mcp`, doc/phase4.md I-24), but they do not apply: the template leaves them out of the
+    // help (doc/phase5.md §10.4).
+    #[command(help_template = "\
+{about-with-newline}
+{usage-heading} {usage}
+
+Options:
+      --verbose  Print diagnostics to stderr
+  -h, --help     Print help
+")]
     Mcp,
     /// Internal: run the detached session supervisor
     #[command(name = "__supervisor", hide = true)]
@@ -422,6 +433,35 @@ mod tests {
             kind(&["launch", "--width", "0", "--", "a"]),
             ErrorKind::ValueValidation
         );
+    }
+
+    fn help_of(args: &[&str]) -> String {
+        let e = parse(args).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::DisplayHelp, "{args:?}");
+        e.to_string()
+    }
+
+    #[test]
+    fn the_mcp_help_lists_only_its_own_flags() {
+        for args in [&["mcp", "--help"][..], &["help", "mcp"]] {
+            let h = help_of(args);
+            assert!(h.contains("--verbose"), "{h}");
+            assert!(h.contains("--help"), "{h}");
+            assert!(!h.contains("--session"), "{h}");
+            assert!(!h.contains("--timeout"), "{h}");
+        }
+        for args in [&["--help"][..], &["click", "--help"]] {
+            let h = help_of(args);
+            assert!(h.contains("--session") && h.contains("--timeout"), "{h}");
+        }
+    }
+
+    #[test]
+    fn the_mcp_still_parses_the_global_flags_for_the_usage_error() {
+        let cli = parse(&["mcp", "--session=x"]).unwrap();
+        assert_eq!(cli.session.as_deref(), Some("x"));
+        assert!(matches!(cli.command, Command::Mcp));
+        assert_eq!(parse(&["--timeout", "5", "mcp"]).unwrap().timeout, Some(5));
     }
 
     #[test]

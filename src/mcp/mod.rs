@@ -567,12 +567,12 @@ struct Running {
 }
 
 impl Running {
-    fn cancel(&mut self) {
+    fn cancel(&mut self, grace: Duration) {
         if self.cancelled {
             return;
         }
         self.cancelled = true;
-        self.kill_at = Some(Instant::now() + KILL_GRACE);
+        self.kill_at = Some(Instant::now() + grace);
         signal(&self.child, libc::SIGTERM);
         output::verbose(format!("mcp: cancelled id={} (SIGTERM)", self.id));
     }
@@ -584,6 +584,9 @@ struct Server {
     running: HashMap<String, Running>,
     /// stdin ended or stdout failed: nothing more is read or written, the calls are stopped.
     closing: bool,
+    /// How long a call that was sent SIGTERM may take before it gets SIGKILL (§5.9). `serve`
+    /// sets it to `KILL_GRACE`; the unit tests use a short one.
+    kill_grace: Duration,
 }
 
 impl Server {
@@ -600,7 +603,7 @@ impl Server {
     fn shut_down(&mut self) {
         self.closing = true;
         for call in self.running.values_mut() {
-            call.cancel();
+            call.cancel(self.kill_grace);
         }
     }
 
@@ -636,7 +639,7 @@ impl Server {
             Action::Write(message) => self.write(&message),
             Action::Cancel(key) => {
                 if let Some(call) = self.running.get_mut(&key) {
-                    call.cancel();
+                    call.cancel(self.kill_grace);
                 }
             }
             Action::Call {
@@ -788,6 +791,7 @@ pub fn serve() -> i32 {
         tx,
         running: HashMap::new(),
         closing: false,
+        kill_grace: KILL_GRACE,
     };
     loop {
         let waiting_for_exit = server.running.values().any(|call| call.stdout.is_some());
@@ -1325,5 +1329,99 @@ mod tests {
         );
         assert_eq!(collect(b"0123456789a", 10), ["eof"]);
         assert_eq!(collect(b"0123456789a\n", 10), ["too long", "eof"]);
+    }
+
+    // ---- cancellation: SIGTERM, then SIGKILL after the grace (§5.9) ----
+
+    /// A server with a short kill grace and one running call whose child ignores SIGTERM.
+    fn server_with_a_stubborn_call(grace: Duration) -> (Server, mpsc::Receiver<Event>) {
+        let (tx, rx) = mpsc::channel();
+        let mut cmd = Command::new("sleep");
+        cmd.arg("30").stdin(Stdio::null()).stdout(Stdio::null());
+        // SAFETY: the closure only calls signal(2), which is async-signal-safe; the ignored
+        // disposition survives exec.
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::signal(libc::SIGTERM, libc::SIG_IGN);
+                Ok(())
+            });
+        }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the test needs a child that ignores SIGTERM, which spawn_child cannot make"
+        )]
+        let child = cmd.spawn().expect("sleep starts");
+        let mut server = Server {
+            protocol: Protocol::default(),
+            tx,
+            running: HashMap::new(),
+            closing: false,
+            kill_grace: grace,
+        };
+        server.running.insert(
+            "1".into(),
+            Running {
+                child,
+                id: json!(1),
+                era: Era::Modern,
+                image: false,
+                cancelled: false,
+                kill_at: None,
+                started: Instant::now(),
+                stdout: None,
+            },
+        );
+        (server, rx)
+    }
+
+    #[test]
+    fn a_call_that_ignores_sigterm_is_killed_after_the_grace() {
+        let grace = Duration::from_millis(300);
+        let (mut server, _rx) = server_with_a_stubborn_call(grace);
+        let cancelled_at = Instant::now();
+        server.shut_down();
+        assert!(server.running["1"].cancelled);
+        // Within the grace the child ignores SIGTERM and is still running; nothing escalates.
+        std::thread::sleep(Duration::from_millis(100));
+        server.escalate();
+        let call = server.running.get_mut("1").unwrap();
+        assert!(call.kill_at.is_some(), "SIGKILL is not due yet");
+        assert!(
+            matches!(call.child.try_wait(), Ok(None)),
+            "SIGTERM is ignored"
+        );
+        // After the grace, escalate() sends SIGKILL (and clears kill_at).
+        while server.running["1"].kill_at.is_some() {
+            assert!(cancelled_at.elapsed() < grace + Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(20));
+            server.escalate();
+        }
+        assert!(
+            cancelled_at.elapsed() >= grace,
+            "killed before the grace ended"
+        );
+        let mut call = server.running.remove("1").unwrap();
+        let status = call.child.wait().unwrap();
+        assert_eq!(status.signal(), Some(libc::SIGKILL));
+    }
+
+    #[test]
+    fn a_cancelled_call_is_reaped_without_a_response() {
+        let (mut server, _rx) = server_with_a_stubborn_call(Duration::from_millis(100));
+        server.shut_down();
+        let started = Instant::now();
+        // The child's output is complete (as the stdout thread reports at its end).
+        server.running.get_mut("1").unwrap().stdout = Some(Vec::new());
+        while !server.running.is_empty() {
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "the call was not reaped"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+            server.escalate();
+            server.reap();
+        }
+        // finish() returns early for a cancelled call: the server stays closed and quiet.
+        assert!(server.closing);
     }
 }
